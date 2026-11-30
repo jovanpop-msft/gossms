@@ -238,6 +238,18 @@ failed peer connection never retries with another server's credentials.
 
 ## Object Explorer
 
+The **mc** and **mc - retro** themes draw classic tree branches, aligned with
+Estimated Plan's Tree tab. Child connectors start beneath the parent's first
+content character, without extra expansion markers. Every profile root starts
+with `/ Profile (server)` in all icon styles, with its child stem beneath `/`.
+Symbols uses `/Name` for fixed folders and the original glyphs for objects.
+Portable keeps `/Name` for expandable rows without icons; None shows names only,
+and Emoji keeps its existing child icons.
+Selection, expansion and activation policies are unchanged. In mc themes,
+click an expandable child's own connector to toggle it; roots have no
+single-click expander and still toggle by double-click or keyboard.
+Stopped event sessions keep a `(Stopped)` suffix in MC Portable.
+
 The current database of the active query tab is drawn in bold (bright yellow in
 the dark theme, the title color in the others), in every icon style.
 **Use Database**, the first item in a database's right-click

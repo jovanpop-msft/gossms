@@ -17,6 +17,14 @@ by deleting it. Settled answers move to `docs/decisions.md`, not history here.
   OPENROWSET documentation lists DATA_SOURCE in its syntax but explicitly
   marks it unavailable under limitations; completion follows the limitation.
 
+## Tree input: inherited clipping behavior
+
+- **Tree double-click targets include clipped wide glyph cells.** TreeView's
+  inherited virtual-column hit-test includes the blank cell left when a wide
+  icon straddles the horizontal viewport edge. This exists in classic and
+  connected layouts. A grapheme-aware hit-test would change existing event
+  behavior, explicitly excluded from the current rendering-only work.
+
 ## Version support: the policy, and how it is held
 
 Target: **SQL Server 2016 SP1 and later** (SP1 because `procedure.go`,
