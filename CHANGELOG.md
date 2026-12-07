@@ -4,6 +4,139 @@ All notable changes to goSSMS are documented in this file. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); detailed
 entries start with v0.0.2 onward.
 
+## [1.0.0] - 2026-12-01
+
+The first stable release. Object Explorer learns which database a query tab
+is using and can switch it, Details gains catalog-backed columns for most
+folders, Azure SQL Database is recognised by engine edition, IntelliSense
+completes security statements, and the command line checks parameter values
+more strictly. Built on gosmo v0.5.0 and tuikit v0.2.0.
+
+### Added
+
+- **Active database in Object Explorer**: the current database of the active
+  query tab is drawn in bold (bright yellow in the dark theme) in every icon
+  style. **Use Database**, first in a database's right-click menu, changes
+  that tab's session without editing its SQL or clearing results; it is
+  disabled while busy, for another connection identity and where `USE` is not
+  possible (Azure SQL Database, SQL database in Fabric, Synapse dedicated
+  pools).
+- **Object Explorer Details**: column names, types, nullability and collation;
+  keys, constraints, indexes (key, included columns, filter), table and view
+  triggers; statistics folders with row counts, sampling and last update
+  (Fabric: creation flags, header on selection); security folders with owners,
+  member counts, authentication and mapped logins. Unavailable metadata shows
+  `N/A`.
+- **Azure SQL Database** is identified by engine edition; Object Explorer, its
+  menus and Details omit what the service lacks.
+- **IntelliSense**: `GRANT`, `DENY` and `REVOKE` (permission lists, `ON
+  <class>::` securables, columns, principals, options) with the permission
+  vocabulary from `sys.fn_builtin_permissions`, loaded lazily and refreshed
+  with Ctrl+R; `QUALIFY` ordering; `OVER` and required `ORDER BY` after window
+  functions, including Fabric `ANY_VALUE(DISTINCT ...)`.
+- **Microsoft Store**: MSIX packaging script, manifest and assets, with the
+  publishing guide in `docs/release/windows_store.md`.
+- **Activity Monitor article** with a load-generation script.
+- Application Role has its own Object Explorer glyph.
+
+### Fixed
+
+- Name comparison follows the database collation across the command line, new
+  object dialogs and write-target checks.
+- Backup and snapshot names are made file-name safe.
+- **Command line**: dates are ISO 8601 only; `time`, `bit`, `money`,
+  `smallmoney` and `uniqueidentifier` values are validated before sending;
+  `char`/`varchar` values are checked against the session collation's code
+  page; `--timeout` range is enforced; `SET ANSI_DEFAULTS ON`, uncounted DDL
+  and `ALTER TABLE` operations are guarded under `--max-rows-affected`.
+- Unqualified object candidates insert schema-qualified names (#65).
+- Plan tree: drag gestures no longer select by accident, and its scroll is
+  clamped after a collapse. Scrollbar drags in Activity Monitor, the picture
+  panel and plans are recognised correctly.
+- Activity Monitor keeps dragged column widths across column changes.
+- `datetime` and `smalldatetime` parsing follows server rounding rules.
+- SQL input preserves line endings.
+- Selected nodes are readable in every theme (white on blue; the current
+  database yellow on blue); 17 text-default emoji icons render with emoji
+  presentation.
+- Offline and dimmed databases keep the right icon.
+
+### Changed
+
+- Built on `gosmo` v0.5.0 (`AcquireConn` returns a `PinnedConn`) and `tuikit`
+  v0.2.0 (tree selection roles, column state follows header text).
+- Query execution and database-context changes share one session launcher.
+- Fabric Warehouse databases use the bank emoji; `master` keeps the ordinary
+  database icon.
+- Object Explorer platform support is centralised in one feature table.
+- The Discord announcement lives in `docs/articles/discord.md`.
+
+## [0.2.2] - 2026-11-24
+
+A hardening and completion release: Object Explorer can be hidden and
+restored, IntelliSense learns user-defined types, DDL positions and a much
+larger set of built-ins, pictures gain brightness and contrast, and the
+command line gets stricter safety checks and safer output. Built on gosmo
+v0.4.0 and tuikit v0.1.0.
+
+### Added
+
+- **Hide and restore Object Explorer**: the `[x]` in its top-right corner
+  hides it without disconnecting or clearing the tree; View > Object Explorer
+  shows and focuses it again at its previous width.
+- **IntelliSense**: data-type completion outside `CREATE TABLE` and routine
+  headers, user-defined types (qualified, unqualified, bracketed), DDL and
+  DML positions, platform-aware built-in functions (Fabric Warehouse AI
+  functions apart from SQL Server embeddings and chunking) and `OPENROWSET(BULK)`
+  options by engine and file format.
+- **Picture viewer**: brightness and contrast adjustments; File > Open
+  recognizes a picture file by its content, not its extension.
+- **CSV/TSV formula neutralization**: a text cell starting with `=`, `+`, `-`
+  or `@` gets a leading `'` so a spreadsheet does not run it. On by default in
+  the GUI (Tools > Options), `--csv-neutralize-formulas` on the command line.
+- **Activity Monitor**: procedure option switches on the toolbar.
+- **Find and Replace**: rescope the search from the open dialog.
+- **Numeric columns** are right-aligned in grids and dialogs.
+- **Command line**: `--max-rows-affected` reads every write target for
+  triggers and cascading foreign keys and refuses what it cannot count; bound
+  parameter values that would change (truncated, rounded, blank) are refused
+  before connecting; UTF-16 and UTF-32 response and script files.
+- Plan and Tree views identify columnstore scans.
+- Windows: native clipboard through the Win32 API.
+
+### Fixed
+
+- Object Explorer reveals on connect and its menu states follow its
+  visibility.
+- Plan cost badges are no longer mistaken for errors; badge logic and
+  operator-name clipping corrected.
+- Mouse press on a statement without a plan tree no longer panics.
+- Server version gates go through one check, so features appear on the right
+  engine versions.
+- Name comparison on the command line follows the scope's collation
+  (including Turkish case rules).
+- `RECEIVE`, `WRITETEXT BULK` and `UPDATETEXT BULK` split and count correctly;
+  statements that cannot run in a transaction are flagged.
+- Safety classification of DDL and DML statements is stricter.
+- Config file locking is safer when several instances wait.
+- Windows: file handling, locking, path and fixture byte-exactness issues.
+- Command-line output never lets control characters, DEL, C1 controls or bidi
+  overrides reach a terminal; JSON keeps integers beyond 2^53 as strings;
+  Markdown cells escape inline formatting and HTML; `--no-messages` is honoured
+  by the stderr summary.
+- Formatting can be cancelled.
+- Enter at an alias position commits keywords (#57); locking and completion
+  fixes (#56).
+
+### Changed
+
+- Built on `gosmo` v0.4.0 and `tuikit` v0.1.0 (lazy dialogs, shared
+  clipboard and loop packages, `ListDialog` and `MessageDialog` throughout).
+- Fabric Data Warehouse is detected from the engine edition, not the host name.
+- Copyright is now "Radu Colceriu"; the README credits Fabric DW contributor
+  Jovan Popovic.
+- README advises Windows Terminal on Windows.
+
 ## [0.2.1] - 2026-11-17
 
 A Fabric and polish release: Microsoft Fabric Data Warehouse connections get

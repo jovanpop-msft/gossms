@@ -3,12 +3,14 @@ package tui
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/radix29/gosmo"
 	"github.com/radix29/gosmo/gosmotest"
+	"github.com/radix29/gossms/internal/db"
 )
 
 // The Indexes folder carries what an index's menu decides on: whether it is
@@ -117,22 +119,50 @@ func TestIndexMaintenanceIssuesItsStatement(t *testing.T) {
 		verb       indexVerb
 		wantStmt   string
 		wantStatus string
+		clustered  bool
 	}{
-		{indexRebuild, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] REBUILD", "Index [IX_Orders_CustomerID] on [sales].[Orders] rebuilt"},
-		{indexReorganize, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] REORGANIZE", "Index [IX_Orders_CustomerID] on [sales].[Orders] reorganized"},
-		{indexDisable, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] DISABLE", "Index [IX_Orders_CustomerID] on [sales].[Orders] disabled"},
+		{indexRebuild, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] REBUILD", "Index [IX_Orders_CustomerID] on [sales].[Orders] rebuilt", false},
+		{indexReorganize, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] REORGANIZE", "Index [IX_Orders_CustomerID] on [sales].[Orders] reorganized", false},
+		{indexDisable, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] DISABLE", "Index [IX_Orders_CustomerID] on [sales].[Orders] disabled", false},
+		{indexDisable, "ALTER INDEX [IX_Orders_CustomerID] ON [sales].[Orders] DISABLE", "Index [IX_Orders_CustomerID] on [sales].[Orders] disabled", true},
 	} {
 		for _, confirm := range []bool{true, false} {
 			t.Run(c.wantStatus, func(t *testing.T) {
 				a := newTestApp()
+				index := plainIndex()
+				if c.clustered {
+					index.typeDesc = "CLUSTERED"
+				}
 				sc, inst := newGConn(t,
 					dbByNameResp(idxDatabase, 5),
 					idxTableResp(),
-					idxListResp("IX_Orders_CustomerID", 3, plainIndex()),
+					idxListResp("IX_Orders_CustomerID", 3, index),
 					idxColumnsResp([]driver.Value{int64(3), "CustomerID", false, false}),
 				)
 				node := opTestNode(sc, NodeIndex, idxSchema, "IX_Orders_CustomerID", idxTable)
-				node.data.IsEnabled, node.data.IndexType = true, "NONCLUSTERED"
+				node.data.IsEnabled, node.data.IndexType = true, gosmo.IndexType(index.typeDesc)
+				a.detailBrowser = NewDetailBrowser("Details")
+				related := map[*explorerNode]bool{}
+				for _, data := range []nodeData{
+					{Type: NodeTable, DBName: idxDatabase, Schema: idxSchema, Name: idxTable},
+					{Type: NodeTable, DBName: idxDatabase, Schema: "other", Name: idxTable},
+					{Type: NodeTable, DBName: "otherdb", Schema: idxSchema, Name: idxTable},
+					{Type: NodeKeys, DBName: idxDatabase, Schema: idxSchema, Name: idxTable},
+					{Type: NodeStatistics, DBName: idxDatabase, Schema: idxSchema, Name: idxTable},
+					{Type: NodeKeys, DBName: idxDatabase, Schema: idxSchema, Name: "Child"},
+					{Type: NodeIndexes, DBName: idxDatabase, Schema: idxSchema, Name: "vOrders", OnView: true},
+					{Type: NodeKeys, DBName: "otherdb", Schema: idxSchema, Name: idxTable},
+				} {
+					for _, conn := range []*db.ServerConn{sc, {}} {
+						data.conn = conn
+						n := &explorerNode{data: data}
+						a.detailBrowser.cache[n] = &detailResult{}
+						related[n] = confirm && conn == sc && data.DBName == idxDatabase &&
+							(data.Type == NodeTable && data.Schema == idxSchema && data.Name == idxTable ||
+								data.Type != NodeTable && c.verb != indexReorganize &&
+									(data.Name == idxTable || c.verb == indexDisable && (data.Type == NodeKeys || c.clustered && data.OnView)))
+					}
+				}
 
 				a.maintainIndex(sc, node, c.verb)
 				if !confirm {
@@ -142,6 +172,11 @@ func TestIndexMaintenanceIssuesItsStatement(t *testing.T) {
 					}
 					if stmts := inst.StatementsIn(idxDatabase); len(stmts) != 0 {
 						t.Errorf("declined, yet sent %q", stmts)
+					}
+					for n := range related {
+						if _, cached := a.detailBrowser.cache[n]; !cached {
+							t.Error("declining maintenance invalidated a related cache")
+						}
 					}
 					return
 				}
@@ -155,8 +190,72 @@ func TestIndexMaintenanceIssuesItsStatement(t *testing.T) {
 				if a.statusText != c.wantStatus {
 					t.Errorf("status = %q, want %q", a.statusText, c.wantStatus)
 				}
+				for n, stale := range related {
+					if _, cached := a.detailBrowser.cache[n]; cached == stale {
+						t.Errorf("related folder %v %s cached=%v, want %v", n.data.Type, n.data.Name, cached, !stale)
+					}
+				}
 			})
 		}
+	}
+}
+
+func TestIndexMaintenanceFailureAndCancellationPreserveTruthfulState(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "server failure", true: "cancel in flight"}[canceled], func(t *testing.T) {
+			a := newTestApp()
+			hold := make(chan struct{})
+			defer close(hold)
+			write := fakeResponse{match: "ALTER INDEX", err: errors.New("maintenance denied")}
+			if canceled {
+				write.err, write.blockExec = nil, hold
+			}
+			sc, inst := newGConn(t, write, dbByNameResp(idxDatabase, 5), idxTableResp(),
+				idxListResp("IX_Orders_CustomerID", 3, plainIndex()),
+				idxColumnsResp([]driver.Value{int64(3), "CustomerID", false, false}))
+			addTestConnOf(a, sc)
+			root := a.explorer.Selected()
+			root.Expanded = true
+			folder := &explorerNode{label: "Indexes", data: nodeData{
+				Type: NodeIndexes, DBName: idxDatabase, Schema: idxSchema, Name: idxTable, conn: sc}}
+			a.explorer.SetChildren(root, []*explorerNode{folder})
+			node := opTestNode(sc, NodeIndex, idxSchema, "IX_Orders_CustomerID", idxTable)
+			node.data.IsEnabled, node.data.IndexType = true, "NONCLUSTERED"
+			a.explorer.SetChildren(folder, []*explorerNode{node})
+			a.detailBrowser = a.newDetailBrowser()
+			defer a.detailBrowser.Close()
+			summary := tablePaneNode(nodeData{conn: sc})
+			unrelated := tablePaneNode(nodeData{conn: sc})
+			unrelated.data.Name = "Other"
+			for _, n := range []*explorerNode{node, summary, unrelated} {
+				a.detailBrowser.cache[n] = &detailResult{}
+			}
+
+			a.maintainIndex(sc, node, indexRebuild)
+			answerConfirm(t, a, false)
+			if canceled {
+				waitForStatement(t, inst, "ALTER INDEX")
+				a.progressDialog().HandleKey(escapeKey())
+			}
+			waitAndDrain(t, a)
+			if a.progressDialog().Visible() || a.progressDialog().Running() {
+				t.Fatal("completed maintenance left the progress dialog running")
+			}
+			want := "maintenance denied"
+			if canceled {
+				want = "cancelled"
+			}
+			if !strings.Contains(a.statusText, want) || strings.Contains(a.statusText, "rebuilt") {
+				t.Fatalf("failed maintenance reported success: %q", a.statusText)
+			}
+			if folder.Loaded == canceled || node.Retired() != canceled ||
+				(a.detailBrowser.cache[summary] == nil) != canceled || a.detailBrowser.cache[unrelated] == nil {
+				t.Fatal("cancellation did not reload uncertain state, or failure invalidated unchanged/unrelated state")
+			}
+			if !canceled && a.detailBrowser.cache[node] == nil {
+				t.Fatal("a rejected maintenance operation evicted the unchanged index")
+			}
+		})
 	}
 }
 

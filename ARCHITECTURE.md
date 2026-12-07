@@ -98,9 +98,9 @@ a sentence and link.
    file): `ParseAll` builds one navigable `Plan`, rendered by
    `internal/tui/planview` as Plan/Tree/XML tabs.
 
-`QueryPanel.launch` (`query_panel_exec.go`) is the Session's only caller and
-the one run-start path (Execute, Results To File, estimated plan): executor on
-a background goroutine, `Result` back via `postAndWake`. IntelliSense and
+Query execution and database-context changes share `QueryPanel.launchSession`
+(`query_panel_exec.go`): executor on a background goroutine, `Result` back via
+`postAndWake`. IntelliSense and
 catalog reads use the `ServerConn` pool, never the session, so they never
 queue behind a query. A lost session closes the panel's connection (Query >
 Reconnect opens a new one); closing, reconnecting or quitting with
@@ -189,8 +189,8 @@ stack, handle one event, re-sync, draw.
 ## Package map
 
 `internal/tui` is a flat package, so every file is listed. `planview`,
-`sqlparse`, `dashboard` and `gate` are summarized by directory — see their
-`doc.go`. tuikit is a module of its own; its `README.md` maps it.
+`sqlparse`, `dashboard`, `fabricdw` and `gate` are summarized by directory — see their
+package comments. tuikit is a module of its own; its `README.md` maps it.
 
 `planview`, `sqlparse` and `dashboard` are leaves (only `tuikit` + stdlib,
 never `tui`); `dashboard` also lets `cmd/amdemo` draw the panel's dashboards
@@ -213,6 +213,7 @@ gossms/
 │   │                        #   capabilities.go: the connect-time capability probe (what this login may do) + the lazy per-database one, cached on ServerConn
 │   │                        #   flight.go: the keyed single-flight both share (a probe or dial in progress; later callers wait on it)
 │   │                        #   entra.go: the process-wide gosmo.EntraCache every Entra connection shares, the device-code prompt hook, and the sign-in phase (SignIn) run before the dial
+│   ├── fabricdw/            # Fabric Warehouse Query Insights: UTC windows, snapshots, numeric formatting, warehouse-scoped SQL reads and source aggregation; gosmo + stdlib, no db wrapper or TUI dependency
 │   ├── activity/            # Activity Monitor collection over gosmo's DMV readings (Source): cntr_type decode, wait categories, 30-minute store, collector goroutines, Poller for a feed whose source is already aggregated, and the Block/Sessions helper procedures — no TUI imports, no DMV SQL of its own
 │   │                        #   proc.go: helper-procedure lookup/install shared by the Block and Sessions tabs; block.go: sp_block; whoisactive.go + whoisactive.sql: the embedded GPL-3.0 sp_WhoIsActive
 │   │                        #   tempdb.go + tempdb_collector.go: tempdb space/file/session usage on its own slower cadence
@@ -236,7 +237,7 @@ gossms/
 │   │   ├── connect/             # a command line → a connection: the connection options, profile + overrides + password sources (Resolve; drops a saved password an override would redirect), the dial as db.RoleCLI and its failure → exit code (Open, Classify)
 │   │   ├── audit/               # the audit log: one JSON line per call above read or refused (Logged), args rebuilt from the parse with spec.Option.Audit's hash/omit marks applied (Args), Check before a change, Append under fileutil.WithLock; audit.jsonl beside config.json, 0600
 │   │   ├── safety/              # the T-SQL statement classifier (Classify: read|write|ddl|admin per statement, fails closed) over internal/sqltext, its flags, and Check: the refusals of a run (class vs --allow and the ceiling — Policy.Refuse, which a writing command's gate shares —, mode options, what a transaction or --max-rows-affected cannot hold)
-│   │   ├── clitest/             # test support only: gosmo's catalog reads as positional gosmotest rows (DatabaseRow, ObjectInfoRow, TableRow, ViewRow, ColumnRow, IndexRow, ParameterRow, StatisticRow, and the security reads' LoginRow, RoleRow, UserRow, PermissionRow, …, and maint's DatabaseOf, BackupHeaderSet, BackupInfoRows, DatabaseFragmentationRow, …), and the storage, size, access, error-log and capability reads' DatabaseFileRow, MasterFileRow, FileVolumeRow, SpaceReportRow, LogSpaceRow, TableSizeRow, DatabaseAccessRow, ErrorLogEntryRow, ServerCapabilityRows, …), shared by the cli and cmd test packages' gosmotest servers
+│   │   ├── clitest/             # test support only: gosmo's catalog reads as positional gosmotest rows (DatabaseRow, ObjectInfoRow, TableRow, ViewRow, ColumnRow, IndexRow, ParameterRow, StatisticRow, and the security reads' LoginRow, RoleRow, UserRow, PermissionRow, …, and maint's DatabaseOf, BackupHeaderSet, BackupInfoRows, DatabaseFragmentationRow, …), and the storage, size, access, error-log and capability reads' DatabaseFileRow, MasterFileRow, FileVolumeRow, SpaceReportRow, LogSpaceRow, TableSizeRow, DatabaseAccessRow, ErrorLogEntryRow, ServerCapabilityRows, …), shared by the cli and cmd test packages' gosmotest servers; and CheckNoEqualFold, the cmd and safety packages' strings.EqualFold guard
 │   │   ├── cmd/                 # the command handlers, one file per group; Deps injects the config load, the dial and the query session; every handler reads and writes through the connection's gosmo Server
 │   │   │   ├── common.go            # what the discovery commands share: the connection options, connectServer and connectDatabase (the connection, and its database read from the catalog), resolveObject (one-part names across schemas, NOT_FOUND's did-you-mean), readError (a read's failure → exit code and hint)
 │   │   │   ├── objectname.go        # parseObjectName: an <object> argument → schema and name over the T-SQL lexer (brackets keep their dots); a three-part name only for the connection's database
@@ -284,6 +285,7 @@ gossms/
 │   │
 │   └── tui/                  # goSSMS application layer (built on tuikit)
 │       ├── dashboard/            # Activity Monitor dashboard layout: draws a HistoryView/SampleView/TempDBView/InstanceView with tuikit/charts; no App, no connection
+│       ├── fabricdw/             # Fabric monitor UI: view/state, pool and refresh controls, source-bucket pin resolution, peak-preserving fitting and visibility-bound load animation; imports internal/fabricdw and dashboard, never App or internal/db
 │       ├── gate/                 # the permission gate: gate.RightsAllow — the right(s) each action needs (server-, database-, schema- or object-scoped), the object/column/schema DENY asked first, and the fail-open rule that withholds a menu/toolbar/context item only on a measured "no". The banner's check and the menus' gate are this one function
 │       ├── planview/             # reusable control rendering a parsed plan: Plan (graph)/Tree/XML tabs
 │       ├── sqlparse/             # T-SQL token stream (over sqltext.Next) + statement-scope scanner behind IntelliSense: flat FROM/clause scan, ScopeAt's Query tree (CTEs, derived tables, sub-SELECTs, PIVOT, rowset functions' WITH lists) and ScanBindings' batch-wide temp-table/table-variable declarations, with CarryTempBindings handing temp tables on across GO. Functions over runes; no App, no connection — pure but for its two caches, PrefixCache (prefix_cache.go: the completion prefix scan) and BatchCache (batch_cache.go: the batch-wide binding scan and the temp tables carried into it), each making a per-keystroke scan incremental and owned by the QueryPanel that calls it
@@ -310,9 +312,10 @@ gossms/
 │       ├── toolbar.go            # icon-only quick-action toolbar sharing the menu bar's row, same Enabled-predicate gating
 │       ├── tree_node.go          # NodeType enum, nodeData
 │       ├── tree_node_kinds.go    # nodeKinds: one row per NodeType — folder/leaf/expandable, display name, Emoji and Symbols glyphs — behind isContainerNode, hasChildren, nodeTypeName
-│       ├── tree_node_icons.go    # style-aware icon lookup (Emoji/Symbols/Portable/None): nodeIcon and its state substitutions (offline database, stopped session, publication kind)
+│       ├── tree_node_icons.go    # style-aware icon lookup (Emoji/Symbols/Portable/None): nodeIcon and its state substitutions (stopped session, publication kind) and dimmed
 │       ├── object_explorer.go    # explorerNode (SQL Server data + loaders) over controls.TreeModel, which drives controls.TreeView
 │       ├── explorer_loaders.go   # childLoader and nodeMenus registries (NodeType → fetch func, NodeType → menu builder) + shared loader helpers
+│       ├── explorer_features.go  # local engine-support flags for Object Explorer folders, Details and menus; cached server metadata, separate from permissions and SQL syntax
 │       ├── explorer_databases.go # loaders: server root, Databases/System Databases, one database's folders
 │       ├── explorer_database_security.go # loaders and menus: a database's Security folder — Users, Roles (Database/Application), Schemas, Audit Specifications, Scoped Credentials, keys and certificates, Security Policies, Always Encrypted Keys
 │       ├── explorer_objects.go   # loaders: Tables/Views/Procs/Functions/Triggers/Sequences/Synonyms + System Views/Procedures/Functions folders + table columns
@@ -360,6 +363,7 @@ gossms/
 │       ├── query_panel_draw.go   # QueryPanel rendering: editor/results split, tab strip, results status line
 │       ├── query_panel_input.go  # QueryPanel HandleKey/HandleMouse, incl. the results-side drag zones
 │       ├── query_panel_exec.go   # Execute/Execute Selection/Cancel, plan-capture wiring
+│       ├── query_panel_database.go # Use Database for the active query session, matching its Object Explorer connection identity
 │       ├── query_panel_tabs.go   # result-set tabs + Messages tab
 │       ├── query_panel_plan.go   # Estimated/Actual Execution Plan tabs, backed by planview.PlanView
 │       ├── query_panel_live.go   # Live Query Statistics: the toggle's run, DMV poller, live tab → actual plan
@@ -377,10 +381,15 @@ gossms/
 │       ├── completion_load.go       # the one lazy-load lifecycle every IntelliSense cache shares: latest + timeout, panic eviction, closed-connection eviction, popup refresh
 │       ├── completion_candidates.go # schema/table/column candidate lookup against the cached inventory
 │       ├── completion_keywords.go   # contextual SQL keywords, aggregates and multiword clauses/windows, connection-scoped Fabric syntax
+│       ├── completion_security.go   # GRANT/DENY/REVOKE grammar: permission lists, securables, columns, principals and options
+│       ├── completion_security_load.go # lazy permission vocabulary and typed security catalogs, shared async cache lifecycle
 │       ├── completion_ddl.go        # CREATE/ALTER/DROP headers: table column types, routine signatures and their first body keywords
+│       ├── completion_datatypes.go  # data-type positions elsewhere: DECLARE, CAST/CONVERT, ALTER TABLE columns, CREATE TYPE … FROM
 │       ├── completion_builtins.go   # the built-in function table (kind, call shape, version, Fabric) and the keyword lists indexed from it
 │       ├── completion_expressions.go # lightweight shared expression context: clause/frame analysis, CASE, DATEPART, scalar positions
 │       ├── completion_calls.go      # suffix-preserving call edits and function templates for completed built-ins
+│       ├── completion_function_options.go # contextual AI/JSON argument clauses and function-option completion
+│       ├── completion_bulk.go       # OPENROWSET(BULK) options and values, gated by engine, format and parser version
 │       ├── completion_predicates.go # predicate scanning: operand/operator positions and the operator choices after them
 │       ├── completion_spatial.go    # spatial constructors and methods for catalog columns and declared scalar variables
 │       ├── completion_relations.go  # resolves FROM-scope refs (CTEs, derived tables) to columns, with depth/cycle guards
@@ -395,6 +404,7 @@ gossms/
 │       ├── activity_monitor_sample.go  # activity.Store.Latest() → SampleView: bars, KPIs, memory composition
 │       ├── activity_monitor_tempdb.go # TempDB tab: space stack, per-file bars, top-session usage grid, configuration advisory
 │       ├── activity_monitor_instance.go # Instance tab (Azure editions only): the server's own pre-aggregated resource history, governor limits, job object
+│       ├── activity_monitor_sources.go # App/warehouse binding and Fabric integration with the common feed lifecycle; feature state, controls, rendering and pin resolution live in fabricdw/
 │       ├── activity_monitor_tooltip.go # click-pinned chart readout: each tab's bucket times for tuikit charts.Pin, which owns the pin (identity, drift, drop) and draws charts.DrawReadout (shared with the Detail Browser strip) and charts.DrawAxisCallout
 │       ├── activity_monitor_toolbar.go # toolbar cells per tab (rate, Pause/Continue, Refresh), overflow menu, and the collection-state summary and dashboard header
 │       ├── activity_monitor_proctab.go # Block and Sessions tabs: own connection, procedure lookup/install, Refresh + Install in master, the procedure's option switches (activity.ProcOption: Sessions' Sleeping Sessions / Additional Info), result grid, Kill Process
@@ -441,14 +451,19 @@ gossms/
 │       ├── plan_compare_open.go      # Compare Showplan's entry points: the open plans, Compare Showplan... (a .sqlplan), Compare with ▸, the plan right-click menu
 │       │
 │       │  ── Detail Browser ──
+│       ├── panel_title.go               # shared title labels and padded, theme-highlighted Refresh button for Detail Browser and Activity Monitor
 │       ├── detail_browser.go            # Detail Browser, implements layout.Panel
 │       ├── detail_browser_runs.go       # the fetch lifecycle (detailRuns over latest, per-node pending tokens), the per-node-type dispatch and fetchNodeDetails
 │       ├── detail_browser_backfill.go   # bounded per-row backfill fan-out shared by the folder loaders below
 │       ├── detail_browser_server.go     # Server node: version/edition/paths/CPU/memory, then NUMA + disk volumes
 │       ├── detail_browser_databases.go  # Databases folder: name/state/recovery, then per-database size backfill
 │       ├── detail_browser_logins.go     # Logins folder
-│       ├── detail_browser_tables.go     # Tables folder: name, then per-table row count/space backfill
-│       ├── detail_browser_statistics.go # Fabric statistic: DBCC SHOW_STATISTICS header in the Details grid
+│       ├── detail_browser_tables.go     # Tables folder count/space backfill; Columns, Keys, Constraints, Indexes and Triggers metadata
+│       ├── detail_browser_object_pane.go # Configurable object selector, summary or read-only SQL editor, and embedded Details
+│       ├── detail_browser_table_summary.go # Table metrics and Fabric health summary
+│       ├── detail_browser_view_summary.go # View definition adapter for the shared SQL editor
+│       ├── detail_browser_module_definition.go # Procedure, function and DML/database/server trigger definitions for full-panel read-only Details
+│       ├── detail_browser_statistics.go # catalog-only statistics folders (Fabric creation flags; SQL Server counts) and a Fabric statistic's DBCC header
 │       ├── detail_browser_group_schema.go # Group by Schema in Details: a grouped folder's schemas with object counts, a schema group's objects (the folder's query narrowed)
 │       ├── detail_browser_storage.go    # Storage folders: partition functions and schemes
 │       ├── detail_browser_security.go   # server Security families that are not logins: Credentials, Audits, Server Audit Specifications

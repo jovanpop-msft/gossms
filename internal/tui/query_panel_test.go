@@ -17,6 +17,7 @@ import (
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/query"
 	"github.com/radix29/tuikit/controls/editor"
+	"github.com/radix29/tuikit/dialogs"
 	"github.com/radix29/tuikit/theme"
 )
 
@@ -654,7 +655,7 @@ func TestCSVSinkWritesHeaderRowsAndBlankLineBetweenSets(t *testing.T) {
 		{Columns: []string{"x"}, Rows: [][]string{{"y"}}},
 	}
 
-	sink, err := newCSVSink(path)
+	sink, err := newCSVSink(path, false)
 	if err != nil {
 		t.Fatalf("newCSVSink: %v", err)
 	}
@@ -690,12 +691,35 @@ func TestCSVSinkWritesHeaderRowsAndBlankLineBetweenSets(t *testing.T) {
 	}
 }
 
+// Results To File with formula neutralization on: the sink is a
+// query.TypedRowSink, so a text cell starting = gets a ' and an int column's -5
+// does not.
+func TestCSVSinkNeutralizesFormulasByType(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "results.csv")
+	sink, err := newCSVSink(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ts query.TypedRowSink = sink
+	if err := ts.BeginTypedSet([]string{"s", "n"}, []string{"nvarchar(10)", "int"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink.Row([]string{"=1+1", "-5"}, nil)
+	sink.EndSet(1)
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "s,n\n'=1+1,-5\n" {
+		t.Errorf("file = %q", data)
+	}
+}
+
 // A cell containing the delimiter, a quote, or a newline must come back out
 // as the same value — csv.Writer quotes it, and the streaming path must not
 // have bypassed that.
 func TestCSVSinkQuotesAwkwardCells(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "results.csv")
-	sink, err := newCSVSink(path)
+	sink, err := newCSVSink(path, false)
 	if err != nil {
 		t.Fatalf("newCSVSink: %v", err)
 	}
@@ -741,7 +765,7 @@ func TestCSVSinkQuotesAwkwardCells(t *testing.T) {
 // encoding/csv wrote it before.
 func TestCSVSinkKeepsNullEmptyAndTheStringNULLApart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "results.csv")
-	sink, err := newCSVSink(path)
+	sink, err := newCSVSink(path, false)
 	if err != nil {
 		t.Fatalf("newCSVSink: %v", err)
 	}
@@ -781,7 +805,7 @@ func TestCSVSinkKeepsNullEmptyAndTheStringNULLApart(t *testing.T) {
 // multi-column NULLs are unchanged.
 func TestCSVSinkOneColumnNullRowSurvivesACSVReader(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "results.csv")
-	sink, err := newCSVSink(path)
+	sink, err := newCSVSink(path, false)
 	if err != nil {
 		t.Fatalf("newCSVSink: %v", err)
 	}
@@ -1312,6 +1336,46 @@ func TestScriptToRunStartsOnTheSelectionsLine(t *testing.T) {
 	}
 }
 
+// The editor holds LF whatever the file had; what Execute sends carries the
+// opened file's own line ending back (forServer), so a literal spanning lines
+// stores CRLF from a CRLF file, as SSMS and `query run` send it. A panel with
+// no file sends LF.
+func TestScriptToRunKeepsTheFilesLineEnding(t *testing.T) {
+	for _, tt := range []struct{ name, file, want string }{
+		{"crlf", "select 'a\r\nb'\r\nGO\r\n", "select 'a\r\nb'\r\nGO\r\n"},
+		{"cr", "select 'a\rb'\r", "select 'a\rb'\r"},
+		{"lf", "select 'a\nb'\n", "select 'a\nb'\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newTestApp()
+			installDialog(a, dialogs.NewFileDialog())
+			path := filepath.Join(t.TempDir(), "q.sql")
+			if err := os.WriteFile(path, []byte(tt.file), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			a.openQueryFile()
+			a.fileDialog().OnChoose(path)
+			qp := a.activeQueryPanel()
+			if qp == nil {
+				t.Fatal("no query panel opened")
+			}
+			if text, _ := qp.scriptToRun(); text != tt.want {
+				t.Errorf("scriptToRun = %q, want %q", text, tt.want)
+			}
+			qp.SetBounds(0, 0, 80, 24)
+			qp.editor.SelectAll()
+			if text, _ := qp.scriptToRun(); text != tt.want {
+				t.Errorf("selection: scriptToRun = %q, want %q", text, tt.want)
+			}
+		})
+	}
+	qp := NewQueryPanel(newTestApp(), "Query 1")
+	qp.editor.SetText("select 'a\nb'")
+	if text, _ := qp.scriptToRun(); text != "select 'a\nb'" {
+		t.Errorf("no file: scriptToRun = %q, want LF", text)
+	}
+}
+
 // Results To File streams to a temp file and replaces the destination only on
 // Close: a failed or stopped run (Abort) must leave an existing file untouched.
 func TestCSVSinkAbortKeepsAnExistingFileAndCloseReplacesIt(t *testing.T) {
@@ -1321,7 +1385,7 @@ func TestCSVSinkAbortKeepsAnExistingFileAndCloseReplacesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	write := func() *csvSink {
-		sink, err := newCSVSink(path)
+		sink, err := newCSVSink(path, false)
 		if err != nil {
 			t.Fatalf("newCSVSink: %v", err)
 		}
@@ -1367,7 +1431,7 @@ func TestCSVSinkFinishKeepsTheFileOnStopOrError(t *testing.T) {
 			if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			sink, err := newCSVSink(path)
+			sink, err := newCSVSink(path, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1413,7 +1477,7 @@ func TestCSVSinkMatchesCommandLineOutFile(t *testing.T) {
 	dir := t.TempDir()
 	tuiPath, cliPath := filepath.Join(dir, "tui.csv"), filepath.Join(dir, "cli.csv")
 
-	ts, err := newCSVSink(tuiPath)
+	ts, err := newCSVSink(tuiPath, false)
 	if err != nil {
 		t.Fatal(err)
 	}

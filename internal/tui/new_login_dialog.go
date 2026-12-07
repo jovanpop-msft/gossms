@@ -12,7 +12,7 @@ import (
 
 // nloginDBRoles is one online database's assignable role names. "public" is
 // excluded: membership is implicit and ALTER ROLE public ADD MEMBER is a syntax
-// error (same exclusion as pageLoginUserMapping).
+// error (same exclusion as loginUserMappingEdits).
 type nloginDBRoles struct {
 	dbName    string
 	roleNames []string
@@ -163,7 +163,10 @@ func NewNewLoginDialog(app *App) *NewLoginDialog {
 		scriptDatabase: "",
 		fetch:          fetchNewLoginPrefetch,
 		build:          d.buildPages,
-		refresh:        func(sc *db.ServerConn) { d.app.explorer.ReloadFolders(sc, folderOf("", NodeLogins)) },
+		refresh: func(sc *db.ServerConn) {
+			d.app.explorer.ReloadFolders(sc, folderOf("", NodeLogins))
+			d.app.stalePrincipalDetails(sc, nodeData{Type: NodeLogin})
+		},
 	})
 	return d
 }

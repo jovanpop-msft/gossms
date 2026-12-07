@@ -68,8 +68,7 @@ func (am *ActivityMonitor) HandleKey(ev *tcell.EventKey) bool {
 	return am.panned(moved)
 }
 
-// handleRune runs letter shortcuts gated by tab: Pause/Continue and rate on
-// dashboards, Refresh and the option switches on procedure tabs.
+// handleRune routes the common Refresh and the active tab's shortcuts.
 func (am *ActivityMonitor) handleRune(r rune) bool {
 	if pt := am.procTab(); pt != nil {
 		if i := pt.optionByKey(r); i >= 0 {
@@ -78,6 +77,15 @@ func (am *ActivityMonitor) handleRune(r rune) bool {
 		}
 	}
 	switch r {
+	case 'v', 'V':
+		if am.tab != amTabFabricPools {
+			return false
+		}
+		x, y := am.fabric.PoolTools.MenuAnchor(0, am.fabric.PoolRect)
+		am.fabric.ShowPoolMenu(x, y)
+		return true
+	case 'd', 'D':
+		return am.showFabricPinDetails()
 	case 'p', 'P':
 		if !am.tab.canvasTab() {
 			return false
@@ -85,11 +93,7 @@ func (am *ActivityMonitor) handleRune(r rune) bool {
 		am.setPaused(!am.feed().paused)
 		return true
 	case 'r', 'R':
-		pt := am.procTab()
-		if pt == nil {
-			return false
-		}
-		pt.refresh()
+		am.refreshTools.RunCell(0)
 		return true
 	case '+', '=':
 		// Faster: a shorter interval, earlier in the list.
@@ -172,13 +176,28 @@ func (am *ActivityMonitor) press(ev *tcell.EventMouse) bool {
 		am.tabBar().HandleMouse(ev)
 		return true
 	}
+	if am.tab.fabricTab() &&
+		(am.fabric.PoolTools.Press(am.fabric.PoolRect, mx, my, am.app.contextMenu, am.rect) ||
+			am.fabric.NoteRect.Contains(mx, my)) {
+		am.dragZone.Arm(ev, amZoneTools)
+		return true
+	}
 	// Claimed either way, so a disabled control or gap swallows the press.
+	if am.refreshRect.Contains(mx, my) {
+		am.dragZone.Arm(ev, amZoneTools)
+		am.refreshTools.RunCell(0)
+		return true
+	}
+	if am.rect.Contains(mx, my) && my < am.rect.Y+2 {
+		am.dragZone.Arm(ev, amZoneTools)
+		return true
+	}
 	if am.tools.Press(am.toolRect, mx, my, am.app.contextMenu, am.rect) {
 		am.dragZone.Arm(ev, amZoneTools)
 		return true
 	}
 	if am.tab.canvasTab() {
-		if am.scrollbarDrag(ev) {
+		if am.scrollbarDrag(ev, true) {
 			return true
 		}
 		if am.viewRect.Contains(mx, my) {
@@ -203,7 +222,7 @@ func (am *ActivityMonitor) press(ev *tcell.EventMouse) bool {
 // once on the press.
 func (am *ActivityMonitor) routeDrag(ev *tcell.EventMouse, zone amDragZone) bool {
 	if zone == amZoneBars {
-		return am.scrollbarDrag(ev)
+		return am.scrollbarDrag(ev, false)
 	}
 	// The grid extends a block selection, so it needs every held event.
 	if zone == amZoneProcGrid {
@@ -217,12 +236,15 @@ func (am *ActivityMonitor) routeDrag(ev *tcell.EventMouse, zone amDragZone) bool
 // scrollbarDrag hands the event to the scrollbars; core.Viewport's latch keeps
 // control once the pointer leaves the bar.
 //
+// fresh is true from press and false from routeDrag, whose repeats reach a
+// bar only with its latch already set.
+//
 // A move drops a pinned tooltip as wheel and keys do. Returns true for any
 // event the bars took, moved or not: the gesture belongs to the bar.
-func (am *ActivityMonitor) scrollbarDrag(ev *tcell.EventMouse) bool {
+func (am *ActivityMonitor) scrollbarDrag(ev *tcell.EventMouse, fresh bool) bool {
 	vp := am.viewport()
 	x, y := vp.X, vp.Y
-	if !vp.HandleScrollbars(ev) {
+	if !vp.HandleScrollbars(ev, fresh) {
 		return false
 	}
 	am.dragZone.Arm(ev, amZoneBars)

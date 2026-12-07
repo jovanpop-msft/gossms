@@ -8,6 +8,12 @@ import (
 
 // handleKey processes keyboard events; returns true to quit.
 func (a *App) handleKey(ev *tcell.EventKey) (quit bool) {
+	if a.detailBrowser != nil {
+		a.detailBrowser.grid.ResetParentClickPair()
+		if p := a.detailBrowser.objectPane; p != nil {
+			p.child.grid.ResetParentClickPair()
+		}
+	}
 	// Log every key while the diagnostics dialog is open, before anything
 	// consumes it, including clipboard keys and whatever closes the dialog.
 	if kd, ok := builtDialog[*dialogs.KeyDiagnosticsDialog](a); ok && kd.Visible() {
@@ -158,7 +164,9 @@ func (a *App) handleGlobalKey(ev *tcell.EventKey) (handled, quit bool) {
 		if a.panels.HandleKey(ev) {
 			return true, false
 		}
-		a.focusExplorer()
+		if !a.explorerHidden() {
+			a.focusExplorer()
+		}
 		return true, false
 	case tcell.KeyBacktab:
 		// Some terminals send Shift+Tab as Backtab instead of KeyTab+ModShift.
@@ -238,6 +246,22 @@ func (a *App) handleMouse(ev *tcell.EventMouse) {
 		a.gestureOwner.Release()
 	}
 	freshPress := a.buttonPress.Fresh(ev)
+	if db := a.detailBrowser; db != nil {
+		reset := func(pane *DetailBrowser) {
+			interrupt := ev.Buttons() != tcell.ButtonNone && ev.Buttons() != tcell.Button1
+			if freshPress {
+				overGrid := a.panels.ActivePanel() == db && pane.grid.Bounds().Contains(mx, my)
+				interrupt = interrupt || !overGrid || a.overlaySnapshot() != (overlayStack{})
+			}
+			if interrupt {
+				pane.grid.ResetParentClickPair()
+			}
+		}
+		reset(db)
+		if p := db.objectPane; p != nil {
+			reset(p.child)
+		}
+	}
 
 	// An overlay that opened or closed mid-press must not get that button:
 	// ModalDialog.ButtonClicked and ContextMenu.HandleMouse treat the first Button1
@@ -319,7 +343,8 @@ func (a *App) handleMouse(ev *tcell.EventMouse) {
 		return
 	}
 
-	// Explorer/panel splitter drag.
+	// Explorer/panel splitter drag. A collapsed splitter (explorer hidden)
+	// takes nothing, and its empty FirstRect fails the hit test below.
 	if a.explorerSplit.HandleMouse(ev) {
 		a.gestureOwner.Arm(ev, ownerSplitter)
 		a.layoutAll()
@@ -345,7 +370,11 @@ func (a *App) handleMouse(ev *tcell.EventMouse) {
 		return
 	}
 	a.gestureOwner.Arm(ev, ownerPanels)
-	if a.focus != focusOnPanels {
+	inertParent := false
+	if db := a.detailBrowser; db != nil && a.panels.ActivePanel() == db && ev.Buttons() == tcell.Button1 {
+		inertParent = db.inertParentAt(mx, my)
+	}
+	if a.focus != focusOnPanels && !inertParent {
 		a.focusPanels()
 	}
 	a.panels.HandleMouse(ev)
@@ -426,6 +455,8 @@ func (a *App) routeGesture(ev *tcell.EventMouse, region appGestureOwner) {
 			a.layoutAll()
 		}
 	case ownerExplorer:
+		// Still routed after the [x] hid the explorer mid-gesture: its
+		// bounds are empty, and the release clears its own press latch.
 		a.explorer.HandleMouse(ev)
 	case ownerPanels:
 		a.panels.HandleMouse(ev)

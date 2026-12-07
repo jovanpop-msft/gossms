@@ -19,7 +19,7 @@ import (
 //	COMMAND: version
 //	DURATION_MS: 0
 //
-//	VERSION: v0.2.1          Fields, as KEY: value
+//	VERSION: v1.0.0          Fields, as KEY: value
 //
 //	=== DEFINITION (3 lines) ===   a Verbatim field, its lines as they are
 //	CREATE VIEW …
@@ -232,7 +232,8 @@ func textCells(s Set, o Options, line func(string) string) (head []string, rows 
 			case row[i] == nil:
 				cells[i] = line(o.NullText)
 			default:
-				cells[i] = line(clip(*row[i], o.MaxColWidth))
+				kept, marker := clipParts(*row[i], o.MaxColWidth)
+				cells[i] = line(kept) + marker
 			}
 		}
 		rows = append(rows, cells)

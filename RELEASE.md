@@ -4,27 +4,26 @@ What changed in the current goSSMS release. Detail, and every earlier release,
 is in [CHANGELOG.md](CHANGELOG.md). Questions and feedback:
 [goSSMS on Discord](https://discord.gg/7YVKzB3vZ).
 
-## v0.2.1 — 2026-11-17
+## v1.0.0 — 2026-12-01
 
 ### New
 
-- Microsoft Fabric Data Warehouse: own Object Explorer tree, menus, statistics
-  and property pages.
-- Fabric T-SQL in the editor: `QUALIFY`, FROM-first queries, `WINDOW`, `MEDIAN`
-  and `QUANTILE`.
-- Right-click Cut/Copy/Paste menu on every text field.
-- Picture viewer for binary result cells; result export to CSV, TSV, JSON, XML.
-- Profile name on the Object Explorer root; database security nodes.
+- Object Explorer shows the active query database in bold; **Use Database** switches it.
+- Richer Object Explorer Details: columns, keys, constraints, indexes, triggers, statistics, security.
+- Azure SQL Database support in Object Explorer.
+- IntelliSense: `GRANT`/`DENY`/`REVOKE`, `QUALIFY` and `OVER` completion.
+- Microsoft Store packaging.
+- Activity Monitor article.
 
 ### Fixes
 
-- Service Broker statements with `FROM` run whole on F5.
-- Ctrl+C and paste work in plan, Query Store and Log Viewer panels.
-- Line endings and text encodings survive open, save and format.
-- Backup planning refuses invalid cases clearly; unknown encryption modes refused.
-- Config tests no longer touch the real config on Windows and macOS.
+- Names compared by database collation.
+- Stricter CLI parameter and safety checks (dates, money, GUIDs, `char`, `ANSI_DEFAULTS`, `ALTER TABLE`).
+- Plan tree and scrollbar drag gestures.
+- Readable selection colors and emoji icons across themes.
+- Unqualified object completion inserts schema-qualified names.
 
 ### Changes
 
-- `gosmo` v0.3.0, `tuikit` v0.0.3.
-- Connection dialog **Reset** is now **New**.
+- `gosmo` v0.5.0, `tuikit` v0.2.0.
+- Fabric Warehouse uses the bank icon; `master` keeps the database icon.

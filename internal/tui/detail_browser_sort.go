@@ -5,6 +5,7 @@ import (
 
 	dbconn "github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
+	"github.com/radix29/tuikit/theme"
 )
 
 // detail_browser_sort.go is the Object Explorer Details pane's column sort: a
@@ -34,6 +35,63 @@ type detailRows struct {
 	objs []nodeData
 }
 
+// detailRowSource keeps decoration out of loader data and object identity.
+type detailRowSource struct {
+	controls.SliceRowSource
+	cols       []string
+	objs       []nodeData
+	queryStore bool
+}
+
+func (s detailRowSource) CellEmphasis(row, col int) bool {
+	if col < 0 || col > 1 {
+		return false
+	}
+	cells := s.Row(row)
+	if len(cells) == 0 {
+		return false
+	}
+	if s.queryStore {
+		_, report := queryStoreReportByTitle(cells[0])
+		return col == 0 && report
+	}
+	if !isPropertyValueColumns(s.cols) {
+		return false
+	}
+	switch cells[0] {
+	case "Name", "Size", "Size (MB)", "Size on disk":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s detailRowSource) CellPrefix(row, col int) string {
+	// Query Store reports are emphasized report leaves, never prefixed folders.
+	if s.queryStore {
+		return ""
+	}
+	prefix := theme.Active().GridFolderPrefix
+	if col != 0 {
+		return ""
+	}
+	if len(s.objs) == s.Len() {
+		if isFixedExplorerFolder(s.objs[row].Type) {
+			return prefix
+		}
+		return ""
+	}
+	cells := s.Row(row)
+	if isPropertyValueColumns(s.cols) && len(cells) > 1 && cells[1] == detailFolderValue {
+		for t, kind := range nodeKinds {
+			if isFixedExplorerFolder(NodeType(t)) && kind.name == cells[0] {
+				return prefix
+			}
+		}
+	}
+	return ""
+}
+
 // showRows installs a loader's rows, sorted by the order in force. Every path
 // that puts a result on screen goes through it, so a Refresh or a progressive
 // loader's first stage keeps the sort the user picked.
@@ -43,18 +101,30 @@ type detailRows struct {
 // with it, when the columns are the same ones; everything else starts at the
 // top.
 func (db *DetailBrowser) showRows(cols []string, rows [][]string, objs []nodeData) {
+	db.settingRows = true
+	defer func() {
+		db.settingRows = false
+		if db.objectPane != nil {
+			db.objectPane.selectFolder()
+		}
+	}()
 	reload := db.reload
+	if reload.node == db.currentNode && db.base.cols == nil {
+		reload = db.cursorForReload()
+	}
 	db.reload = detailReload{}
 	db.base = detailRows{cols: cols, rows: rows, objs: objs}
 	sorted, sortedObjs, perm := db.sortedRows()
+	source := detailRowSource{SliceRowSource: sorted, cols: cols, objs: sortedObjs,
+		queryStore: db.currentNode != nil && db.currentNode.data.Type == NodeQueryStore}
 	if reload.node == nil || reload.node != db.currentNode || !slices.Equal(reload.cols, cols) {
-		db.grid.SetData(cols, sorted)
+		db.grid.SetSource(cols, source)
 	} else {
-		db.grid.SetDataPreservingView(cols, sorted)
+		db.grid.SetSourcePreservingView(cols, source)
 		// On a miss (the row is gone) the cursor stays on its index.
 		for i := range sorted {
 			if detailRowIDOf(sorted, sortedObjs, i) == reload.id {
-				db.grid.SetSelectedCell(i, reload.col)
+				db.grid.SetCursorCell(i, reload.col)
 				break
 			}
 		}
@@ -75,6 +145,7 @@ type detailReload struct {
 	cols []string
 	col  int
 	id   detailRowID
+	ids  []detailRowID
 }
 
 // detailRowID is what a list-view row stands for across a reload: its object,
@@ -101,16 +172,28 @@ func detailRowIDOf(rows [][]string, objs []nodeData, i int) detailRowID {
 // the refetch of the same node to restore; the zero value when nothing is
 // shown or the cursor is on no row.
 func (db *DetailBrowser) cursorForReload() detailReload {
-	row, col := db.grid.SelectedCell()
-	if db.base.cols == nil || row < 0 || row >= len(db.perm) {
+	row, col := db.grid.CursorCell()
+	if db.base.cols == nil {
+		reload := db.reload
+		if reload.node != db.currentNode || row < 0 || row >= len(reload.ids) {
+			return detailReload{}
+		}
+		reload.id, reload.col = reload.ids[row], col
+		return reload
+	}
+	if row < 0 || row >= len(db.perm) {
 		return detailReload{}
 	}
-	p := db.perm[row]
+	ids := make([]detailRowID, len(db.perm))
+	for i, p := range db.perm {
+		ids[i] = detailRowIDOf(db.base.rows, db.base.objs, p)
+	}
 	return detailReload{
 		node: db.currentNode,
 		cols: db.base.cols,
 		col:  col,
-		id:   detailRowIDOf(db.base.rows, db.base.objs, p),
+		id:   ids[row],
+		ids:  ids,
 	}
 }
 
@@ -186,7 +269,9 @@ func (db *DetailBrowser) resort() {
 		return
 	}
 	sorted, sortedObjs, perm := db.sortedRows()
-	db.grid.SetSourceReordered(db.base.cols, controls.SliceRowSource(sorted), db.perm, perm)
+	source := detailRowSource{SliceRowSource: sorted, cols: db.base.cols, objs: sortedObjs,
+		queryStore: db.currentNode != nil && db.currentNode.data.Type == NodeQueryStore}
+	db.grid.SetSourceReordered(db.base.cols, source, db.perm, perm)
 	db.perm = perm
 	db.setRowObjects(sorted, sortedObjs)
 	db.grid.SetSortIndicator(db.sortColumn())

@@ -10,6 +10,65 @@ import (
 	"github.com/radix29/gossms/internal/db"
 )
 
+func TestSQLKeywordCompletionNewStatementWithoutSemicolon(t *testing.T) {
+	for _, tt := range []struct{ sql, keyword string }{
+		{"SELECT TOP 10 * FROM dbo.Date\n\nSE|", "SELECT"},
+		{"SELECT * FROM dbo.Customers\n  se|", "SELECT"},
+		{"SELECT 1\n\nSE|", "SELECT"},
+		{"SELECT Name FROM dbo.Customers WHERE Id = 1\n\nSE|", "SELECT"},
+		{"SELECT Name FROM dbo.Customers ORDER BY Name DESC\n\nSE|", "SELECT"},
+		{"SELECT * FROM dbo.Customers\n-- next statement\nSE|", "SELECT"},
+		{"SELECT * FROM dbo.Customers\n\nGR|", "GRANT"},
+	} {
+		t.Run(tt.sql, func(t *testing.T) {
+			qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+			lines, row, col := linesAndCursor(t, tt.sql)
+			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			if !containsLabel(items, tt.keyword) {
+				t.Fatalf("items %v missing new statement keyword %q", labels(items), tt.keyword)
+			}
+		})
+	}
+}
+
+func TestSQLKeywordCompletionNewStatementPreservesContinuations(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT * FROM dbo.Customers se|",
+		"SELECT * FROM\n\nSE|",
+		"SELECT Name,\n\nSE|",
+		"SELECT * FROM dbo.Customers WHERE Id =\n\nSE|",
+		"SELECT (SELECT Name FROM dbo.Customers\n\nSE|)",
+		"SELECT CASE WHEN Id = 1 THEN Name\n\nSE| FROM dbo.Customers",
+		"SELECT * FROM dbo.Customers\n\n-- SE|",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+			lines, row, col := linesAndCursor(t, sql)
+			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			if containsLabel(items, "SELECT") {
+				t.Fatalf("items %v treat an alias or unfinished expression as a new statement", labels(items))
+			}
+		})
+	}
+}
+
+func TestSQLKeywordCompletionNewStatementEditor(t *testing.T) {
+	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+	const previous = "SELECT TOP 10 * FROM dbo.Date\n\n"
+	qp.editor.SetText(previous)
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModCtrl))
+	for _, r := range "SE" {
+		qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+	}
+	if !qp.editor.OverlayActive() {
+		t.Fatal("new statement prefix did not open the completion popup")
+	}
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	if got, want := qp.editor.Text(), previous+"SELECT "; got != want {
+		t.Fatalf("completion produced %q, want %q", got, want)
+	}
+}
+
 func TestSQLKeywordCompletionContexts(t *testing.T) {
 	for _, tt := range []struct {
 		sql, label, text string
@@ -576,38 +635,18 @@ func TestSQLKeywordCompletionAcceptsPhrase(t *testing.T) {
 					t.Fatal("keyword popup did not open")
 				}
 				qp.editor.HandleKey(tcell.NewEventKey(accept.key, "", tcell.ModNone))
-				want := tt.want
-				if accept.key == tcell.KeyEnter && softAtAlias[want] {
-					// Where an alias may be typed, Enter is a newline (CompletionItem.Soft).
-					want = tt.before + tt.typed + "\n" + tt.after
-				}
-				if got := qp.editor.Text(); got != want {
-					t.Fatalf("Text() = %q, want %q", got, want)
+				if got := qp.editor.Text(); got != tt.want {
+					t.Fatalf("Text() = %q, want %q", got, tt.want)
 				}
 			})
 		}
 	}
 }
 
-// softAtAlias lists TestSQLKeywordCompletionAcceptsPhrase's cases typed where a
-// new alias could start: Tab takes the keyword, Enter does not.
-var softAtAlias = map[string]bool{
-	"CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN RETURN (SELECT Id FROM dbo.Customers WHERE ); END": true,
-	"SELECT * FROM dbo.Customers WHERE Id IS DISTINCT FROM 1":                                        true,
-	"SELECT * FROM dbo.Customers OUTER APPLY ":                                                       true,
-	"SELECT Name FROM dbo.Customers ORDER BY ":                                                       true,
-	"SELECT Name FROM dbo.Customers ORDER BY Name":                                                   true,
-	"SELECT Name FROM dbo.Customers GROUP /* keep */ BY Name":                                        true,
-}
-
-// A one-letter alias that a keyword starts ("o" / OUTER APPLY, "c" / CROSS
-// JOIN, "o" / ON) stays an alias when Enter ends the line, and Enter after a
-// space or "*" is a newline, not the first keyword offered ("=", FROM).
-func TestSQLKeywordCompletionEnterKeepsAliasAndNewline(t *testing.T) {
+// Enter after a space or "*" is a newline, not the first keyword offered
+// ("=", FROM).
+func TestSQLKeywordCompletionEnterWithNothingTypedIsNewline(t *testing.T) {
 	for _, before := range []string{
-		"SELECT * FROM dbo.Customers o",
-		"SELECT * FROM dbo.Customers c",
-		"SELECT * FROM dbo.Customers c JOIN dbo.Orders o",
 		"SELECT * FROM dbo.Customers WHERE Name ",
 		"SELECT *",
 	} {
@@ -621,6 +660,29 @@ func TestSQLKeywordCompletionEnterKeepsAliasAndNewline(t *testing.T) {
 		qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
 		if got := qp.editor.Text(); got != before+"\n" {
 			t.Errorf("Text() = %q, want %q", got, before+"\n")
+		}
+	}
+}
+
+// A started keyword commits on Enter even where the word could be a new
+// alias (docs/decisions.md, Enter commits a keyword at an alias position):
+// "FROM t WH" Enter is WHERE, as "FROM t WHERE Id = 1 GR" Enter is GROUP BY.
+func TestSQLKeywordCompletionEnterCommitsAtAliasPosition(t *testing.T) {
+	for _, tt := range []struct{ typed, want string }{
+		{"SELECT * FROM dbo.Customers WH", "SELECT * FROM dbo.Customers WHERE "},
+		{"SELECT * FROM dbo.Customers GR", "SELECT * FROM dbo.Customers GROUP BY "},
+		{"SELECT * FROM dbo.Customers c JOIN dbo.Orders o", "SELECT * FROM dbo.Customers c JOIN dbo.Orders ON "},
+	} {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		for _, r := range tt.typed {
+			qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+		}
+		if !qp.editor.OverlayActive() {
+			t.Fatalf("%q: keyword popup did not open", tt.typed)
+		}
+		qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+		if got := qp.editor.Text(); got != tt.want {
+			t.Errorf("%q: Text() = %q, want %q", tt.typed, got, tt.want)
 		}
 	}
 }
@@ -950,8 +1012,8 @@ func TestSQLCompletionPrefixColumnPrecedesPartialReference(t *testing.T) {
 	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
 	lines, row, col := linesAndCursor(t, "SELECT id| FROM dbo.Customers xId")
 	items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
-	if got, want := strings.Join(labels(items), ","), "Id,xId"; got != want {
-		t.Fatalf("matching order = %q, want %q", got, want)
+	if got := labels(items); len(got) < 2 || got[0] != "Id" || got[len(got)-1] != "xId" {
+		t.Fatalf("matching order = %v, want Id first and partial reference xId last", got)
 	}
 }
 
@@ -1064,6 +1126,122 @@ func TestSQLCompletionHavingAggregatesFirst(t *testing.T) {
 	}
 }
 
+func TestSQLCompletionQualifyWindowsAfterColumns(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT Name FROM dbo.Customers c QUALIFY |",
+		"SELECT Name FROM dbo.Customers c QUALIFY Id = 1 AND |",
+		"SELECT Name FROM dbo.Customers c QUALIFY (|)",
+		"SELECT Name FROM dbo.Customers c QUALIFY COALESCE(|, 0) = 1",
+		"FROM dbo.Customers c SELECT Name QUALIFY |",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+			qp.conn.Server = fabricConn(t).Server
+			sysKey := sysCompletionInventoryKey(qp.conn.Opts)
+			qp.app.completion.sysInventories[sysKey] = newCompletionInventory(sysCatalogFixture())
+			lines, row, col := linesAndCursor(t, sql)
+			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			positions := map[string]int{}
+			for i, item := range items {
+				positions[item.Label] = i
+			}
+			for _, pair := range [][2]string{
+				{"Name", "AVG"},
+				{"Name", "ROW_NUMBER"},
+				{"ROW_NUMBER", "ABS"},
+				{"AVG", "ABS"},
+				{"ABS", "dbo"},
+				{"dbo", "sys"},
+			} {
+				before, beforeOK := positions[pair[0]]
+				after, afterOK := positions[pair[1]]
+				if !beforeOK || !afterOK || before >= after {
+					t.Fatalf("%s must precede %s: %v", pair[0], pair[1], labels(items))
+				}
+			}
+		})
+	}
+}
+
+func TestSQLCompletionQualifyContextIsolation(t *testing.T) {
+	for _, tt := range []struct {
+		sql    string
+		fabric bool
+		window bool
+	}{
+		{"SELECT | FROM dbo.Customers", true, true},
+		{"SELECT * FROM dbo.Customers ORDER BY |", true, true},
+		{"SELECT Name FROM dbo.Customers GROUP BY Name HAVING |", true, false},
+		{"SELECT * FROM dbo.Customers WHERE |", true, false},
+		{"SELECT Name FROM dbo.Customers QUALIFY |", false, false},
+		{"SELECT Name FROM dbo.Customers QUALIFY AVG(|) OVER () = 1", true, false},
+		{"SELECT Name FROM dbo.Customers QUALIFY (SELECT | FROM dbo.Orders) = 1", true, true},
+	} {
+		t.Run(tt.sql, func(t *testing.T) {
+			qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+			if tt.fabric {
+				qp.conn.Server = fabricConn(t).Server
+			}
+			lines, row, col := linesAndCursor(t, tt.sql)
+			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			scalar, window := -1, -1
+			for i, item := range items {
+				if item.Detail == "schema" {
+					t.Fatalf("QUALIFY schemas leaked into a different context: %v", labels(items))
+				}
+				switch item.Label {
+				case "ABS":
+					scalar = i
+				case "ROW_NUMBER":
+					window = i
+				}
+			}
+			if tt.fabric && scalar < 0 || (window >= 0) != tt.window || tt.window && window < scalar {
+				t.Fatalf("unexpected function availability/order: %v", labels(items))
+			}
+		})
+	}
+}
+
+func TestSQLCompletionQualifyPrefixBeforePartialColumns(t *testing.T) {
+	objects := testCustomersOrders()
+	objects[0].Columns = append(objects[0].Columns, gosmo.CatalogColumn{Name: "xRANK", DataType: "int"})
+	qp := newTestQueryPanelWithInventory(t, "testdb", objects)
+	qp.conn.Server = fabricConn(t).Server
+	lines, row, col := linesAndCursor(t, "SELECT Name FROM dbo.Customers QUALIFY r|")
+	items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+	window, column := -1, -1
+	for i, item := range items {
+		switch item.Label {
+		case "RANK":
+			window = i
+		case "xRANK":
+			column = i
+			if !item.Partial {
+				t.Fatal("xRANK must remain a partial match")
+			}
+		}
+	}
+	if window < 0 || column <= window {
+		t.Fatalf("prefix window match must precede partial column: %v", labels(items))
+	}
+}
+
+func TestSQLCompletionQualifyWindowPopupAcceptance(t *testing.T) {
+	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+	qp.conn.Server = fabricConn(t).Server
+	qp.editor.SetText("SELECT Name FROM dbo.Customers QUALIFY ")
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModCtrl))
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, "a", tcell.ModNone))
+	if !qp.editor.OverlayActive() {
+		t.Fatal("QUALIFY completion popup did not open")
+	}
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+	if got, want := qp.editor.Text(), "SELECT Name FROM dbo.Customers QUALIFY ANY_VALUE() OVER ()"; got != want {
+		t.Fatalf("accepted text = %q, want %q", got, want)
+	}
+}
+
 func TestSQLCompletionWindowVersion(t *testing.T) {
 	for _, version := range []string{"15.0.2000.5", "16.0.1000.6"} {
 		t.Run(version, func(t *testing.T) {
@@ -1155,7 +1333,7 @@ func TestSQLCompletionContextOrdering(t *testing.T) {
 			qp := newTestQueryPanelWithInventory(t, "aaa_db", testCustomersOrders())
 			lines, row, col := linesAndCursor(t, sql)
 			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
-			want := "dbo,sales,dbo.Customers,dbo.Orders,dbo.vActiveCustomers,sales.Region,GENERATE_SERIES,OPENJSON,OPENROWSET,REGEXP_MATCHES,REGEXP_SPLIT_TO_TABLE,STRING_SPLIT,VECTOR_SEARCH,aaa_db"
+			want := "dbo,sales,dbo.Customers,dbo.Orders,dbo.vActiveCustomers,sales.Region,AI_GENERATE_CHUNKS,GENERATE_SERIES,OPENJSON,OPENROWSET,REGEXP_MATCHES,REGEXP_SPLIT_TO_TABLE,STRING_SPLIT,VECTOR_SEARCH,aaa_db"
 			if got := strings.Join(labels(items), ","); got != want {
 				t.Fatalf("source ordering = %q, want %q", got, want)
 			}
@@ -1570,4 +1748,182 @@ func TestSQLCompletionUserDefinedTypes(t *testing.T) {
 			t.Fatalf("items %v, want system types only", labels(items))
 		}
 	})
+}
+
+// An unqualified user-defined type resolves as the server resolves it: the
+// default schema, then dbo, never another schema (B2); and user-defined types
+// match like catalog names, anywhere in the name and after an open '[' (B3).
+func TestSQLCompletionUserTypeResolution(t *testing.T) {
+	newPanel := func(t *testing.T, defaultSchema string) *QueryPanel {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		inv := qp.app.completion.inventories[completionInventoryKey(qp.conn.Opts, "testdb")]
+		inv.defaultSchema = defaultSchema
+		inv.catalog.Types = []gosmo.CatalogType{
+			{Schema: "a", Name: "Dup", Kind: gosmo.CatalogTableType},
+			{Schema: "dbo", Name: "Dup", Kind: gosmo.CatalogAliasType},
+			{Schema: "dbo", Name: "PostalAddress", Kind: gosmo.CatalogAliasType},
+			{Schema: "dbo", Name: "Phone", Kind: gosmo.CatalogAliasType},
+			{Schema: "x", Name: "Elsewhere", Kind: gosmo.CatalogAliasType},
+			{Schema: "x", Name: "Mine", Kind: gosmo.CatalogTableType},
+			{Schema: "dbo", Name: "Mine", Kind: gosmo.CatalogAliasType},
+		}
+		return qp
+	}
+	for _, tt := range []struct {
+		sql, defaultSchema string
+		want, not          []string
+	}{
+		// B2: a.Dup sorts first but is not where "Dup" resolves.
+		{"CREATE TABLE dbo.T (Home Dup |", "", []string{"NULL", "NOT NULL"}, nil},
+		{"CREATE PROCEDURE dbo.p @rows Dup |", "", []string{"AS", "OUTPUT"}, []string{"READONLY"}},
+		{"DECLARE @x Dup |", "", []string{"="}, nil},
+		// Only in a third schema: unresolved, no follow-up. (A parameter
+		// takes any unknown one-word name as a type, so still gets AS/OUTPUT,
+		// never READONLY.)
+		{"CREATE TABLE dbo.T (Home Elsewhere |", "", nil, []string{"NULL", "NOT NULL"}},
+		{"CREATE PROCEDURE dbo.p @m Mine |", "y", []string{"AS", "OUTPUT"}, []string{"READONLY"}},
+		// The default schema comes before dbo.
+		{"CREATE PROCEDURE dbo.p @m Mine |", "x", []string{"READONLY"}, []string{"OUTPUT"}},
+		{"CREATE PROCEDURE dbo.p @m Mine |", "", []string{"AS", "OUTPUT"}, []string{"READONLY"}},
+		// B3: contains, and after an open '['.
+		{"CREATE TABLE dbo.T (Home addr|", "", []string{"dbo.PostalAddress"}, []string{"dbo.Phone"}},
+		{"CREATE TABLE dbo.T (Home [ph|", "", []string{"dbo.Phone"}, []string{"dbo.PostalAddress", "INT", "NULL"}},
+		{"CREATE TABLE dbo.T (Home [ph|]", "", []string{"dbo.Phone"}, nil},
+		{"CREATE TABLE dbo.T (Home dbo.addr|", "", []string{"dbo.PostalAddress"}, []string{"dbo.Phone"}},
+		{"CREATE TABLE dbo.T (Home dbo.[ph|", "", []string{"dbo.Phone"}, []string{"dbo.PostalAddress", "dbo.Customers"}},
+		{"CREATE PROCEDURE dbo.p @h [ph|", "", []string{"dbo.Phone"}, []string{"INT"}},
+		{"DECLARE @x [ph|", "", []string{"dbo.Phone"}, []string{"INT"}},
+		// '[' outside a type position keeps the catalog answer.
+		{"SELECT * FROM [Cus|", "", []string{"dbo.Customers"}, []string{"dbo.Phone"}},
+	} {
+		t.Run(tt.defaultSchema+" "+tt.sql, func(t *testing.T) {
+			qp := newPanel(t, tt.defaultSchema)
+			lines, row, col := linesAndCursor(t, tt.sql)
+			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			for _, label := range tt.want {
+				if !containsLabel(items, label) {
+					t.Errorf("%q missing: %v", label, labels(items))
+				}
+			}
+			for _, label := range tt.not {
+				if containsLabel(items, label) {
+					t.Errorf("%q offered: %v", label, labels(items))
+				}
+			}
+		})
+	}
+	t.Run("a mid-name hit is Partial", func(t *testing.T) {
+		qp := newPanel(t, "")
+		lines, row, col := linesAndCursor(t, "CREATE TABLE dbo.T (Home addr|")
+		items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		for _, item := range items {
+			if item.Label == "dbo.PostalAddress" && !item.Partial {
+				t.Fatalf("item = %+v, want Partial", item)
+			}
+		}
+	})
+	t.Run("an open bracket is replaced with the qualified name", func(t *testing.T) {
+		qp := newPanel(t, "")
+		lines, row, col := linesAndCursor(t, "CREATE TABLE dbo.T (Home [ph|")
+		items, replace := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		if len(items) != 1 || items[0].Text != "dbo.Phone" || replace != len("CREATE TABLE dbo.T (Home ") {
+			t.Fatalf("items %+v at %d", items, replace)
+		}
+	})
+	t.Run("an open bracket after a schema is replaced with the bare name", func(t *testing.T) {
+		qp := newPanel(t, "")
+		lines, row, col := linesAndCursor(t, "CREATE TABLE dbo.T (Home dbo.[ph|")
+		items, replace := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		if len(items) != 1 || items[0].Text != "Phone" || replace != len("CREATE TABLE dbo.T (Home dbo.") {
+			t.Fatalf("items %+v at %d", items, replace)
+		}
+	})
+}
+
+// TestSQLCompletionDataTypePositions covers the data-type positions outside
+// CREATE TABLE and routine headers (dataTypePosition): each offers types, not
+// the object list, and the follow-up after a written type.
+func TestSQLCompletionDataTypePositions(t *testing.T) {
+	newPanel := func(t *testing.T) *QueryPanel {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		inv := qp.app.completion.inventories[completionInventoryKey(qp.conn.Opts, "testdb")]
+		inv.catalog.Types = []gosmo.CatalogType{
+			{Schema: "dbo", Name: "Phone", Kind: gosmo.CatalogAliasType},
+			{Schema: "geo", Name: "Point 3", Kind: gosmo.CatalogClrType},
+			{Schema: "dbo", Name: "Rows", Kind: gosmo.CatalogTableType},
+		}
+		return qp
+	}
+	objects := []string{"dbo.Customers", "dbo.vActiveCustomers", "sales.Region", "dbo"}
+	for _, tt := range []struct {
+		sql       string
+		want, not []string
+	}{
+		// DECLARE: scalar, alias, CLR and table types, TABLE and CURSOR; no
+		// text/ntext/image (Msg 2739).
+		{"DECLARE @x |", []string{"INT", "ROWVERSION", "dbo.Phone", "geo.[Point 3]", "dbo.Rows", "TABLE", "CURSOR"}, append([]string{"TEXT", "NTEXT", "IMAGE"}, objects...)},
+		{"DECLARE @x i|", []string{"INT"}, objects},
+		{"DECLARE @x AS i|", []string{"INT"}, objects},
+		{"DECLARE @x ph|", []string{"dbo.Phone"}, objects},
+		{"DECLARE @a INT = 1, @b |", []string{"INT", "dbo.Phone"}, objects},
+		{"DECLARE @a INT = dbo.f(1, 2), @b |", []string{"INT"}, objects},
+		{"DECLARE @x INT |", []string{"="}, append([]string{"INT"}, objects...)},
+		{"DECLARE @x VARCHAR(10) |", []string{"="}, objects},
+		{"DECLARE @x NVARCHAR(|", []string{"MAX"}, objects},
+		{"DECLARE @t dbo.Rows |", nil, append([]string{"="}, objects...)},
+		{"DECLARE @t TABLE |", nil, objects},
+		{"DECLARE @t TABLE (a i|", []string{"INT"}, objects},
+		{"DECLARE @t TABLE (a INT, b |", []string{"INT", "dbo.Phone"}, append([]string{"dbo.Rows"}, objects...)},
+		{"DECLARE @t TABLE (a INT |", []string{"NULL", "NOT NULL"}, objects},
+		{"CREATE PROCEDURE dbo.p AS BEGIN DECLARE @x |", []string{"INT", "dbo.Phone"}, objects},
+		// CAST/CONVERT: system and CLR types, never alias or table types.
+		{"SELECT CAST(1 AS |", []string{"INT", "geo.[Point 3]"}, append([]string{"dbo.Phone", "dbo.Rows", "TABLE"}, objects...)},
+		{"SELECT TRY_CAST('1' AS d|", []string{"DATE", "DECIMAL"}, objects},
+		{"SELECT CAST(Name AS NVARCHAR(| FROM dbo.Customers", []string{"MAX"}, []string{"Name"}},
+		{"SELECT CONVERT(i|", []string{"INT"}, objects},
+		{"SELECT TRY_CONVERT(|", []string{"INT", "geo.[Point 3]"}, append([]string{"dbo.Phone"}, objects...)},
+		{"SELECT CAST((SELECT TOP (1) Id AS x FROM dbo.Orders) AS |", []string{"INT"}, objects},
+		// ALTER TABLE: system, alias and CLR types; NULL/NOT NULL after.
+		{"ALTER TABLE dbo.T ADD c i|", []string{"INT"}, objects},
+		{"ALTER TABLE dbo.T ADD c |", []string{"INT", "dbo.Phone", "geo.[Point 3]"}, append([]string{"dbo.Rows"}, objects...)},
+		{"ALTER TABLE dbo.T ADD a INT, b |", []string{"INT"}, objects},
+		{"ALTER TABLE dbo.T ADD c INT |", []string{"NULL", "NOT NULL"}, objects},
+		{"ALTER TABLE dbo.T ALTER COLUMN c n|", []string{"NVARCHAR", "NCHAR"}, objects},
+		{"ALTER TABLE dbo.T ALTER COLUMN c NVARCHAR(20) NOT |", []string{"NULL"}, []string{"NOT NULL"}},
+		// CREATE TYPE … FROM: system base types only (Msg 222 and kin).
+		{"CREATE TYPE dbo.X FROM n|", []string{"NVARCHAR", "NUMERIC"}, objects},
+		{"CREATE TYPE dbo.X FROM |", []string{"INT", "TEXT"}, append([]string{"XML", "SYSNAME", "GEOGRAPHY", "ROWVERSION", "dbo.Phone", "geo.[Point 3]"}, objects...)},
+		{"CREATE TYPE dbo.X FROM INT |", []string{"NULL", "NOT NULL"}, objects},
+		// Qualified: the schema's types the position takes.
+		{"DECLARE @x dbo.|", []string{"dbo.Phone", "dbo.Rows"}, []string{"dbo.Customers"}},
+		{"SELECT CAST(1 AS geo.|", []string{"geo.[Point 3]"}, nil},
+		{"SELECT CAST(1 AS dbo.|", nil, []string{"dbo.Phone", "dbo.Customers"}},
+		{"ALTER TABLE dbo.T ADD c dbo.|", []string{"dbo.Phone"}, []string{"dbo.Rows", "dbo.Customers"}},
+		// Negative rows: positions that keep today's answer.
+		{"SELECT CAST(N| AS INT) FROM dbo.Customers", []string{"Name"}, []string{"INT", "NVARCHAR"}},
+		{"SELECT CONVERT(INT, N|) FROM dbo.Customers", []string{"Name"}, []string{"NVARCHAR"}},
+		{"SELECT CONVERT(N|", nil, []string{"Name"}},
+		{"SELECT CAST(Id AS INT) FROM |", []string{"dbo.Customers"}, []string{"INT"}},
+		{"DECLARE c CURSOR FOR SELECT | FROM dbo.Customers", []string{"Name"}, []string{"INT"}},
+		{"DECLARE @x INT = | FROM dbo.Customers", nil, []string{"INT", "="}},
+		{"DECLARE @x INT\nSELECT | FROM dbo.Customers", []string{"Name"}, []string{"INT"}},
+		{"ALTER TABLE |", []string{"dbo.Customers"}, []string{"INT"}},
+		{"SELECT * FROM dbo.|", []string{"dbo.Customers"}, []string{"dbo.Phone"}},
+	} {
+		t.Run(tt.sql, func(t *testing.T) {
+			qp := newPanel(t)
+			lines, row, col := linesAndCursor(t, tt.sql)
+			items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			for _, label := range tt.want {
+				if !containsLabel(items, label) {
+					t.Errorf("%q missing: %v", label, labels(items))
+				}
+			}
+			for _, label := range tt.not {
+				if containsLabel(items, label) {
+					t.Errorf("%q offered: %v", label, labels(items))
+				}
+			}
+		})
+	}
 }

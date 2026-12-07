@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/layout"
+	"github.com/radix29/tuikit/theme"
 )
 
 // newTestActivityMonitor builds a bound panel over a never-opened connection; a
@@ -49,13 +52,183 @@ func amRune(am *ActivityMonitor, r rune) bool {
 	return am.HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
 }
 
+func TestActivityMonitorHeadingUsesPanelTitleStyle(t *testing.T) {
+	saved := *theme.Active()
+	defer theme.SetPalette(saved)
+	native := newTestActivityMonitor(130, 30)
+	fabric := newFabricActivityMonitor(t)
+	defer native.Close()
+	defer fabric.Close()
+	at := time.Date(2026, 12, 5, 12, 34, 56, 0, time.UTC)
+	native.act.sampleAt = at
+	fabric.fabric.sampleAt = at
+	for _, palette := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro} {
+		theme.SetPalette(palette)
+		for _, am := range []*ActivityMonitor{native, fabric} {
+			for _, tab := range am.visibleTabs() {
+				am.setTab(tab)
+				for _, width := range []int{12, 130} {
+					am.SetBounds(3, 2, width, 30)
+					var heading, secondRow string
+					for _, active := range []bool{false, true, false} {
+						am.SetActive(active)
+						c := core.NewBuffer(width+6, 34)
+						am.Draw(c)
+						want := core.NewBuffer(width+6, 34)
+						layout.DrawTitleBar(want, am.rect, "", active, "")
+						for x := am.rect.X; x < am.rect.Right(); x++ {
+							if am.refreshRect.Contains(x, am.rect.Y) {
+								continue
+							}
+							_, gotStyle, _ := c.Get(x, am.rect.Y)
+							_, wantStyle, _ := want.Get(x, am.rect.Y)
+							if gotStyle != wantStyle {
+								t.Fatalf("%s width %d active %v: title style at %d = %v, want %v",
+									amTabLabels[tab], width, active, x, gotStyle, wantStyle)
+							}
+						}
+						if heading == "" {
+							heading, secondRow = c.Row(am.rect.Y), c.Row(am.rect.Y+1)
+						} else if c.Row(am.rect.Y) != heading || c.Row(am.rect.Y+1) != secondRow {
+							t.Fatal("focus changed the heading text or the next row")
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestActivityMonitorRefreshIconAndSpacerAreSharedAcrossEngines(t *testing.T) {
+	native, fabric := newTestActivityMonitor(130, 30), newFabricActivityMonitor(t)
+	defer native.Close()
+	at := time.Date(2026, 12, 5, 12, 34, 56, 0, time.UTC)
+	for _, am := range []*ActivityMonitor{native, fabric} {
+		for _, f := range []*amFeed{&am.act, &am.td, &am.inst.amFeed, &am.fabric.amFeed} {
+			f.setSampleTime(at)
+			f.collecting = true
+		}
+		am.blk.sampleAt, am.sess.sampleAt = at, at
+		for _, tab := range am.visibleTabs() {
+			am.tab = tab
+			am.SetBounds(3, 2, 130, 30)
+			c := core.NewBuffer(136, 34)
+			am.Draw(c)
+			want := "Refresh time: " + at.Local().Format("15:04:05 -07:00") + " " + refreshButtonLabel + " "
+			if !strings.HasSuffix(c.Row(am.rect.Y), want+"   ") {
+				t.Fatalf("%s: want timestamp then title refresh icon, got %q", amTabLabels[tab], c.Row(am.rect.Y))
+			}
+			if am.refreshRect != layout.TitleBarRightRect(am.rect, refreshButtonLabel) ||
+				am.tabRect.Y != am.rect.Y+2 || am.toolRect.Y != am.tabRect.Y+1 {
+				t.Fatal("native and Fabric must share title, one spacer, tabs and toolbar geometry")
+			}
+			if strings.TrimSpace(c.Row(am.rect.Y+1)) != "" ||
+				amRowsContain(c.Rows(), "Period:") {
+				t.Fatal("the shared spacer must be empty, with no Period row")
+			}
+			calls := 0
+			am.refreshTools.Cells[0].Action = func() { calls++ }
+			for range 3 {
+				am.HandleMouse(tcell.NewEventMouse(am.refreshRect.X+1, am.refreshRect.Y, tcell.Button1, 0))
+			}
+			am.HandleMouse(tcell.NewEventMouse(am.refreshRect.X+1, am.refreshRect.Y, tcell.ButtonNone, 0))
+			amRune(am, 'r')
+			if calls != 2 {
+				t.Fatal("the icon must refresh once per click and retain the R shortcut")
+			}
+		}
+	}
+}
+
+func TestActivityMonitorNativeHeadingPrecedesTabsWithoutFabricControls(t *testing.T) {
+	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabSessions, amTabBlock, amTabInstance} {
+		t.Run(amTabLabels[tab], func(t *testing.T) {
+			am := newTestActivityMonitor(130, 40)
+			am.tab = tab
+			am.act.sampleTime, am.td.sampleTime, am.inst.sampleTime = "15:32:45", "15:33:01", "15:34:12"
+			wantTime := am.feed().sampleTime
+			if pt := am.procTab(); pt != nil {
+				pt.sampleAt = time.Date(2026, 12, 4, 15, 35, 0, 0, time.UTC)
+				wantTime = pt.sampleAt.Local().Format("15:04:05 -07:00")
+			}
+			am.SetBounds(3, 2, 130, 40)
+			c := core.NewBuffer(136, 44)
+			am.Draw(c)
+			rows := c.Rows()
+			heading := rows[am.rect.Y]
+			for _, want := range []string{"SQLDEMO01", "Refresh time: " + wantTime} {
+				if !strings.Contains(heading, want) {
+					t.Fatalf("shared heading missing %q: %q", want, heading)
+				}
+			}
+			if am.tabRect.Y != am.rect.Y+2 || am.toolRect.Y != am.tabRect.Y+1 {
+				t.Fatal("want heading, one empty spacer, tabs, then per-tab controls")
+			}
+			for x := am.rect.X; x < am.rect.Right(); x++ {
+				text, style, _ := c.Get(x, am.rect.Y+1)
+				if text != " " || style.GetBackground() != theme.Active().ChartSectionBg {
+					t.Fatal("the spacer must stay empty with the section background")
+				}
+			}
+			top := strings.Join(rows[am.rect.Y:am.tabRect.Y], "\n")
+			for _, unwanted := range []string{"Warehouse:", "local;", "Period:", "Refresh rate:", "History:"} {
+				if strings.Contains(top, unwanted) {
+					t.Fatalf("native heading gained unwanted Fabric metadata/control %q", unwanted)
+				}
+			}
+			if strings.Count(strings.Join(rows, "\n"), "SQLDEMO01") != 1 {
+				t.Fatal("server identity is duplicated inside the active tab")
+			}
+			if strings.Contains(rows[am.toolRect.Y], am.feed().sampleTime) {
+				t.Fatal("refresh time is still duplicated in the per-tab toolbar")
+			}
+			if tab == amTabHistory || tab == amTabSample {
+				if row := rows[am.toolRect.Bottom()]; !strings.Contains(row, "SQL SERVER ACTIVITY") {
+					t.Fatalf("the first section must immediately follow the refresh controls: %q", row)
+				}
+			}
+			if tab.canvasTab() {
+				if !strings.Contains(rows[am.toolRect.Y], am.feed().rateLabels[am.feed().rateIdx]) {
+					t.Fatal("the existing per-tab rate selector disappeared")
+				}
+				if !am.panned(am.viewport().ScrollBy(0, 5)) {
+					t.Fatal("fixture did not scroll the native dashboard")
+				}
+				am.Draw(c)
+				if c.Row(am.rect.Y) != heading {
+					t.Fatal("scrolling moved the shared server/refresh heading")
+				}
+			}
+		})
+	}
+}
+
+func TestActivityMonitorNativeHeadingClipsToShortPanel(t *testing.T) {
+	am := newTestActivityMonitor(40, 30)
+	for _, height := range []int{0, 1, 2, 3, 4, 5} {
+		am.SetBounds(3, 2, 40, height)
+		c := core.NewBuffer(46, height+4)
+		c.Fill('!', theme.StylePanel())
+		am.Draw(c)
+		for y := range height + 4 {
+			for x := range 46 {
+				if !am.rect.Contains(x, y) {
+					if text, _, _ := c.Get(x, y); text != "!" {
+						t.Fatalf("height %d painted outside the panel at %d,%d", height, x, y)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestActivityMonitorDrawsTabsAndDashboard(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
 	rows := amRender(am, 100, 30)
 
 	for _, want := range []string{"History", "Sample", "TempDB", "Sessions", "Block"} {
-		if !strings.Contains(rows[0], want) {
-			t.Errorf("tab row = %q, missing the %s tab", rows[0], want)
+		if !strings.Contains(rows[am.tabRect.Y], want) {
+			t.Errorf("tab row = %q, missing the %s tab", rows[am.tabRect.Y], want)
 		}
 	}
 	if !amRowsContain(rows, "SQL SERVER ACTIVITY") {
@@ -71,18 +244,20 @@ func TestActivityMonitorToolbarFollowsTheActiveTab(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
 	rows := amRender(am, 100, 30)
 	for _, want := range []string{"Refresh rate:", "2 s", "10 s", "Pause"} {
-		if !strings.Contains(rows[1], want) {
-			t.Errorf("History toolbar = %q, missing %q", rows[1], want)
+		if !strings.Contains(rows[am.toolRect.Y], want) {
+			t.Errorf("History toolbar = %q, missing %q", rows[am.toolRect.Y], want)
 		}
 	}
 
 	am.setTab(amTabSessions)
+	am.sess.sampleAt = time.Now()
+	am.buildTools()
 	rows = amRender(am, 100, 30)
-	if !strings.Contains(rows[1], "Refresh") {
-		t.Errorf("Sessions toolbar = %q, want a manual Refresh button", rows[1])
+	if strings.Contains(rows[am.toolRect.Y], "Refresh") || !strings.Contains(rows[am.rect.Y], refreshButtonLabel) {
+		t.Fatal("Sessions must use the shared heading Refresh, not a local button")
 	}
-	if strings.Contains(rows[1], "Pause") || strings.Contains(rows[1], "Refresh rate:") {
-		t.Errorf("Sessions toolbar = %q, want no auto-refresh controls", rows[1])
+	if strings.Contains(rows[am.toolRect.Y], "Pause") || strings.Contains(rows[am.toolRect.Y], "Refresh rate:") {
+		t.Errorf("Sessions toolbar = %q, want no auto-refresh controls", rows[am.toolRect.Y])
 	}
 }
 
@@ -93,8 +268,8 @@ func TestActivityMonitorPauseAndRate(t *testing.T) {
 		t.Fatal("Pause was not handled on the History tab")
 	}
 	rows := amRender(am, 100, 30)
-	if !strings.Contains(rows[1], "Continue") {
-		t.Errorf("toolbar = %q, want the button to read Continue while paused", rows[1])
+	if !strings.Contains(rows[am.toolRect.Y], "Continue") {
+		t.Errorf("toolbar = %q, want the button to read Continue while paused", rows[am.toolRect.Y])
 	}
 	if !amRowsContain(rows, "PAUSED") {
 		t.Error("a paused collector isn't marked in the dashboard header")
@@ -112,38 +287,145 @@ func TestActivityMonitorPauseAndRate(t *testing.T) {
 	if got := am.act.rate().Seconds(); got != 3 {
 		t.Errorf("rate = %vs, want 3s after one step slower", got)
 	}
-	if !amRowsContain(amRender(am, 100, 30), "3 sec") {
-		t.Error("the header doesn't report the selected resolution")
+	if !strings.Contains(amRender(am, 100, 30)[am.toolRect.Y], "3 s") || !am.tools.Cells[1].Selected {
+		t.Error("the refresh control doesn't report the selected rate")
 	}
 }
 
-// The dashboard header scrolls away on a narrow terminal, so the toolbar
-// reports the collector's real state on a fixed row.
-func TestActivityMonitorToolbarReportsCollectorState(t *testing.T) {
+func TestActivityMonitorSharedRefreshTargetsOnlyTheActiveFeed(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
-
-	full := am.collectionState()[0]
-	if !strings.Contains(full, "not collecting") {
-		t.Errorf("state = %q, want it to say nothing is being collected", full)
+	defer am.Close()
+	runners := []*fabricRunnerTest{{}, {}, {}}
+	for i, f := range []*amFeed{&am.act, &am.td, &am.inst.amFeed} {
+		f.runner, f.started, f.collecting, f.paused = runners[i], true, true, true
+		f.setSampleTime(time.Now())
 	}
-	if !strings.Contains(full, am.act.status) {
-		t.Errorf("state = %q, want it to carry the collector's status %q", full, am.act.status)
-	}
-
-	am.act.collecting = true
-	if got := am.collectionState()[0]; strings.Contains(got, "not collecting") {
-		t.Errorf("state = %q, want it to say collection is running", got)
-	}
-
-	// Every fallback still says whether collection stopped.
-	am.setPaused(true)
-	for _, got := range am.collectionState() {
-		if !strings.Contains(got, "PAUSED") {
-			t.Errorf("state variant %q doesn't mark the collector paused", got)
+	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabInstance} {
+		am.tab = tab
+		am.SetBounds(3, 2, 100, 30)
+		before := []int{runners[0].triggers, runners[1].triggers, runners[2].triggers}
+		if !amRune(am, 'r') {
+			t.Fatalf("%s: Refresh key was not handled", amTabLabels[tab])
+		}
+		rows := amRender(am, 106, 34)
+		row := rows[am.rect.Y]
+		x := am.refreshRect.X
+		if !strings.HasSuffix(string([]rune(row)[:am.rect.Right()]), refreshButtonLabel+" ") {
+			t.Fatalf("%s: Refresh icon is not right-aligned on the title row: %q", amTabLabels[tab], row)
+		}
+		for range 3 {
+			am.HandleMouse(tcell.NewEventMouse(x+1, am.rect.Y, tcell.Button1, 0))
+		}
+		am.HandleMouse(tcell.NewEventMouse(x+1, am.rect.Y, tcell.ButtonNone, 0))
+		for i, f := range []*amFeed{&am.act, &am.td, &am.inst.amFeed} {
+			want := before[i]
+			if f == am.feed() {
+				want += 2
+			}
+			if runners[i].triggers != want || !f.paused {
+				t.Fatalf("%s: runner %d got %d triggers, want %d, paused=%v",
+					amTabLabels[tab], i, runners[i].triggers, want, f.paused)
+			}
+		}
+		if am.tooltip != nil {
+			t.Fatal("Refresh pinned a chart")
+		}
+		for _, cell := range am.tools.Cells {
+			if cell.Label == "Refresh" {
+				t.Fatal("Refresh remained in the lower toolbar")
+			}
+		}
+		for _, size := range [][2]int{{6, 30}, {100, 0}} {
+			am.SetBounds(0, 0, size[0], size[1])
+			if !am.refreshTools.Cells[0].Rect.IsZero() ||
+				am.HandleMouse(tcell.NewEventMouse(95, 1, tcell.Button1, 0)) {
+				t.Fatal("a clipped Refresh button retained an invisible hit target")
+			}
+			am.HandleMouse(tcell.NewEventMouse(95, 1, tcell.ButtonNone, 0))
 		}
 	}
-	if !strings.Contains(amRender(am, 100, 30)[1], "PAUSED") {
-		t.Error("the toolbar row doesn't show the collector as paused")
+}
+
+func TestActivityMonitorInitialRefreshIndicator(t *testing.T) {
+	am := newTestActivityMonitor(130, 30)
+	defer am.Close()
+	for _, tc := range []struct {
+		collecting bool
+		status     string
+		at         time.Time
+		want       bool
+	}{
+		{true, "", time.Time{}, true},
+		{true, "read failed", time.Time{}, false},
+		{false, "", time.Time{}, false},
+		{true, "", time.Now(), false},
+	} {
+		am.act.collecting, am.act.status = tc.collecting, tc.status
+		am.act.setSampleTime(tc.at)
+		am.buildTools()
+		if row := amRender(am, 130, 30)[0]; strings.Contains(row, "Refreshing") != tc.want {
+			t.Fatalf("collecting=%v status=%q at=%v: header %q", tc.collecting, tc.status, tc.at, row)
+		}
+		if amRowsContain(am.canvas.Rows(), "Refreshing") {
+			t.Fatal("the header's loading animation leaked into chart time axes")
+		}
+	}
+}
+
+func TestActivityMonitorRefreshDuringInitialDial(t *testing.T) {
+	am := newTestActivityMonitor(130, 30)
+	defer am.Close()
+	am.act.collecting = false
+	am.connecting = true
+	am.app.statusText = "Connecting"
+	am.buildTools()
+	amRune(am, 'r')
+	if am.app.statusText != "Connecting" {
+		t.Fatal("Refresh reported a disconnected source while its initial dial was in progress")
+	}
+	am.connecting = false
+	am.buildTools()
+	amRune(am, 'r')
+	if !strings.Contains(am.app.statusText, "Not connected") {
+		t.Fatal("a disconnected source lost its Refresh refusal reason")
+	}
+}
+
+func TestActivityMonitorToolbarShowsOnlyCollectorMessages(t *testing.T) {
+	native := newTestActivityMonitor(240, 40)
+	defer native.Close()
+	fabric := newFabricActivityMonitor(t)
+	for _, am := range []*ActivityMonitor{native, fabric} {
+		tabs := []amTab{amTabHistory, amTabSample, amTabTempDB, amTabInstance}
+		if am == fabric {
+			tabs = []amTab{amTabFabricPools, amTabFabricWarehouse}
+		}
+		for _, tab := range tabs {
+			am.tab = tab
+			am.SetBounds(0, 0, 240, 40)
+			f := am.feed()
+			for _, paused := range []bool{false, true} {
+				f.paused = paused
+				for _, message := range []string{"", "Permission denied", collectionStoppedStatus} {
+					f.status = message
+					f.collecting = message != collectionStoppedStatus
+					am.buildTools()
+					rows := amRender(am, 240, 40)
+					row := rows[am.toolRect.Y]
+					for _, redundant := range []string{"collecting", " sec)", "/bucket)", "PAUSED"} {
+						if strings.Contains(row, redundant) {
+							t.Fatalf("%s: redundant collector text %q remains in %q", amTabLabels[tab], redundant, row)
+						}
+					}
+					if message != "" && !strings.Contains(row, message) {
+						t.Fatalf("%s: removing collecting lost message %q", amTabLabels[tab], message)
+					}
+					if strings.Contains(rows[am.rect.Y], "PAUSED") != paused {
+						t.Fatalf("%s: removing collecting changed the paused heading", amTabLabels[tab])
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -151,13 +433,14 @@ func TestActivityMonitorToolbarReportsCollectorState(t *testing.T) {
 func TestActivityMonitorToolbarStateDoesNotOverlapControls(t *testing.T) {
 	for _, w := range []int{60, 80, 100, 150} {
 		am := newTestActivityMonitor(w, 30)
-		row := amRender(am, w, 30)[1]
+		am.act.status = "Source unavailable"
+		row := amRender(am, w, 30)[am.toolRect.Y]
 		for _, label := range []string{"2 s", "10 s", "Pause"} {
 			if !strings.Contains(row, " "+label+" ") {
 				t.Errorf("at width %d the toolbar row %q lost %q", w, row, label)
 			}
 		}
-		if controls := string([]rune(row)[:am.toolsEnd]); strings.Contains(controls, "collecting") {
+		if controls := string([]rune(row)[:am.toolsEnd]); strings.Contains(controls, am.act.status) {
 			t.Errorf("at width %d the state text was drawn among the controls: %q", w, controls)
 		}
 	}
@@ -176,8 +459,8 @@ func TestActivityMonitorControlsAreTabGated(t *testing.T) {
 	}
 
 	am.setTab(amTabHistory)
-	if amRune(am, 'r') {
-		t.Error("the placeholder Refresh was accepted on the History tab")
+	if !amRune(am, 'r') {
+		t.Error("the common Refresh key was not accepted on the History tab")
 	}
 }
 
@@ -295,6 +578,48 @@ func TestActivityMonitorHeldClickFiresOnce(t *testing.T) {
 	}
 }
 
+func TestActivityMonitorChromeDragDoesNotActivateControls(t *testing.T) {
+	for _, fabric := range []bool{false, true} {
+		for _, spacer := range []bool{false, true} {
+			for _, target := range []string{"refresh", "tab"} {
+				t.Run(fmt.Sprintf("fabric=%v/spacer=%v/%s", fabric, spacer, target), func(t *testing.T) {
+					am := newTestActivityMonitor(140, 30)
+					if fabric {
+						am.Close()
+						am = newFabricActivityMonitor(t)
+						am.SetBounds(0, 0, 140, 30)
+					}
+					t.Cleanup(am.Close)
+					am.feed().sampleAt = time.Now()
+					am.layoutTools()
+					refreshes := 0
+					am.refreshTools.Cells[0].Disabled = false
+					am.refreshTools.Cells[0].Action = func() { refreshes++ }
+					x, y := am.rect.X+2, am.rect.Y
+					if spacer {
+						y++
+					}
+					am.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+					before := am.tab
+					toX, toY := am.refreshRect.X+1, am.refreshRect.Y
+					if target == "tab" {
+						toX, toY = am.tabBar().Segments()[1][0].X+1, am.tabRect.Y
+					}
+					am.HandleMouse(tcell.NewEventMouse(toX, toY, tcell.Button1, tcell.ModNone))
+					if refreshes != 0 || am.tab != before {
+						t.Fatal("a drag starting on title/spacer activated a control")
+					}
+					am.HandleMouse(tcell.NewEventMouse(toX, toY, tcell.ButtonNone, tcell.ModNone))
+					amClick(am, toX, toY)
+					if target == "refresh" && refreshes != 1 || target == "tab" && am.tab == before {
+						t.Fatal("releasing a chrome drag must allow the next fresh control click")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestActivityMonitorWheelScrolls(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
 	mx, my := am.viewRect.X+2, am.viewRect.Y+2
@@ -343,8 +668,8 @@ func TestShowActivityMonitorReusesThePanel(t *testing.T) {
 func TestActivityMonitorTinyBounds(t *testing.T) {
 	am := newTestActivityMonitor(20, 3)
 	rows := amRender(am, 20, 3)
-	if !strings.Contains(rows[0], "History") {
-		t.Errorf("tab row = %q, want it to survive a 20×3 panel", rows[0])
+	if !strings.Contains(rows[am.tabRect.Y], "History") {
+		t.Errorf("tab row = %q, want it to survive a 20×3 panel", rows[am.tabRect.Y])
 	}
 }
 
@@ -811,8 +1136,8 @@ func TestActivityMonitorCollectorStoppedClearsCollecting(t *testing.T) {
 	if am.act.status != collectionStoppedStatus {
 		t.Errorf("status = %q, want %q for a Run that returned without reporting why", am.act.status, collectionStoppedStatus)
 	}
-	if state := am.collectionState(); !strings.Contains(state[len(state)-1], "not collecting") {
-		t.Errorf("collectionState() = %q, want it to say collection stopped", state)
+	if got := am.collectionText(); got != collectionStoppedStatus {
+		t.Errorf("collector message = %q, want %q", got, collectionStoppedStatus)
 	}
 }
 

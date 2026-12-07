@@ -74,7 +74,7 @@ func Check(sc *Script, p Policy) *Blocked {
 		if sc.Flags.Has(FlagTranControl) {
 			b.Statements = flagged(sc, FlagTranControl)
 			b.Message = "the script controls transactions itself, so the wrapping transaction cannot hold it"
-			b.Hint = "Remove BEGIN TRAN, COMMIT, ROLLBACK, SAVE TRAN and SET IMPLICIT_TRANSACTIONS from the script, or run it without --transaction."
+			b.Hint = "Remove BEGIN TRAN, COMMIT, ROLLBACK, SAVE TRAN, SET IMPLICIT_TRANSACTIONS and SET ANSI_DEFAULTS from the script, or run it without --transaction."
 			return b
 		}
 		if sc.Flags.Has(FlagNotInTransaction) {
@@ -89,7 +89,8 @@ func Check(sc *Script, p Policy) *Blocked {
 		if sc.Flags&blind != 0 {
 			b.Statements = matching(sc, func(st Statement) bool { return st.Flags&blind != 0 })
 			b.Message = "--max-rows-affected cannot count every row this script changes " +
-				"(SET NOCOUNT ON, dynamic SQL, a procedure call, an OUTPUT clause, RECEIVE, WRITETEXT or UPDATETEXT)"
+				"(SET NOCOUNT ON, dynamic SQL, a procedure call, an OUTPUT clause, RECEIVE, WRITETEXT, UPDATETEXT, " +
+				"TRUNCATE TABLE, DROP TABLE, or ALTER TABLE … SWITCH, DROP COLUMN or ALTER COLUMN)"
 			b.Hint = uncountedHint
 			return b
 		}
@@ -113,16 +114,17 @@ func Check(sc *Script, p Policy) *Blocked {
 
 // RefuseUncounted is the refusal of the writes --max-rows-affected's check on
 // the server found it cannot count — statements describes each, with what it
-// found: a trigger, a cascading foreign key, a view, no table at all. Nil
-// when statements is empty.
+// found: a trigger, a cascading foreign key or edge constraint, foreign keys
+// or edge constraints the login cannot see, a view, no table at all. Nil when statements is empty.
 func (p Policy) RefuseUncounted(sc *Script, statements []Statement) *Blocked {
 	if len(statements) == 0 {
 		return nil
 	}
 	return &Blocked{Detected: sc.Class, Allowed: p.Allowed(), Statements: statements,
-		Message: "--max-rows-affected cannot count every row this script changes: a trigger or a foreign key's " +
-			"ON DELETE/ON UPDATE action changes rows the server does not count, and a view's or an unknown " +
-			"name's tables cannot be checked for either",
+		Message: "--max-rows-affected cannot count every row this script changes: a trigger, a foreign key's " +
+			"ON DELETE/ON UPDATE action or an edge constraint's ON DELETE CASCADE changes rows the server does not " +
+			"count, and a view's or an unknown name's tables, or foreign keys or edge constraints the login cannot " +
+			"see, cannot be checked for either",
 		Hint: uncountedHint}
 }
 

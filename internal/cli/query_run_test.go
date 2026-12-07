@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"slices"
 	"strings"
 	"testing"
@@ -122,6 +123,29 @@ func sqlErrorResult(number int32, msg string, line int32) *query.Result {
 			{Text: se.Header(), IsError: true, Line: int(line), SQL: se},
 			{Text: msg, IsError: true, Line: int(line)},
 		},
+	}
+}
+
+// The script reaches the session byte for byte: a CRLF or lone CR inside a
+// literal is the literal's text. readSQL once folded every line end to LF, so
+// LEN('a<CRLF>b') ran as 3 and a Windows file's multi-line literal stored and
+// matched LF.
+func TestQueryRunSendsLineEndsAsRead(t *testing.T) {
+	script := "SELECT LEN('a\r\nb'), LEN('a\rb')\r\n"
+	// --file's path through readSQL is TestReadSQLKeepsLineEnds (runTree reads
+	// no files).
+	for _, src := range [][]string{
+		{"--sql", script},
+		{"--sql-base64", base64.StdEncoding.EncodeToString([]byte(script))},
+	} {
+		sess := &fakeSession{t: t}
+		d, _ := queryDeps(t, sess)
+		if r := runQuery(t, d, append([]string{"query", "run", "-p", "dev"}, src...)...); r.exit != 0 {
+			t.Fatalf("%s: exit %d\n%s%s", src[0], r.exit, r.stdout, r.stderr)
+		}
+		if !slices.Contains(sess.executed, script) {
+			t.Errorf("%s: executed %q, want %q among them", src[0], sess.executed, script)
+		}
 	}
 }
 
@@ -475,5 +499,38 @@ func TestQueryRunParams(t *testing.T) {
 		if r.exit != 2 || *dialled != 0 {
 			t.Errorf("%v: exit %d, dialled %d\n%s", argv, r.exit, *dialled, r.stdout)
 		}
+	}
+}
+
+// --timeout is bounded to int32 seconds: past that, time.Duration's multiply
+// wrapped into a negative or sub-second timeout. Refused before dialling, for
+// query run and for a data command sharing readTimeout.
+func TestTimeoutOutOfRangeRefusedBeforeConnecting(t *testing.T) {
+	for _, secs := range []string{"9300000000", "18446744074", "2147483648", "-1"} {
+		for _, argv := range [][]string{
+			{"query", "run", "-p", "dev", "-o", "json", "--sql", "SELECT 1", "--timeout", secs},
+			{"data", "count", "Sales.Customer", "-p", "dev", "-o", "json", "--timeout", secs},
+		} {
+			sess := &fakeSession{t: t}
+			d, dialled, _ := dataDeps(t, newObjectServer(t), sess)
+			r := runQuery(t, d, argv...)
+			if r.exit != 2 || *dialled != 0 {
+				t.Errorf("%v: exit %d, dialled %d\n%s", argv, r.exit, *dialled, r.stdout)
+				continue
+			}
+			if e := firstError(t, envelope(t, r.stdout)); e["code"] != "USAGE_ERROR" {
+				t.Errorf("%v: %v", argv, e)
+			}
+		}
+	}
+}
+
+// The ceiling itself is accepted.
+func TestTimeoutAtCeilingRuns(t *testing.T) {
+	sess := &fakeSession{t: t, run: rowsThenUpdate(0)}
+	d, dialled := queryDeps(t, sess)
+	r := runQuery(t, d, "query", "run", "-p", "dev", "--sql", "SELECT 1", "--timeout", "2147483647")
+	if r.exit != 0 || *dialled != 1 {
+		t.Errorf("exit %d, dialled %d\n%s", r.exit, *dialled, r.stdout)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	gosmoversion "github.com/radix29/gosmo/version"
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/db"
-	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/gossms/internal/tui/sqledit"
 	"github.com/radix29/gossms/internal/version"
 	"github.com/radix29/tuikit/controls"
@@ -104,7 +103,9 @@ func (a *App) buildMenus() []controls.Menu {
 				Checked: func() bool { return a.groupBySchema }},
 			{Divider: true},
 			{Label: "Refresh", Shortcut: "F5", Action: func() { a.refreshSelected() },
-				Enabled: func() bool { return a.explorer.Selected() != nil }},
+				// Greyed while hidden: it would refresh a tree nobody sees.
+				// Group by Schema stays live — a view setting its ✓ shows.
+				Enabled: func() bool { return !a.explorerHidden() && a.explorer.Selected() != nil }},
 		}},
 		{Label: "Query", Items: []controls.MenuItem{
 			{Label: "New Query", Shortcut: "Ctrl+N", Action: func() { a.newQueryPanel() }},
@@ -153,16 +154,13 @@ func (a *App) buildMenus() []controls.Menu {
 					node := a.explorer.Selected()
 					return node != nil && node.data.DBName != ""
 				}},
-			{Label: "Activity Monitor", Action: func() { a.showActivityMonitor() },
-				Enabled: func() bool {
-					return len(a.connections) > 0 &&
-						gate.Allows(a.activeServerConn(), "", gate.ViewServerState)
-				}},
+			{Label: "Activity Monitor", Action: a.showActivityMonitor, Enabled: a.activityMonitorEnabled},
 			a.xeProfilerMenu(),
 			{Label: "Replication Monitor", Action: func() { a.showReplicationMonitor() },
 				Enabled: func() bool {
 					sc := a.activeServerConn()
-					return sc != nil && sc.Server != nil && !replicationHidden(sc.Server.Info())
+					return sc != nil && sc.Server != nil && !replicationHidden(sc.Server.Info()) &&
+						explorerSupport(sc).has(oeMonitorTools)
 				}},
 			{Label: "Query List", Action: func() { a.showQueryList() }},
 			{Label: "Background Tasks", Action: func() { a.tasksDialog().Show() }},

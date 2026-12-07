@@ -31,8 +31,8 @@ var ErrUnsupportedType = errors.New("no text form to load")
 // char encoding are gosmo's, so its messages are the parser's. This layer
 // reads the grid's date/time and binary forms (gosmo takes those as
 // time.Time and []byte) and refuses, for a date/time, more fractional-second
-// digits than the column keeps (datetime's 3, time's scale): text that would
-// be rounded is an error, not a silent change. Numbers, bits,
+// digits than the column keeps (datetime's 3, time's scale; trailing zeros do
+// not count): text that would be rounded is an error, not a silent change. Numbers, bits,
 // uniqueidentifiers and strings go to gosmo as the text itself. Checking here
 // as well lets the caller name the file line, and lets a dry run check
 // without loading. col.Name is best left empty: the caller names the column.
@@ -72,6 +72,10 @@ func NewCellParser(col gosmo.BulkColumn) (func(text string) (any, error), error)
 // T between date and time, fewer fractional digits than the scale, and a
 // datetimeoffset with no offset (+00:00, as SQL Server reads one). The
 // result is a time.Time in UTC, or in the text's offset for datetimeoffset.
+// Text the column would round is refused, not rounded (docs/cli.md § data
+// import, Conversion): fractional digits past the scale, any seconds for
+// smalldatetime, and datetime milliseconds off its 1/300 s grid. gosmo would
+// round all three silently.
 func timeParser(typ string, scale int) func(string) (any, error) {
 	hasDate, hasClock := typ != "time", typ != "date"
 	maxFrac := scale
@@ -103,8 +107,13 @@ func timeParser(typ string, scale int) func(string) (any, error) {
 			if c, rest, ok = cutClock(rest); !ok {
 				return bad()
 			}
-			if c.fracDigits > maxFrac {
+			switch {
+			case typ == "smalldatetime" && (c.sec != 0 || c.nsec != 0):
+				return nil, fmt.Errorf("%s has seconds; smalldatetime keeps whole minutes", s)
+			case c.sigDigits > maxFrac:
 				return nil, fmt.Errorf("%s has more than %d fractional-second digits", s, maxFrac)
+			case typ == "datetime" && !onDatetimeGrid(c.nsec):
+				return nil, fmt.Errorf("%s is not on datetime's 1/300 s grid (milliseconds ending in 0, 3 or 7)", s)
 			}
 		}
 		loc := time.UTC
@@ -129,6 +138,17 @@ func timeParser(typ string, scale int) func(string) (any, error) {
 	}
 }
 
+// onDatetimeGrid reports whether a fraction of at most three significant
+// digits is one datetime stores exactly: it keeps 1/300 s, which SQL Server
+// shows as milliseconds ending in 0, 3 or 7.
+func onDatetimeGrid(nsec int) bool {
+	switch nsec / int(time.Millisecond) % 10 {
+	case 0, 3, 7:
+		return true
+	}
+	return false
+}
+
 // cutDate reads yyyy-mm-dd from the front of s.
 func cutDate(s string) (year, month, day int, rest string, ok bool) {
 	if len(s) < 10 || s[4] != '-' || s[7] != '-' {
@@ -141,8 +161,12 @@ func cutDate(s string) (year, month, day int, rest string, ok bool) {
 	return year, month, day, s[10:], ok
 }
 
+// clock is a parsed hh:mm:ss[.f]: fracDigits is the fraction's digits as
+// written, sigDigits those up to its last non-zero one — what a column's
+// scale must hold, since a trailing zero rounds nothing (.1230000 fits
+// time(3)).
 type clock struct {
-	hour, min, sec, nsec, fracDigits int
+	hour, min, sec, nsec, fracDigits, sigDigits int
 }
 
 // cutClock reads hh:mm:ss with an optional fraction of up to 9 digits from the
@@ -170,6 +194,7 @@ func cutClock(s string) (c clock, rest string, ok bool) {
 	if c.fracDigits == 0 || c.fracDigits > 9 {
 		return c, s, false
 	}
+	c.sigDigits = len(strings.TrimRight(rest[1:n], "0"))
 	c.nsec, _ = fixedDigits(rest[1:n] + strings.Repeat("0", 9-c.fracDigits))
 	return c, rest[n:], true
 }

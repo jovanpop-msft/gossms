@@ -156,6 +156,12 @@ type App struct {
 	// reclaim rather than one per panel — a second sweep over a heap the first
 	// is still walking buys nothing and costs another full GC.
 	reclaiming atomic.Bool
+
+	// startupPath is the file OpenAtStartup named, "" for none, and
+	// startupPanel the query panel Run opened it in until the first connect
+	// connects it (connectStartupPanel).
+	startupPath  string
+	startupPanel *QueryPanel
 }
 
 // NewApp constructs the application.
@@ -191,6 +197,8 @@ func (a *App) Run() error {
 	a.layoutAll()
 	installEntraSignIn(a)
 	a.resealLegacyPasswords()
+	// Before the Connect dialog, so the dialog opens over the file's panel.
+	a.openStartupFile()
 	// Open Connect on startup — nothing works without a server. modals.Sync
 	// must run before the first draw: draw() renders the open dialogs, which are
 	// otherwise synced only inside the event loop, so the dialog wouldn't
@@ -279,6 +287,7 @@ func (a *App) handleEvent(ev tcell.Event) (quit bool, need frameNeed) {
 	// changes.
 	a.modals.Sync()
 	a.abandonStaleFormat()
+	a.explorer.syncActiveDatabase()
 	return false, need
 }
 
@@ -392,6 +401,8 @@ func (a *App) layoutAll() {
 	a.toolbar.SetBounds(labelsEnd, 0, w-labelsEnd)
 	a.explorerSplit.SetBounds(0, menuH, w, contentH)
 
+	// A hidden explorer is a collapsed first pane: an empty FirstRect, and
+	// the panels get the whole width.
 	left := a.explorerSplit.FirstRect()
 	right := a.explorerSplit.SecondRect()
 	a.explorer.SetBounds(left.X, left.Y, left.W, left.H)
@@ -412,7 +423,9 @@ func (a *App) draw() {
 	a.menuBar.Draw(s)
 	a.toolbar.Draw(s)
 	a.explorerSplit.Draw(s)
-	a.explorer.Draw(s)
+	if !a.explorerHidden() {
+		a.explorer.Draw(s)
+	}
 	a.panels.Draw(s)
 
 	// Status bar
@@ -436,7 +449,9 @@ func (a *App) draw() {
 	// menu dropdown and context menu extend into.
 	a.menuBar.DrawOverlay(s)
 	a.toolbar.DrawOverlay(s)
-	a.explorer.DrawOverlay(s)
+	if !a.explorerHidden() {
+		a.explorer.DrawOverlay(s)
+	}
 	a.drawDragGhost(s, w)
 
 	// Modal dialogs, drawn bottom-to-top so a nested dialog paints over its

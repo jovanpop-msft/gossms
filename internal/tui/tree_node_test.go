@@ -2,10 +2,149 @@ package tui
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
+	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/core"
 )
+
+func TestExplorerEmojiIconPresentation(t *testing.T) {
+	a := newTestApp()
+	for _, style := range config.AllIconStyles() {
+		a.cfg.IconStyle = style
+		for typ := range nodeKinds {
+			for _, enabled := range []bool{false, true} {
+				for _, expanded := range []bool{false, true} {
+					n := &explorerNode{label: "node", Expanded: expanded,
+						data: nodeData{Type: NodeType(typ), IsEnabled: enabled}}
+					row := a.explorer.row(n, 0)
+					want := ""
+					if style == config.IconStyleEmoji && row.Icon != 0 &&
+						core.RuneWidth(row.Icon) == 1 && !strings.ContainsRune("▤ƒ🖧•", row.Icon) {
+						want = string(row.Icon) + "\uFE0F"
+					}
+					if row.IconText != want {
+						t.Errorf("%s, style %v, enabled %v, expanded %v: icon text %q, want %q",
+							nodeKinds[typ].name, style, enabled, expanded, row.IconText, want)
+					}
+					if want != "" && core.DisplayWidth(row.IconText) != 2 {
+						t.Errorf("%s: emoji icon does not occupy two columns", nodeKinds[typ].name)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDatabaseIconsDistinguishFabricWarehouse(t *testing.T) {
+	sqlServer, _ := newGConn(t)
+	azure, _ := newGConnOnAzure(t, int(gosmo.EngineAzureSQLDatabase))
+	managedInstance, _ := newGConnOnAzure(t, int(gosmo.EngineAzureManagedInst))
+	fabricSQL, _ := newGConnOnAzure(t, int(gosmo.EngineFabricSQLDatabase))
+	for _, tt := range []struct {
+		name string
+		conn *db.ServerConn
+		want rune
+	}{
+		{"unknown", nil, '⛁'},
+		{"unconnected", &db.ServerConn{}, '⛁'},
+		{"SQL Server", sqlServer, '⛁'},
+		{"Azure SQL", azure, '⛁'},
+		{"Managed Instance", managedInstance, '⛁'},
+		{"Fabric SQL database", fabricSQL, '⛁'},
+		{"Fabric Warehouse", fabricConn(t), '⌂'},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newTestApp()
+			for _, style := range config.AllIconStyles() {
+				a.cfg.IconStyle = style
+				for _, offline := range []bool{false, true} {
+					n := &explorerNode{data: nodeData{Type: NodeDatabase, conn: tt.conn, IsOffline: offline}}
+					want := tt.want
+					if style == config.IconStyleEmoji {
+						want = '🛢'
+						if tt.name == "Fabric Warehouse" {
+							want = '🏦'
+						}
+					} else if style == config.IconStyleNone {
+						want = 0
+					}
+					row := a.explorer.row(n, 1)
+					if row.Icon != want || row.Dim != offline {
+						t.Errorf("style %v, offline %v: icon %q, dim %v; want %q, %v",
+							style, offline, row.Icon, row.Dim, want, offline)
+					}
+				}
+			}
+		})
+	}
+	if got := nodeIcon(nodeData{Type: NodeAvailabilityDatabase}, config.IconStyleSymbols, false); got != '⛁' {
+		t.Errorf("availability database icon = %q, want ⛁", got)
+	}
+}
+
+func TestFabricMasterKeepsOrdinaryDatabaseIcon(t *testing.T) {
+	for _, name := range []string{"master", "MASTER"} {
+		qp := newTestQueryPanelWithInventory(t, name, testCustomersOrders())
+		qp.conn.Server = fabricConn(t).Server
+		for _, style := range config.AllIconStyles() {
+			qp.app.cfg.IconStyle = style
+			want := '⛁'
+			if style == config.IconStyleEmoji {
+				want = '🛢'
+			} else if style == config.IconStyleNone {
+				want = 0
+			}
+			node := &explorerNode{data: nodeData{Type: NodeDatabase, DBName: name, conn: qp.conn}}
+			if got := qp.app.explorer.row(node, 1).Icon; got != want {
+				t.Errorf("%s, style %v: Explorer icon = %q, want %q", name, style, got, want)
+			}
+			items := qp.databaseItems(strings.ToLower(name))
+			if len(items) != 1 || items[0].Icon != want {
+				t.Errorf("%s, style %v: completions = %v, want one with icon %q", name, style, items, want)
+			}
+		}
+	}
+}
+
+func TestDatabaseCompletionIconsDistinguishFabricWarehouse(t *testing.T) {
+	for _, fabric := range []bool{false, true} {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		qp.app.cfg.IconStyle = config.IconStyleSymbols
+		want := '⛁'
+		if fabric {
+			qp.conn.Server = fabricConn(t).Server
+			want = '⌂'
+		}
+		items := qp.databaseItems("test")
+		if len(items) != 1 || items[0].Icon != want {
+			t.Errorf("Fabric %v: database completions %v, want one with icon %q", fabric, items, want)
+		}
+		linked := qp.linkedDatabaseItems(&linkedServer{name: "remote", databases: map[string]string{"linkeddb": "linkeddb"}}, "")
+		if len(linked) != 1 || linked[0].Icon != '⛁' {
+			t.Errorf("Fabric %v: linked database completions %v, want the ordinary database icon", fabric, linked)
+		}
+	}
+}
+
+func TestFunctionIconsDistinguishExternalFunctions(t *testing.T) {
+	for _, style := range []config.IconStyle{config.IconStyleSymbols, config.IconStylePortable, config.IconStyleEmoji, config.IconStyleNone} {
+		for _, kind := range []gosmo.FunctionType{gosmo.FunctionTypeScalar, gosmo.FunctionTypeExternal} {
+			want := 'ƒ'
+			if style == config.IconStyleNone {
+				want = 0
+			} else if kind == gosmo.FunctionTypeExternal && style != config.IconStyleEmoji {
+				want = 'λ'
+			}
+			if got := nodeIcon(nodeData{Type: NodeFunction, FuncType: kind}, style, false); got != want {
+				t.Errorf("function %s, style %v: got %q, want %q", kind, style, got, want)
+			}
+		}
+	}
+}
 
 // TestAgentJobsIconIsStopwatchNotFolder checks NodeAgentJobs ("SQL Server
 // Agent") gets its own distinct glyph rather than the generic folder icon

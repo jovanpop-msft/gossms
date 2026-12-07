@@ -122,9 +122,14 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   comparing `VersionMajor`/`VersionBuild`.** They count nil, an unread
   version and an Azure edition (12 on a Managed Instance) as newest, as
   gosmo's own gates do; the eight hand-written forms they replaced spelled
-  that four ways, one missing the unread case. `TestVersionGatesGoThroughAtLeast`
-  enforces it. `serverMajor` (a 0-for-unknown major, for compat-level lists
-  and the like) is a separate, older idiom.
+  that four ways, one missing the unread case. In `internal/tui`,
+  `serverAtLeast(sc, v)` is the same with a nil connection counted as newest.
+  `TestVersionGatesGoThroughAtLeast` enforces it, including the derived
+  `major >= int(gosmo.X)` form (the 2026-11-23 review's B3: nine copies, one
+  without the `== 0`, hid Resource Governor's tempdb rows on Managed
+  Instance). `serverMajor` (a 0-for-unknown major) is only for a caller that
+  consumes the number itself — `compatItemsFor`'s table, the XEvent Advanced
+  page's known-on-prem `major >= 17 && !azure` (allow-listed, V3).
 - **Gate an edition refusal only when it's compile-time.** `CREATE REMOTE
   SERVICE BINDING` on MI (Msg 41906) aborts the whole batch before anything
   runs, hence `azureRefusedScriptVerbs`. `CREATE`/`ALTER ROUTE` with
@@ -146,6 +151,12 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   the statement checks on the object it names (`gate.ReferencesOn…`), not the
   wider-looking one.
 
+- **Hidden related metadata must not hide a visible object.** A role or
+  schema can be visible while its owner is not, and a foreign key while its
+  referenced table is not. Catalog reads keep those rows with nullable outer
+  joins; unavailable related names stay blank (or `N/A`), never an invented
+  owner or reference.
+
 ## T-SQL and filters
 
 - **Quote names with gosmo's helpers, never `"[" + x + "]"` or
@@ -166,6 +177,24 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   call it, and New Login and Login Properties scripted passwords in clear. A
   secret in T-SQL gossms writes itself (not through gosmo) needs the same
   placeholder, by hand.
+- **Compare SQL Server names under the scope's collation, never with
+  `strings.EqualFold`.** `gosmo.SameName` (or `nameSet`/`nameMap` in the TUI)
+  under the server's collation for databases, logins, server roles and
+  availability groups; the database's catalog collation (`databaseCollation`
+  in the TUI, `catalogCollation` in the CLI) for schemas, objects, users and
+  everything else that lives in it; msdb's for Agent. On a `_CS_` server
+  `DATABASE::sales` is not `Sales` — a case-blind check let a database-scoped
+  GRANT pass and land on the connection's database (review 2026-11-23 B4).
+  `EqualFold` stays only for names case-insensitive by definition: system
+  type names, XEvent package/object names, host and DNS names, gossms profile
+  names. A lookup that falls back to a case-blind match only when the exact
+  one misses and only when it is unique (the CLI's `matchName`) is a
+  convenience over catalog spelling, not a comparison, and may keep it.
+  In `internal/cli/cmd`, `TestCLIComparesNamesUnderCollation` fails on any
+  `EqualFold` outside its allowlist, each entry with its reason;
+  `TestSafetyComparesNoNamesCaseBlind` does the same in `internal/cli/safety`,
+  which has no collation, so it reports spellings exactly and leaves the
+  comparison to its caller, or refuses (review 2026-12-03 second pass, C1).
 - **Never give a procedure installed outside `master` an `sp_` prefix** — `sp_`
   falls back to `master`: `CREATE OR ALTER dbo.sp_x` in tempdb fails "Invalid
   object name", and `DROP PROCEDURE IF EXISTS dbo.sp_x` in tempdb **deleted
@@ -182,7 +211,14 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   days like `matchDate`) or refuses (`serverFilter` then reads the whole
   folder). gosmo's clause builder keeps `LOWER(col) LIKE LOWER(@p)` (bare LIKE
   follows a case-sensitive collation) and `likeEscape` + `ESCAPE` (`%`, `_`,
-  `[` are legal in identifiers — `pct_1` would match `pct1100`).
+  `[` are legal in identifiers — `pct_1` would match `pct1100`). Text
+  matching on the client *is* `gosmo.MatchText`, the clause's Go twin, never
+  a local comparison: `=`/`<>` pad trailing spaces and `LIKE` does not, and a
+  byte compare hid `[Orders ]` from both Equals and Not Equals `Orders`.
+- **Keep statistics folders catalog-only.** Fabric's catalog returns creation
+  flags and `STATS_DATE`, but NULL counts. Show those flags instead of issuing
+  a DBCC header read per statistic just for presentation; load a header only
+  for the selected statistic. SQL Server counts already come from its listing.
 - **`sys.database_audit_specification_details.class_desc` isn't the ADD
   keyword.** Object rows say `OBJECT_OR_COLUMN`, which `ADD (SELECT ON
   OBJECT_OR_COLUMN::x BY y)` rejects and a `WHEN 'OBJECT'` arm never matches.
@@ -193,6 +229,13 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   classifier (`sqltext.lineComment`, gosmo `tsql.Spans`) and let an object
   name inject T-SQL into a Generate Scripts warning comment (2026-11-10, 17).
   Write any name or message into a comment through `tsql.CommentSafe`.
+- **A name that becomes part of a server file name goes through
+  `gosmo.FileNameSafe`, then `gosmo.JoinServerPath`.** A database or snapshot
+  name may hold `\ / : * ? " < > |`. On Windows a `:` does not fail: BACKUP
+  and CREATE DATABASE … AS SNAPSHOT succeeded, writing the file into an NTFS
+  stream of a 0-byte file that `dir` shows empty, and DROP left that file
+  behind (17, 2026-11-27). Back Up, Restore's tail log and standby file, the
+  CLI's backup default and gosmo's sparse files all do this now.
 
 - **A statement the server ignores answers with a warning, and gosmo's exec
   drops warnings** — a nil error is not "it happened". `ALTER FULLTEXT INDEX

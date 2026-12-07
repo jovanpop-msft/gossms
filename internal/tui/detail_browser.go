@@ -8,23 +8,31 @@ import (
 	"github.com/gdamore/tcell/v3"
 	dbconn "github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/format"
+	"github.com/radix29/gossms/internal/tui/dashboard"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/layout"
+	"github.com/radix29/tuikit/theme"
 )
 
 // DetailBrowser shows details of the selected Object Explorer node — a Panel
 // wrapping controls.DataGrid with a title bar and the SQL Server loading
-// logic.
+// logic. Tables add a property bag and an embedded child DetailBrowser.
 type DetailBrowser struct {
-	rect   core.Rect
-	title  string
-	grid   *controls.DataGrid
-	active bool
+	rect        core.Rect
+	title       string
+	tabTitle    string
+	grid        *controls.DataGrid
+	active      bool
+	embedded    bool
+	objectPane  *objectDetailPane
+	settingRows bool
 
 	// OnRefresh runs on a click of the title bar's refresh button — the same
 	// action as F5 / Edit > Refresh. Nil makes the button a no-op.
 	OnRefresh func()
+
+	// OnRowEnter opens the selected child after the grid declines plain Enter.
+	OnRowEnter func(row int) bool
 
 	// refreshRect is the title bar's refresh button, positioned by SetBounds;
 	// zero-width when the panel is too narrow to fit it.
@@ -36,11 +44,14 @@ type DetailBrowser struct {
 	// mouseDragging idiom). Hit-testing each event instead let a grid drag
 	// released over the strip leave the grid latched, and a held grid press
 	// drifting onto the strip pin a readout.
-	dragZone core.Gesture[dbDragZone]
+	dragZone            core.Gesture[dbDragZone]
+	discardMouseGesture bool
 
 	// currentNode is the node ShowNodeDetails last displayed, so Invalidate can
 	// tell whether to refetch immediately or just drop the cache entry.
-	currentNode *explorerNode
+	currentNode       *explorerNode
+	invalidationDepth int
+	invalidatedNode   *explorerNode
 
 	// cache holds the last successful fetch per node, so reselecting a node
 	// already shown doesn't re-hit the network. Only a Refresh or a fresh node
@@ -81,8 +92,9 @@ type DetailBrowser struct {
 	// base is the list view on screen in its loader's order, and perm[i] the
 	// base index of grid row i: what a re-sort reorders and where the cursor's
 	// row went. Reset with rowObjs.
-	base detailRows
-	perm []int
+	base         detailRows
+	perm         []int
+	folderPrefix string
 
 	// reload is where the cursor was when the node on screen was refetched (a
 	// Refresh), restored by the first rows the refetch shows (showRows).
@@ -95,8 +107,9 @@ type DetailBrowser struct {
 
 // detailResult is a cached or in-flight-result payload for one node.
 type detailResult struct {
-	cols []string
-	rows [][]string
+	cols       []string
+	rows       [][]string
+	properties [][]string
 	// objs identifies the object each row describes, for views whose rows are
 	// objects: the handle the pane's Delete needs, since a row is [][]string
 	// shared with every other node type and its Name cell is only a rendering. nil
@@ -116,31 +129,35 @@ func NewDetailBrowser(title string) *DetailBrowser {
 	// that runs RefreshColumnWidths.
 	grid.SetAutoAlign(listAutoAlign)
 	db := new(DetailBrowser{
-		title: title,
-		grid:  grid,
-		cache: make(map[*explorerNode]*detailResult),
-		sorts: make(map[nodeSortKey]detailSort),
-		run:   detailRuns{pending: make(map[*explorerNode]int)},
+		title:    title,
+		tabTitle: title,
+		grid:     grid,
+		cache:    make(map[*explorerNode]*detailResult),
+		sorts:    make(map[nodeSortKey]detailSort),
+		run:      detailRuns{pending: make(map[*explorerNode]int)},
 	})
 	// Here, not in App.newDetailBrowser: sorting is the pane's own, needing no app.
 	grid.OnHeaderClick = db.sortByColumn
+	grid.OnSelectRow = func(int) {
+		if db.objectPane != nil && !db.settingRows {
+			db.objectPane.selectFolder()
+		}
+	}
 	return db
 }
 
-// Title returns the panel title (Panel interface).
-func (db *DetailBrowser) Title() string { return db.title }
+// Title returns the fixed tab label (Panel interface).
+func (db *DetailBrowser) Title() string { return db.tabTitle }
 
-// refreshButtonLabel is drawn at the right end of the title bar and
-// clicking it runs OnRefresh.
-const refreshButtonLabel = "[⟳]"
-
-// SetBounds positions the panel, reserving the first row for the title bar
-// and its right-aligned refresh button.
+// SetBounds positions the panel; embedded browsers omit the title bar.
 func (db *DetailBrowser) SetBounds(x, y, w, h int) {
 	db.rect = core.Rect{X: x, Y: y, W: w, H: h}
 	db.layout()
 
-	db.refreshRect = layout.TitleBarRightRect(db.rect, refreshButtonLabel)
+	db.refreshRect = panelRefreshRect(db.rect, true)
+	if db.embedded {
+		db.refreshRect = core.Rect{}
+	}
 }
 
 // SetActive marks this panel focused: the title bar's colour, and the grid's
@@ -149,6 +166,17 @@ func (db *DetailBrowser) SetBounds(x, y, w, h int) {
 func (db *DetailBrowser) SetActive(v bool) {
 	db.active = v
 	db.grid.Focus(v)
+	if db.objectPane != nil {
+		db.objectPane.focus()
+	}
+}
+
+func (db *DetailBrowser) Close() {
+	db.invalidatedNode = nil
+	db.run.supersede()
+	if db.objectPane != nil {
+		db.objectPane.child.Close()
+	}
 }
 
 // Closable reports false: Object Explorer Details is a fixed, always-present
@@ -167,8 +195,14 @@ func (db *DetailBrowser) ShowNodeDetails(app *App, node *explorerNode) {
 		return
 	}
 	db.run.supersede()
+	db.invalidatedNode = nil
 	prev := db.currentNode
+	reload := detailReload{}
+	if prev == node {
+		reload = db.cursorForReload()
+	}
 	db.currentNode = node
+	db.prepareObjectPane(app, node)
 	db.reload = detailReload{}
 	db.sort = db.sorts[sortKeyOf(node)]
 
@@ -179,6 +213,14 @@ func (db *DetailBrowser) ShowNodeDetails(app *App, node *explorerNode) {
 
 	db.title = detailTitle(app, node)
 	sc := resolveConn(node)
+	if db.embedded {
+		previous := node.data.Filter
+		node.data.Filter = nil
+		app.restoreFilters(sc, []*explorerNode{node})
+		if previous != node.data.Filter {
+			delete(db.cache, node)
+		}
+	}
 
 	if !app.isConnected(sc) {
 		// Not showEmpty: that rewrites the title, and this pane is showing a node.
@@ -192,6 +234,10 @@ func (db *DetailBrowser) ShowNodeDetails(app *App, node *explorerNode) {
 		db.resetForNewNode()
 		db.grid.SetFillLastColumn(true)
 		db.grid.SetData([]string{"Property", "Value"}, [][]string{{"Status", "Not connected"}})
+		if db.objectPane != nil {
+			db.objectPane.setProperties([][]string{{"Status", "Not connected"}})
+			db.objectPane.child.ShowNodeDetails(app, nil)
+		}
 		return
 	}
 
@@ -208,7 +254,7 @@ func (db *DetailBrowser) ShowNodeDetails(app *App, node *explorerNode) {
 	// the reload removes.
 	if prev == node {
 		// Before resetForNewNode, which drops the rows this reads.
-		db.reload = db.cursorForReload()
+		db.reload = reload
 	}
 	db.resetForNewNode()
 	if prev != node {
@@ -222,6 +268,7 @@ func (db *DetailBrowser) ShowNodeDetails(app *App, node *explorerNode) {
 
 // showEmpty resets the panel to its nothing-selected state.
 func (db *DetailBrowser) showEmpty() {
+	db.prepareObjectPane(nil, nil)
 	db.title = "Object Explorer Details"
 	db.grid.SetFillLastColumn(false)
 	db.grid.SetData([]string{"Name", "Type"}, nil)
@@ -245,15 +292,21 @@ func (db *DetailBrowser) resetForNewNode() {
 // applyResult renders a completed (cached or freshly finished) result.
 func (db *DetailBrowser) applyResult(r *detailResult) {
 	if r.err != nil {
-		db.setRowObjects(nil, nil)
-		db.clearRows()
-		db.setCharts(nil)
+		db.reload = detailReload{}
+		db.resetForNewNode()
 		db.grid.SetError(displayError(r.err))
+		if db.objectPane != nil {
+			db.objectPane.setProperties([][]string{{"Status", displayError(r.err).Error()}})
+			db.objectPane.child.ShowNodeDetails(db.objectPane.app, nil)
+		}
 		return
 	}
 	db.grid.SetFillLastColumn(isPropertyValueColumns(r.cols))
 	db.setCharts(r.charts)
 	db.showRows(r.cols, r.rows, r.objs)
+	if db.objectPane != nil {
+		db.objectPane.setProperties(r.properties)
+	}
 }
 
 // setCharts installs the chart strip for what is now on screen and re-splits
@@ -294,17 +347,16 @@ func (db *DetailBrowser) Retitle(app *App, node *explorerNode) {
 	db.title = detailTitle(app, node)
 }
 
-// detailTitle names node in the pane's title; a server root saved under a
-// profile leads with the profile name, the login and version kept after it in
-// parentheses, as the tree root shows it.
+// detailTitle names the selected object after the shared connection caption.
 func detailTitle(app *App, node *explorerNode) string {
-	label := node.label
-	if node.Parent == nil && node.data.Type == NodeServer && node.data.conn != nil {
-		if profile := app.profileOf(node.data.conn.Opts); profile != "" {
-			label = profile + " (" + label + ")"
+	prefix := "Object Explorer Details"
+	if sc := resolveConn(node); sc != nil {
+		prefix = dashboard.ConnectionTitle(connectionHeader(app, sc))
+		if node.Parent == nil && node.data.Type == NodeServer {
+			return prefix
 		}
 	}
-	return fmt.Sprintf("Object Explorer Details — %s", label)
+	return fmt.Sprintf("%s — %s", prefix, node.label)
 }
 
 // Invalidate drops any cached detail data for node, so every Refresh action
@@ -314,10 +366,23 @@ func (db *DetailBrowser) Invalidate(app *App, node *explorerNode) {
 	if db == nil {
 		return
 	}
+	matches := func(n *explorerNode) bool {
+		return node != nil && resolveConn(n) == resolveConn(node) && n.data.key() == node.data.key()
+	}
+	if db.objectPane != nil {
+		if node == db.currentNode {
+			db.objectPane.child.InvalidateWhere(app, func(*explorerNode) bool { return true })
+		} else if db.objectPane.matches(matches) {
+			db.objectPane.child.InvalidateWhere(app, matches)
+			delete(db.cache, db.currentNode)
+			db.run.forget(db.currentNode)
+			db.refetchInvalidated(app, db.currentNode)
+		}
+	}
 	delete(db.cache, node)
 	db.run.forget(node)
 	if db.currentNode == node {
-		db.ShowNodeDetails(app, node)
+		db.refetchInvalidated(app, node)
 	}
 }
 
@@ -332,6 +397,10 @@ func (db *DetailBrowser) InvalidateWhere(app *App, match func(*explorerNode) boo
 	if db == nil {
 		return
 	}
+	tableChanged := db.objectPane != nil && db.objectPane.matches(match)
+	if db.objectPane != nil {
+		db.objectPane.child.InvalidateWhere(app, match)
+	}
 	for node := range db.cache {
 		if match(node) {
 			delete(db.cache, node)
@@ -343,8 +412,50 @@ func (db *DetailBrowser) InvalidateWhere(app *App, match func(*explorerNode) boo
 			db.run.forget(node)
 		}
 	}
-	if db.currentNode != nil && match(db.currentNode) {
-		db.Invalidate(app, db.currentNode)
+	if db.currentNode != nil && (match(db.currentNode) || tableChanged) {
+		delete(db.cache, db.currentNode)
+		db.run.forget(db.currentNode)
+		db.refetchInvalidated(app, db.currentNode)
+	}
+}
+
+func (db *DetailBrowser) refetchInvalidated(app *App, node *explorerNode) {
+	if db.invalidationDepth > 0 {
+		db.invalidatedNode = node
+		return
+	}
+	db.ShowNodeDetails(app, node)
+}
+
+func (db *DetailBrowser) batchInvalidations(app *App, action func()) {
+	if db == nil {
+		action()
+		return
+	}
+	db.invalidationDepth++
+	var child *DetailBrowser
+	if db.objectPane != nil {
+		child = db.objectPane.child
+		child.invalidationDepth++
+	}
+	defer func() {
+		if child != nil {
+			child.endInvalidations(app)
+		}
+		db.endInvalidations(app)
+	}()
+	action()
+}
+
+func (db *DetailBrowser) endInvalidations(app *App) {
+	db.invalidationDepth--
+	if db.invalidationDepth != 0 {
+		return
+	}
+	node := db.invalidatedNode
+	db.invalidatedNode = nil
+	if node != nil && db.currentNode == node {
+		db.ShowNodeDetails(app, node)
 	}
 }
 
@@ -357,6 +468,14 @@ func (db *DetailBrowser) InvalidateWhere(app *App, match func(*explorerNode) boo
 func (db *DetailBrowser) Forget(nodes []*explorerNode) {
 	if db == nil {
 		return
+	}
+	if db.objectPane != nil {
+		for _, n := range nodes {
+			if n == db.currentNode {
+				db.objectPane.child.ShowNodeDetails(db.objectPane.app, nil)
+				break
+			}
+		}
 	}
 	for _, n := range nodes {
 		if db.run.node == n {
@@ -382,6 +501,9 @@ func (db *DetailBrowser) RefreshCurrent(app *App) {
 func (db *DetailBrowser) PurgeConn(sc *dbconn.ServerConn) {
 	if db == nil {
 		return
+	}
+	if db.objectPane != nil {
+		db.objectPane.child.PurgeConn(sc)
 	}
 	// supersede, not stop: the run belongs to a connection being torn down, so its
 	// result has nowhere to go and must not stay current. The currentNode branch
@@ -417,11 +539,22 @@ func (db *DetailBrowser) PurgeConn(sc *dbconn.ServerConn) {
 	}
 }
 
-// Draw renders the title bar and the data grid.
+// Draw renders the header, grid and optional Table detail panes.
 func (db *DetailBrowser) Draw(s tcell.Screen) {
-	layout.DrawTitleBar(s, db.rect, db.title, db.active, refreshButtonLabel)
+	if !db.embedded {
+		drawPanelTitle(s, db.rect, dashboard.Header{Instance: db.title}, db.active, true, db.OnRefresh == nil)
+	}
 
-	db.grid.Draw(s)
+	if prefix := theme.Active().GridFolderPrefix; prefix != db.folderPrefix {
+		db.folderPrefix = prefix
+		db.grid.RefreshColumnWidths()
+	}
+	if r := db.grid.Bounds(); r.W > 0 && r.H > 0 {
+		db.grid.Draw(s)
+	}
+	if db.objectPane != nil {
+		db.objectPane.draw(s)
+	}
 	db.drawCharts(s)
 	db.drawChartTooltip(s)
 	// After the strip: the grid's "Show Value" viewer and cell menu open over
@@ -429,15 +562,30 @@ func (db *DetailBrowser) Draw(s tcell.Screen) {
 	db.grid.DrawOverlay(s)
 }
 
-// HandleKey closes a pinned chart readout on Escape and otherwise delegates
-// to the data grid. Escape is claimed only while a box is showing: with none
-// it belongs to whatever the panel is inside.
+// HandleKey closes a pinned chart readout on Escape and gives the grid first
+// refusal before opening a selected child. Escape is claimed only while a box
+// is showing: with none it belongs to whatever the panel is inside.
 func (db *DetailBrowser) HandleKey(ev *tcell.EventKey) bool {
+	if db.objectPane != nil {
+		return db.objectPane.handleKey(ev)
+	}
 	if ev.Key() == tcell.KeyEscape && db.tooltip != nil {
 		db.tooltip = nil
 		return true
 	}
-	return db.grid.HandleKey(ev)
+	return db.handleGridKey(ev)
+}
+
+func (db *DetailBrowser) handleGridKey(ev *tcell.EventKey) bool {
+	if db.grid.HandleKey(ev) {
+		return true
+	}
+	if ev.Key() == tcell.KeyEnter && ev.Modifiers() == tcell.ModNone && db.OnRowEnter != nil {
+		if row := db.grid.SelectedRow(); row >= 0 {
+			return db.OnRowEnter(row)
+		}
+	}
+	return false
 }
 
 // dbDragZone names what owns the current mouse gesture.
@@ -450,12 +598,28 @@ const (
 
 // OverlayActive implements layout.OverlayPanel: the grid's cell menu or Show
 // Value popup is open, so a press anywhere on screen reaches it first.
-func (db *DetailBrowser) OverlayActive() bool { return db.grid.OverlayActive() }
+func (db *DetailBrowser) OverlayActive() bool {
+	return db.grid.OverlayActive() || (db.objectPane != nil && db.objectPane.child.OverlayActive())
+}
+
+func (db *DetailBrowser) inertParentAt(x, y int) bool {
+	return db.grid.ParentRowAt(x, y) && db.grid.CanNavigateParent != nil && !db.grid.CanNavigateParent()
+}
 
 // HandleMouse fires OnRefresh for a press on the title bar's refresh button,
 // pins or dismisses a chart readout for one on the strip, and delegates the
 // rest to the grid.
 func (db *DetailBrowser) HandleMouse(ev *tcell.EventMouse) bool {
+	if db.discardMouseGesture {
+		if ev.Buttons() != tcell.ButtonNone {
+			return true
+		}
+		db.discardMouseGesture = false
+		db.dragZone.Release()
+	}
+	if db.objectPane != nil {
+		return db.objectPane.handleMouse(ev)
+	}
 	if ev.Buttons() == tcell.ButtonNone {
 		// The release reaches the grid wherever it lands, strip and refresh
 		// button included, so its latch can't stick (invariant 5).
@@ -474,6 +638,9 @@ func (db *DetailBrowser) HandleMouse(ev *tcell.EventMouse) bool {
 	mx, my := ev.Position()
 	strip := db.chartsRect()
 	if ev.Buttons() == tcell.Button1 {
+		if db.tooltip != nil || strip.Contains(mx, my) || db.refreshRect.Contains(mx, my) {
+			db.grid.ResetParentClickPair()
+		}
 		switch {
 		case db.tooltip != nil:
 			// A showing box is dismissed by the next click wherever it lands, so one
@@ -508,6 +675,12 @@ func (db *DetailBrowser) HandleMouse(ev *tcell.EventMouse) bool {
 // Otherwise nil, so Ctrl+C in Object Explorer Details leaves the clipboard
 // alone rather than copying the cell under the cursor.
 func (db *DetailBrowser) FocusedClipboardTarget() core.ClipboardTarget {
+	if db.objectPane != nil && db.objectPane.child.OverlayActive() {
+		return db.objectPane.child.FocusedClipboardTarget()
+	}
+	if p := db.objectPane; p != nil && p.definition != nil && p.definition.Focused() {
+		return p.definition
+	}
 	if db.grid.HasSelection() {
 		return db.grid
 	}
@@ -522,10 +695,17 @@ func (db *DetailBrowser) FocusedClipboardTarget() core.ClipboardTarget {
 func (a *App) newDetailBrowser() *DetailBrowser {
 	db := NewDetailBrowser("Object Explorer Details")
 	db.OnRefresh = func() { db.RefreshCurrent(a) }
+	db.OnRowEnter = func(row int) bool { return a.enterDetailRow(db, row) }
+	db.grid.CanNavigateParent = func() bool { return a.detailParent(db) != nil }
+	db.grid.OnParentClick = func() {
+		if parent := a.detailParent(db); parent != nil {
+			a.explorer.tree.Select(parent)
+		}
+	}
 	// A double-click navigates into the row's child node, as in SSMS; a row
 	// standing for none shows the clicked cell's value (detail_browser_drill.go).
 	db.grid.OnRowDoubleClick = func(row int) {
-		if !a.drillIntoRow(db, row) {
+		if !a.enterDetailRow(db, row) {
 			db.grid.ShowValue()
 		}
 	}

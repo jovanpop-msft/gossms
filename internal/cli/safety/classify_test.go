@@ -38,6 +38,13 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"DECLARE @x int = 1; SET @x = (SELECT COUNT(*) FROM t); PRINT @x", read},
 		{"IF 1 = 1 BEGIN PRINT 'a' END ELSE PRINT 'b'", read},
 		{"BEGIN TRY SELECT 1/0 END TRY BEGIN CATCH THROW; END CATCH", read},
+		// A column named receive has the column's shape, not the verb's.
+		{"SELECT receive FROM t", read},
+		{"SELECT a, receive FROM t", read},
+		{"SELECT DISTINCT receive, a FROM t ORDER BY receive", read},
+		{"SELECT a FROM t WHERE receive = 1 AND x.receive IS NULL", read},
+		{"SELECT ISNULL(receive, 0) AS r FROM t", read},
+		{"SELECT a AS receive", read},
 		{"RAISERROR('x', 10, 1) WITH NOWAIT", read},
 		{"THROW 50000, 'x', 1", read},
 		{"WAITFOR DELAY '00:00:01'", read},
@@ -93,6 +100,9 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"SAVE TRAN s1", write},
 		{"IF @@TRANCOUNT > 0 ROLLBACK", write},
 		{"SET IMPLICIT_TRANSACTIONS ON", write},
+		{"SET ANSI_DEFAULTS ON", write},
+		{"set ansi_defaults on", write},
+		{"SET ANSI_DEFAULTS, NOCOUNT ON", write},
 		{"EXEC dbo.usp_unknown 1", write},
 		{"EXEC @rc = dbo.usp_unknown", write},
 		{"usp_unknown 1, 2", write},
@@ -110,6 +120,11 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"DECLARE @n bigint = NEXT VALUE FOR s", write},
 		{"SET @n = NEXT VALUE FOR s", write},
 		{"RECEIVE TOP (1) * FROM q", write},
+		{"RECEIVE * FROM q", write},
+		{"RECEIVE conversation_handle FROM q", write},
+		{"IF 1 = 1 RECEIVE [message_body] FROM q", write},
+		{"SELECT 1 RECEIVE * FROM q", write},             // merged into the SELECT
+		{"SELECT a FROM t WHERE receive * 2 > 1", write}, // ambiguous: the verb, the safe side
 		{"BEGIN DIALOG @h FROM SERVICE s TO SERVICE 't'", write},
 		{"FOO BAR", write}, // unknown at batch start: an implicit EXEC of FOO
 		{"SELECT 1; FOO BAR", write},
@@ -345,6 +360,7 @@ func TestClassifyMergedStatementsAreFloored(t *testing.T) {
 		// A CREATE/ALTER/DROP the splitter did not cut at (after AS) still makes
 		// an administration object admin.
 		{"SELECT 1 AS\nDROP DATABASE d", "", admin},
+		{"SELECT 1 AS\nALTER SERVICE MASTER KEY REGENERATE", "", admin},
 		// UPDATE STATISTICS is ddl wherever it stands, not UPDATE's write.
 		{"SELECT 1 AS\nUPDATE STATISTICS t", "UPDATE STATISTICS", ddl},
 		{"SELECT kill FROM t", "", admin}, // KILL is a cut: "KILL FROM t" is its own statement
@@ -383,6 +399,39 @@ func TestClassifyLineCommentEndsAtCR(t *testing.T) {
 			leaders = append(leaders, st.Leader)
 		}
 		if sc.Class != tt.want || !slices.Equal(leaders, tt.leaders) {
+			t.Errorf("Classify(%q) = %s %q, want %s %q", tt.script, sc.Class, leaders, tt.want, tt.leaders)
+		}
+	}
+}
+
+// A statement glued to a number is a statement of its own, as on the server
+// (SQL Server ends a number at its first rune that cannot continue it): a
+// lexer that ran the number on through "DELETE" passed these as reads.
+func TestClassifyStatementGluedToNumber(t *testing.T) {
+	for _, tt := range []struct {
+		script  string
+		want    spec.Class
+		leaders []string
+	}{
+		{"SELECT 1DELETE FROM t", write, []string{"SELECT", "DELETE"}},
+		{"SELECT 1e5DROP TABLE t", ddl, []string{"SELECT", "DROP TABLE"}},
+		{"SELECT 1e+5DELETE FROM t", write, []string{"SELECT", "DELETE"}},
+		{"SELECT 1eDELETE FROM t", write, []string{"SELECT", "DELETE"}},
+		{"SELECT 1.DELETE FROM t", write, []string{"SELECT", "DELETE"}},
+		{"SELECT 0x1SELECT 2 UPDATE t SET a = 1", write, []string{"SELECT", "SELECT", "UPDATE"}},
+		{"SELECT 1e5SHUTDOWN", admin, nil},
+		{"SELECT 1e5KILL 55", admin, nil},
+		{"SELECT $1DELETE FROM t", write, []string{"SELECT", "DELETE"}},
+		{"SELECT .5e1DELETE FROM t", write, []string{"SELECT", "DELETE"}},
+		// A word after a number is an alias, as before.
+		{"SELECT 1a", read, []string{"SELECT"}},
+	} {
+		sc := Classify(tt.script)
+		var leaders []string
+		for _, st := range sc.Statements {
+			leaders = append(leaders, st.Leader)
+		}
+		if sc.Class != tt.want || tt.leaders != nil && !slices.Equal(leaders, tt.leaders) {
 			t.Errorf("Classify(%q) = %s %q, want %s %q", tt.script, sc.Class, leaders, tt.want, tt.leaders)
 		}
 	}
@@ -429,6 +478,70 @@ func TestClassifyStatementsAndLines(t *testing.T) {
 	}
 }
 
+// W4: Statement.Object names what the statement acts on — not the FROM of a
+// RESTORE HEADERONLY, the ALL of ALTER INDEX ALL, an UPDATE's alias, or an
+// index or trigger without its table — and every name of a DROP list.
+func TestClassifyObjectNames(t *testing.T) {
+	for _, tt := range []struct{ script, leader, object string }{
+		{"RESTORE HEADERONLY FROM DISK = 'x'", "RESTORE HEADERONLY", ""},
+		{"RESTORE FILELISTONLY FROM DISK = 'x'", "RESTORE FILELISTONLY", ""},
+		{"RESTORE VERIFYONLY FROM URL = 'x'", "RESTORE VERIFYONLY", ""},
+		{"RESTORE LABELONLY FROM DISK = 'x'", "RESTORE LABELONLY", ""},
+		{"RESTORE DATABASE d FROM DISK = 'x'", "RESTORE DATABASE", "d"},
+		{"RESTORE DATABASE [d] WITH RECOVERY", "RESTORE DATABASE", "[d]"},
+		{"BACKUP LOG d TO DISK = 'x'", "BACKUP LOG", "d"},
+		{"BACKUP CERTIFICATE c TO FILE = 'x'", "BACKUP CERTIFICATE", "c"},
+		{"BACKUP SYMMETRIC KEY k TO FILE = 'x' ENCRYPTION BY PASSWORD = 'p'", "BACKUP SYMMETRIC KEY", "k"},
+		{"BACKUP MASTER KEY TO FILE = 'x' ENCRYPTION BY PASSWORD = 'p'", "BACKUP MASTER KEY", ""},
+		{"RESTORE SERVICE MASTER KEY FROM FILE = 'x' DECRYPTION BY PASSWORD = 'p'", "RESTORE SERVICE MASTER KEY", ""},
+		{"ALTER SERVICE MASTER KEY REGENERATE", "ALTER SERVICE MASTER KEY", ""},
+		{"ALTER MASTER KEY REGENERATE WITH ENCRYPTION BY PASSWORD = 'p'", "ALTER MASTER KEY", ""},
+		{"CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM = AES_256 ENCRYPTION BY SERVER CERTIFICATE c", "CREATE DATABASE ENCRYPTION KEY", ""},
+		{"ALTER INDEX ALL ON dbo.t REBUILD", "ALTER INDEX", "dbo.t"},
+		{"ALTER INDEX ix ON dbo.t REORGANIZE", "ALTER INDEX", "ix ON dbo.t"},
+		{"CREATE UNIQUE CLUSTERED INDEX ix ON dbo.t (c)", "CREATE INDEX", "ix ON dbo.t"},
+		{"CREATE PRIMARY XML INDEX ix ON dbo.t (c)", "CREATE XML INDEX", "ix ON dbo.t"},
+		{"CREATE SELECTIVE XML INDEX ix ON dbo.t (c) FOR (p = '/a')", "CREATE SELECTIVE XML INDEX", "ix ON dbo.t"},
+		{"CREATE FULLTEXT INDEX ON dbo.t (c) KEY INDEX pk", "CREATE FULLTEXT INDEX", "dbo.t"},
+		{"DROP INDEX ix ON dbo.t", "DROP INDEX", "ix ON dbo.t"},
+		{"DROP INDEX IF EXISTS ix ON dbo.t, ix2 ON [s].[u]", "DROP INDEX", "ix ON dbo.t, ix2 ON [s].[u]"},
+		{"DROP INDEX ix ON dbo.t WITH (ONLINE = ON), ix2 ON dbo.u", "DROP INDEX", "ix ON dbo.t, ix2 ON dbo.u"},
+		{"DROP INDEX dbo.t.ix", "DROP INDEX", "dbo.t.ix"},
+		{"CREATE STATISTICS s ON dbo.t (c)", "CREATE STATISTICS", "s ON dbo.t"},
+		{"DROP STATISTICS dbo.t.s, dbo.u.s", "DROP STATISTICS", "dbo.t.s, dbo.u.s"},
+		{"DISABLE TRIGGER tr ON dbo.t", "DISABLE TRIGGER", "tr ON dbo.t"},
+		{"ENABLE TRIGGER ALL ON dbo.t", "ENABLE TRIGGER", "dbo.t"},
+		{"DISABLE TRIGGER a, b ON DATABASE", "DISABLE TRIGGER", "a, b ON DATABASE"},
+		{"DISABLE TRIGGER ALL ON ALL SERVER", "DISABLE TRIGGER", "ALL ON ALL SERVER"},
+		{"ENABLE TRIGGER ALL ON DATABASE", "ENABLE TRIGGER", "ALL ON DATABASE"},
+		{"DROP TRIGGER IF EXISTS tr ON ALL SERVER", "DROP TRIGGER", "tr ON ALL SERVER"},
+		{"DROP TRIGGER dbo.tr", "DROP TRIGGER", "dbo.tr"},
+		{"CREATE TRIGGER tr ON dbo.t AFTER INSERT AS SELECT 1", "CREATE TRIGGER", "tr ON dbo.t"},
+		{"UPDATE x SET c = 1 FROM dbo.t AS x", "UPDATE", "dbo.t"},
+		{"DELETE x FROM dbo.t x JOIN dbo.u y ON 1 = 1", "DELETE", "dbo.t"},
+		{"UPDATE x SET c = 1 FROM (SELECT * FROM t) x", "UPDATE", "x"}, // a derived table: no base name
+		{"MERGE dbo.t AS x USING dbo.s ON 1 = 1 WHEN MATCHED THEN DELETE;", "MERGE", "dbo.t"},
+		{"DROP TABLE a, b", "DROP TABLE", "a, b"},
+		{"DROP TABLE IF EXISTS a, [b c]", "DROP TABLE", "a, [b c]"},
+		{"DROP SIGNATURE FROM dbo.p BY CERTIFICATE c", "DROP SIGNATURE", "dbo.p"},
+		{"DROP SENSITIVITY CLASSIFICATION FROM dbo.t.c, dbo.t.d", "DROP SENSITIVITY CLASSIFICATION", "dbo.t.c, dbo.t.d"},
+		{"CREATE XML SCHEMA COLLECTION dbo.x AS N'<a/>'", "CREATE XML SCHEMA COLLECTION", "dbo.x"},
+		{"CREATE EVENT SESSION s ON SERVER ADD EVENT x", "CREATE EVENT SESSION", "s"},
+	} {
+		st := Classify(tt.script).Statements[0]
+		if st.Leader != tt.leader || st.Object != tt.object {
+			t.Errorf("Classify(%q) = %q %q, want %q %q", tt.script, st.Leader, st.Object, tt.leader, tt.object)
+		}
+	}
+	// A Service Broker SERVICE stays ddl; only SERVICE MASTER KEY is admin.
+	if c := Classify("CREATE SERVICE s ON QUEUE q").Class; c != ddl {
+		t.Errorf("CREATE SERVICE = %s, want ddl", c)
+	}
+	if c := Classify("ALTER SERVICE MASTER KEY REGENERATE").Class; c != admin {
+		t.Errorf("ALTER SERVICE MASTER KEY = %s, want admin", c)
+	}
+}
+
 // A line inside a multi-line literal or comment still counts.
 func TestClassifyLineCountsThroughLiterals(t *testing.T) {
 	sc := Classify("PRINT 'a\nb\nc'\n/* x\ny */ DELETE t")
@@ -467,6 +580,32 @@ func TestClassifyModuleBatch(t *testing.T) {
 	}
 }
 
+// Inside CREATE SCHEMA, CREATE VIEW is a schema element, not a module: the
+// elements after it run now and keep their own class (a GRANT there was hidden
+// as the view's body, so --allow ddl ran it).
+func TestClassifySchemaElementsAfterView(t *testing.T) {
+	for _, tt := range []struct {
+		script string
+		want   spec.Class
+		leader string
+		n      int
+	}{
+		{"CREATE SCHEMA s AUTHORIZATION dbo\n    CREATE VIEW v AS SELECT 1 AS x\n    GRANT CONTROL ON SCHEMA::s TO public", admin, "GRANT", 3},
+		{"CREATE SCHEMA s CREATE VIEW v AS SELECT 1 AS x DENY SELECT ON SCHEMA::s TO public", admin, "DENY", 3},
+		{"CREATE SCHEMA s CREATE VIEW v AS SELECT 1 AS x REVOKE SELECT ON SCHEMA::s FROM public", admin, "REVOKE", 3},
+		{"CREATE SCHEMA s CREATE VIEW v AS SELECT 1 AS x CREATE TABLE t (a int)", ddl, "CREATE TABLE", 3},
+	} {
+		sc := Classify(tt.script)
+		if sc.Class != tt.want || len(sc.Statements) != tt.n {
+			t.Errorf("%q = %s, %d statements %+v; want %s, %d", tt.script, sc.Class, len(sc.Statements), sc.Statements, tt.want, tt.n)
+			continue
+		}
+		if last := sc.Statements[tt.n-1]; last.Leader != tt.leader || last.Class != tt.want {
+			t.Errorf("%q: last statement = %+v, want %s %s", tt.script, last, tt.want, tt.leader)
+		}
+	}
+}
+
 func TestClassifyFlags(t *testing.T) {
 	for _, tt := range []struct {
 		script string
@@ -477,6 +616,9 @@ func TestClassifyFlags(t *testing.T) {
 		{"ROLLBACK", FlagTranControl},
 		{"SAVE TRANSACTION s", FlagTranControl},
 		{"SET IMPLICIT_TRANSACTIONS ON", FlagTranControl},
+		{"SET ANSI_DEFAULTS ON", FlagTranControl},
+		{"set ansi_defaults on", FlagTranControl},
+		{"SET ANSI_DEFAULTS, NOCOUNT ON", FlagTranControl | FlagNoCount},
 		{"ALTER DATABASE d SET ONLINE", FlagNotInTransaction},
 		{"CREATE DATABASE d", FlagNotInTransaction},
 		{"DROP DATABASE IF EXISTS d", FlagNotInTransaction},
@@ -525,6 +667,17 @@ func TestClassifyFlags(t *testing.T) {
 		{"WAITFOR (RECEIVE * FROM dbo.q), TIMEOUT 100", FlagUncounted},
 		{"WRITETEXT dbo.t.x @p 'z'", FlagUncounted},
 		{"IF @p IS NOT NULL UPDATETEXT dbo.t.x @p 0 NULL 'z'", FlagUncounted},
+		{"TRUNCATE TABLE t", FlagUncounted},
+		{"IF 1=1 TRUNCATE TABLE t", FlagUncounted},
+		{"DROP TABLE t", FlagUncounted},
+		{"DROP TABLE IF EXISTS a, b", FlagUncounted},
+		{"ALTER TABLE t SWITCH PARTITION 2 TO t2 PARTITION 2", FlagUncounted},
+		// D2: no count, every row's column gone or converted.
+		{"ALTER TABLE t DROP COLUMN c", FlagUncounted},
+		{"ALTER TABLE t DROP COLUMN IF EXISTS c, d", FlagUncounted},
+		{"ALTER TABLE dbo.t ALTER COLUMN c varchar(5)", FlagUncounted},
+		{"IF 1=1 ALTER TABLE t DROP COLUMN c", FlagUncounted},
+		{"ALTER TABLE t DROP CONSTRAINT k WITH (ONLINE = ON), COLUMN c", FlagUncounted},
 	} {
 		if got := Classify(tt.script).Flags; !got.Has(tt.want) {
 			t.Errorf("Classify(%q).Flags = %v, want %v among them", tt.script, got.Names(), tt.want.Names())
@@ -536,6 +689,7 @@ func TestClassifyFlags(t *testing.T) {
 	}{
 		{"SET NOCOUNT OFF", 0},
 		{"SET NOEXEC OFF", 0},
+		{"SET ANSI_DEFAULTS OFF", 0},
 		{"SELECT 1", 0},
 		{"SELECT next, value FROM t FOR XML PATH", 0},
 		{"EXEC sp_who2", 0},
@@ -551,6 +705,14 @@ func TestClassifyFlags(t *testing.T) {
 		{"ALTER INDEX ix ON t REORGANIZE", 0},
 		{"CREATE EVENT NOTIFICATION n ON DATABASE FOR CREATE_TABLE TO SERVICE 's', 'current database'", 0},
 		{"SELECT resumable, abort, pause FROM t", 0},
+		{"DROP VIEW v", 0},
+		{"ALTER TABLE t DROP c", 0},
+		{"ALTER TABLE t DROP CONSTRAINT c", 0},
+		{"ALTER TABLE t DROP CONSTRAINT IF EXISTS a, b", 0},
+		{"ALTER TABLE #t DROP COLUMN c", 0},
+		{"ALTER TABLE #t ALTER COLUMN c varchar(5)", 0},
+		{"SELECT [truncate] FROM t", 0},
+		{"TRUNCATE TABLE #t", 0},
 	} {
 		if got := Classify(tt.script).Flags; got != tt.want {
 			t.Errorf("Classify(%q).Flags = %v, want %v", tt.script, got.Names(), tt.want.Names())
@@ -799,4 +961,17 @@ func leaderSwitchCases(t *testing.T) []string {
 		t.Fatalf("found %d leaderRule cases; has the switch changed shape?", len(out))
 	}
 	return out
+}
+
+// A statement's line counts a CRLF as one line end and a lone CR or LF as one
+// each (sqltext.Batch.StartLine's rule), across batches too.
+func TestClassifyLinesCountEveryLineEnd(t *testing.T) {
+	sc := Classify("SELECT 1\rDROP TABLE t\r\nDELETE u\nGO\rUPDATE v SET a = 1")
+	var got []int
+	for _, st := range sc.Statements {
+		got = append(got, st.Line)
+	}
+	if want := []int{1, 2, 3, 5}; !slices.Equal(got, want) {
+		t.Errorf("lines %v, want %v", got, want)
+	}
 }

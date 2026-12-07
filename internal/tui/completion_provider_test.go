@@ -702,12 +702,56 @@ func TestSQLCompletionOpenBracketNameWithSpace(t *testing.T) {
 		t.Fatalf("items %v missing dbo.Order Details", labels(items))
 	}
 	for _, it := range items {
-		if it.Label == "dbo.Order Details" && it.Text != "[Order Details]" {
-			t.Errorf("Text = %q, want %q (needs re-quoting)", it.Text, "[Order Details]")
+		if it.Label == "dbo.Order Details" && it.Text != "dbo.[Order Details]" {
+			t.Errorf("Text = %q, want %q (needs re-quoting)", it.Text, "dbo.[Order Details]")
 		}
 	}
 	if want := col - len("[Order De"); from != want {
 		t.Errorf("replaceFrom = %d, want %d", from, want)
+	}
+}
+
+// Issue #65: an unqualified object candidate shows "dbo.Customers" and must
+// insert it, not the bare "Customers".
+func TestSQLCompletionUnqualifiedObjectInsertsSchema(t *testing.T) {
+	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+	qp.editor.SetText("SELECT * FROM ")
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModCtrl))
+	for _, r := range "Cust" {
+		qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+	}
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	if got, want := qp.editor.Text(), "SELECT * FROM dbo.Customers"; got != want {
+		t.Fatalf("Text() = %q, want %q", got, want)
+	}
+}
+
+// A bare name typed in full stays Soft although the commit would add its
+// schema: Enter breaks the line, Tab qualifies it.
+func TestSQLCompletionExactBareNameEnterIsNewline(t *testing.T) {
+	for _, tt := range []struct{ key, want string }{
+		{"enter", "SELECT * FROM Customers\n"},
+		{"tab", "SELECT * FROM dbo.Customers"},
+	} {
+		t.Run(tt.key, func(t *testing.T) {
+			qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+			qp.editor.SetText("SELECT * FROM ")
+			qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModCtrl))
+			for _, r := range "Customers" {
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+			}
+			if !qp.editor.OverlayActive() {
+				t.Fatal("popup closed after typing the name")
+			}
+			key := tcell.KeyEnter
+			if tt.key == "tab" {
+				key = tcell.KeyTab
+			}
+			qp.editor.HandleKey(tcell.NewEventKey(key, "", tcell.ModNone))
+			if got := qp.editor.Text(); got != tt.want {
+				t.Fatalf("Text() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -750,13 +794,27 @@ func sysCatalogFixture() *gosmo.Catalog {
 func TestSQLCompletionSysSchemaDotOffersSystemCatalogViews(t *testing.T) {
 	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
 	sysKey := sysCompletionInventoryKey(qp.conn.Opts)
-	qp.app.completion.sysInventories[sysKey] = newCompletionInventory(sysCatalogFixture())
+	cat := sysCatalogFixture()
+	cat.Objects = append(cat.Objects, gosmo.CatalogObject{
+		ObjectID: 102, Schema: "sys", Name: "query_store_query", Type: gosmo.CatalogView,
+		Columns: []gosmo.CatalogColumn{{Name: "query_id", DataType: "bigint"}},
+	})
+	qp.app.completion.sysInventories[sysKey] = newCompletionInventory(cat)
 
-	lines, row, col := linesAndCursor(t, "SELECT * FROM sys.|")
-	items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
-	for _, want := range []string{"sys.objects", "sys.columns"} {
-		if !containsLabel(items, want) {
-			t.Errorf("items %v missing %q", labels(items), want)
+	for _, tt := range []struct {
+		sql  string
+		want []string
+	}{
+		{"SELECT * FROM sys.|", []string{"sys.objects", "sys.columns", "sys.query_store_query"}},
+		{"SELECT * FROM sys.query_store_|", []string{"sys.query_store_query"}},
+		{"SELECT q.| FROM sys.query_store_query q", []string{"query_id"}},
+	} {
+		lines, row, col := linesAndCursor(t, tt.sql)
+		items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		for _, want := range tt.want {
+			if !containsLabel(items, want) {
+				t.Errorf("%s: items %v missing %q", tt.sql, labels(items), want)
+			}
 		}
 	}
 }
@@ -1006,7 +1064,7 @@ func TestSQLCompletionLoadingShowsPlaceholder(t *testing.T) {
 	lines, row, col := linesAndCursor(t, "SELECT * FROM |")
 
 	items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
-	if got, want := labels(items), []string{"GENERATE_SERIES", "OPENJSON", "OPENROWSET", "REGEXP_MATCHES", "REGEXP_SPLIT_TO_TABLE", "STRING_SPLIT", "VECTOR_SEARCH", loadingCompletionItem.Label}; !slices.Equal(got, want) ||
+	if got, want := labels(items), []string{"AI_GENERATE_CHUNKS", "GENERATE_SERIES", "OPENJSON", "OPENROWSET", "REGEXP_MATCHES", "REGEXP_SPLIT_TO_TABLE", "STRING_SPLIT", "VECTOR_SEARCH", loadingCompletionItem.Label}; !slices.Equal(got, want) ||
 		!items[len(items)-1].Placeholder {
 		t.Fatalf("items = %+v, want built-in TVFs followed by the loading placeholder", items)
 	}

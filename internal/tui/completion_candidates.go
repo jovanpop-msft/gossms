@@ -150,7 +150,7 @@ func (p *QueryPanel) procedureCandidates(inv *completionInventory, chain []strin
 			Text: text, Label: label, Detail: "stored procedure", Partial: partial, AppendSpace: true,
 		})
 	}
-	sortCompletionItemsInContext(items, false, false)
+	sortCompletionItemsInContext(items, false, false, false)
 	return items
 }
 
@@ -311,45 +311,47 @@ func (p *QueryPanel) tableCandidates(inv, sysInv *completionInventory, ctes []sq
 		})
 	}
 	items = append(items, p.bindingItems(bindings, prefix)...)
-	for _, schema := range inv.catalog.Schemas {
-		ok, partial := nameMatch(schema, pl)
-		if !ok {
-			continue
-		}
-		items = append(items, editor.CompletionItem{
-			Text: gosmo.QuoteNameIfNeeded(schema), Label: schema, Detail: "schema", Icon: p.schemaIcon(),
-			Partial: partial,
-		})
-	}
+	items = append(items, p.schemaItems(inv.catalog.Schemas, pl)...)
 	if sysInv != nil && sysInv.catalog != nil {
-		for _, schema := range sysInv.catalog.Schemas {
-			ok, partial := nameMatch(schema, pl)
-			if !ok {
-				continue
-			}
+		items = append(items, p.schemaItems(sysInv.catalog.Schemas, pl)...)
+	}
+	items = append(items, p.qualifiedObjectItems(inv.catalog.Objects, pl)...)
+	items = append(items, p.qualifiedObjectItems(inv.catalog.Functions, pl)...)
+	items = append(items, p.databaseItems(pl)...)
+	items = append(items, p.linkedServerItems(pl)...)
+	sortCompletionItems(items)
+	return items
+}
+
+// schemaItems offers every schema in schemas whose name contains pl, a
+// lower-cased prefix.
+func (p *QueryPanel) schemaItems(schemas []string, pl string) []editor.CompletionItem {
+	var items []editor.CompletionItem
+	for _, schema := range schemas {
+		if ok, partial := nameMatch(schema, pl); ok {
 			items = append(items, editor.CompletionItem{
 				Text: gosmo.QuoteNameIfNeeded(schema), Label: schema, Detail: "schema", Icon: p.schemaIcon(),
 				Partial: partial,
 			})
 		}
 	}
-	for i := range inv.catalog.Objects {
-		obj := &inv.catalog.Objects[i]
+	return items
+}
+
+// qualifiedObjectItems offers every object in objs whose name contains pl, a
+// lower-cased prefix, each committing schema-qualified: the popup shows
+// "dbo.Doctors" and commit inserts what it shows (issue #65), as DDL targets
+// already do.
+func (p *QueryPanel) qualifiedObjectItems(objs []gosmo.CatalogObject, pl string) []editor.CompletionItem {
+	var items []editor.CompletionItem
+	for i := range objs {
+		obj := &objs[i]
 		if ok, partial := nameMatch(obj.Name, pl); ok {
-			items = append(items, p.objectItem(obj, partial))
-		}
-	}
-	for i := range inv.catalog.Functions {
-		fn := &inv.catalog.Functions[i]
-		if ok, partial := nameMatch(fn.Name, pl); ok {
-			item := p.objectItem(fn, partial)
-			item.Text = gosmo.QuoteNameIfNeeded(fn.Schema) + "." + item.Text
+			item := p.objectItem(obj, partial)
+			item.Text = gosmo.QuoteNameIfNeeded(obj.Schema) + "." + item.Text
 			items = append(items, item)
 		}
 	}
-	items = append(items, p.databaseItems(pl)...)
-	items = append(items, p.linkedServerItems(pl)...)
-	sortCompletionItems(items)
 	return items
 }
 
@@ -396,7 +398,7 @@ func (p *QueryPanel) columnItemsFor(cols []gosmo.CatalogColumn, prefix string) [
 			Detail: formatColumnType(col), Icon: p.columnIcon(), Partial: partial,
 		})
 	}
-	sortCompletionItemsInContext(items, false, false)
+	sortCompletionItemsInContext(items, false, false, false)
 	return items
 }
 
@@ -443,7 +445,7 @@ func (p *QueryPanel) scopedColumnCandidates(rels []relation, collation, prefix s
 			Partial: partial,
 		})
 	}
-	sortCompletionItemsInContext(items, false, false)
+	sortCompletionItemsInContext(items, false, false, false)
 	return items
 }
 
@@ -493,16 +495,20 @@ func indexLowerASCII(name, pl string) (i int, ascii bool) {
 }
 
 func sortCompletionItems(items []editor.CompletionItem) {
-	sortCompletionItemsInContext(items, true, false)
+	sortCompletionItemsInContext(items, true, false, false)
 }
 
 // Prefix matches stay ahead of partial matches so automatic selection never
 // commits a substring match when a prefix match is available.
-func sortCompletionItemsInContext(items []editor.CompletionItem, source, aggregatesFirst bool) {
+func sortCompletionItemsInContext(items []editor.CompletionItem, source, aggregatesFirst, windowsFirst bool) {
 	group := func(item editor.CompletionItem) int {
 		if aggregatesFirst && item.Detail == "function" &&
 			completionBuiltins[strings.ToUpper(item.Label)].kind&(builtinAggregate|builtinFabricAggregate) != 0 {
 			return -1
+		}
+		if windowsFirst && item.Detail == "function" &&
+			completionBuiltins[strings.ToUpper(item.Label)].kind&builtinWindow != 0 {
+			return 2
 		}
 		return completionGroup(item, source)
 	}

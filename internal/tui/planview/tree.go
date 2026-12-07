@@ -35,23 +35,14 @@ type treeRow struct {
 	continuation []bool
 }
 
+var treePrefixLayout = core.TreePrefixLayout{ChildLeaf: 3, LevelWidth: 3}
+
 // treeState holds the Tree tab's view state: flattened rows, scroll, collapsed
 // operators.
 type treeState struct {
 	rows      []treeRow
 	scroll    int
 	collapsed map[int]bool // NodeID -> collapsed; absent = expanded (default)
-
-	// sbDragging is true while dragging the scrollbar thumb (see
-	// controls.DataGrid's field of the same name).
-	sbDragging bool
-
-	// rowDragging is true from a press on a tree row until its release.
-	// PlanView.mouseDragging can't stand in: it is set unconditionally on the way
-	// to the content area so the XML editor and graph still receive the resent
-	// Button1 events a selection drag is made of. A row click toggles, so a held
-	// press would expand and collapse a selected row per motion event.
-	rowDragging bool
 }
 
 // rebuildTreeRows re-flattens the statement's tree, respecting collapsed state,
@@ -77,9 +68,11 @@ func (v *PlanView) rebuildTreeRows() {
 		}
 	}
 	walk(st.Root, 0, true, nil)
-	if v.treeSt.scroll > len(v.treeSt.rows) {
-		v.treeSt.scroll = 0
-	}
+	// Clamped to the last full page, not len(rows): scrolled to 1, a collapse
+	// that lets every row fit otherwise hid the first row with no scrollbar
+	// drawn. Before the first layout H is 0, which bounds scroll by len(rows);
+	// ensureTreeRowVisible clamps again on the next move.
+	v.treeSt.scroll = core.Clamp(v.treeSt.scroll, 0, max(0, len(v.treeSt.rows)-v.treePaneRect.H))
 }
 
 // layoutTree computes the Tree tab's layout: a 1-row metrics header, a
@@ -212,26 +205,32 @@ func (v *PlanView) drawTreePane(s tcell.Screen) {
 	if r.H <= 0 {
 		return
 	}
+	rows := v.treeSt.rows[min(v.treeSt.scroll, len(v.treeSt.rows)):]
+	rows = rows[:min(len(rows), r.H)]
 	// The live column sits left of the scrollbar column, when there is one.
 	textW, liveX := r.W, 0
 	if v.liveOn && r.W >= liveTreeMinW {
-		liveX = r.Right() - liveTreeColW
+		usableW := r.W
 		if len(v.treeSt.rows) > r.H {
-			liveX--
+			usableW--
 		}
+		liveX = r.X + usableW - liveTreeColW
 		textW = liveX - r.X - 1
-	}
-	for row := range r.H {
-		idx := v.treeSt.scroll + row
-		if idx >= len(v.treeSt.rows) {
-			break
+		for _, tr := range rows {
+			start, width := treePrefixLayout.PrefixColumns(core.TreePrefixRow{Depth: tr.depth})
+			op := tr.node.DisplayOp()
+			if core.ClippedTextWidth(op, usableW-start-width) > max(0, textW-start-width) {
+				textW, liveX = usableW, 0
+				break
+			}
 		}
-		tr := v.treeSt.rows[idx]
+	}
+	for row, tr := range rows {
 		y := r.Y + row
 		style := bg
 		switch {
 		case tr.node.ID == v.selectedID:
-			style = theme.StyleSelected()
+			style = theme.StyleTreeSelected()
 		case costAtLeast(v.nodeCostPct(tr.node), expensiveCostThreshold):
 			style = tcell.StyleDefault.Background(pal.PanelBg).Foreground(pal.Error)
 		case len(tr.node.Warnings) > 0:
@@ -256,30 +255,13 @@ func (v *PlanView) drawTreePane(s tcell.Screen) {
 }
 
 // treeRowText builds one row: ancestor continuation bars, the node's connector,
-// a chevron (operators with children), name, cost%, and status/parallelism icons.
+// name, cost%, and status/parallelism icons.
 func (v *PlanView) treeRowText(tr treeRow) string {
 	var sb strings.Builder
-	for _, cont := range tr.continuation {
-		if cont {
-			sb.WriteString("│ ")
-		} else {
-			sb.WriteString("  ")
-		}
-	}
-	if tr.depth > 0 {
-		if tr.lastSib {
-			sb.WriteString("└─ ")
-		} else {
-			sb.WriteString("├─ ")
-		}
-	}
-	if len(tr.node.Children) > 0 {
-		if v.treeSt.collapsed[tr.node.ID] {
-			sb.WriteString("▶ ")
-		} else {
-			sb.WriteString("▼ ")
-		}
-	}
+	core.AppendTreePrefix(&sb, core.TreePrefixRow{
+		Depth: tr.depth, LastSibling: tr.lastSib,
+		Continuation: tr.continuation,
+	}, treePrefixLayout)
 	sb.WriteString(tr.node.DisplayOp())
 	if tr.node.LogicalOp != "" && tr.node.LogicalOp != tr.node.PhysicalOp {
 		sb.WriteString(" (")
@@ -560,32 +542,35 @@ func (v *PlanView) handleTreeTabMouse(ev *tcell.EventMouse) bool {
 			return true
 		}
 	case tcell.ButtonNone:
-		v.treeSt.sbDragging = false
-		v.treeSt.rowDragging = false
 		// The splitter needs its own release to clear sp.dragging; otherwise
 		// the next plain click anywhere in the tab is read as a drag
-		// continuation and moves the divider instead of selecting.
-		if v.treeSplit.HandleMouse(ev) {
+		// continuation and moves the divider instead of selecting. The summary
+		// grid's selection drag likewise ends wherever the release lands.
+		split := v.treeSplit.HandleMouse(ev)
+		if split {
 			v.layoutTree()
-			return true
 		}
+		grid := v.handleSummaryMouse(ev)
+		return split || grid
 	case tcell.Button1:
+		// Every Button1 here is a fresh press: PlanView.HandleMouse routes a
+		// held one to the zone this press arms (routeDrag), so a row click
+		// toggles once per press and a drag from a row grabs no scrollbar.
 		if v.treeSplit.HandleMouse(ev) {
+			v.drag.Arm(ev, pzTreeSplit)
 			v.layoutTree()
 			return true
 		}
 		// Scrollbar drag/click outranks row hit-testing: the bar is drawn at
 		// treePaneRect.Right()-1 (see drawTreePane) and would otherwise read as
 		// a click on the row in that column.
-		if core.HandleScrollbarDrag(ev, v.treePaneRect.Right()-1, v.treePaneRect.Y, v.treePaneRect.H, len(v.treeSt.rows), &v.treeSt.sbDragging, &v.treeSt.scroll) {
+		if core.OnScrollbar(mx, my, v.treePaneRect.Right()-1, v.treePaneRect.Y, v.treePaneRect.H, len(v.treeSt.rows)) {
+			v.drag.Arm(ev, pzTreeBar)
+			v.dragTreeBar(ev)
 			return true
 		}
 		if v.treePaneRect.Contains(mx, my) {
-			if v.treeSt.rowDragging {
-				// Still the same physical press — see rowDragging.
-				return true
-			}
-			v.treeSt.rowDragging = true
+			v.drag.Arm(ev, pzTreeRow)
 			v.bottomFocused = false
 			idx := v.treeSt.scroll + (my - v.treePaneRect.Y)
 			if idx >= 0 && idx < len(v.treeSt.rows) {
@@ -599,6 +584,7 @@ func (v *PlanView) handleTreeTabMouse(ev *tcell.EventMouse) bool {
 			return true
 		}
 		if v.bottomMode == bottomSummary && v.bottomRect.Contains(mx, my) {
+			v.drag.Arm(ev, pzSummary)
 			v.bottomFocused = true
 		}
 	}
@@ -611,6 +597,17 @@ func (v *PlanView) handleTreeTabMouse(ev *tcell.EventMouse) bool {
 		return v.handleSummaryMouse(ev)
 	}
 	return false
+}
+
+// dragTreeBar scrolls the tree pane to the pointer's place on its scrollbar,
+// for the press that claimed the bar (pzTreeBar) and every held repeat, which
+// keeps the bar even once the pointer leaves its column.
+func (v *PlanView) dragTreeBar(ev *tcell.EventMouse) {
+	_, my := ev.Position()
+	r := v.treePaneRect
+	if total := len(v.treeSt.rows); total > r.H && r.H > 0 {
+		v.treeSt.scroll = core.ScrollOffsetForDrag(my-r.Y, r.H, total, r.H)
+	}
 }
 
 // orDash returns s, or "—" if empty (metrics absent from estimated-only plans).

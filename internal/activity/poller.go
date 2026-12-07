@@ -10,14 +10,15 @@ import "context"
 // everything and there's nothing to derive; Collector's probe/derive would
 // double-average.
 //
-// probe takes only a context because the reads are the caller's own; src is
-// still required for the permission prologue.
+// probe takes only a context because the reads are the caller's own. Pass a nil
+// src for reads that enforce their own permissions instead of VIEW SERVER STATE.
 type Poller[S any] struct {
 	collector[S, S]
 }
 
 // NewPoller creates a poller. onSample is called per successful tick, onError
-// per failed one; either may be nil. The interval is Run's argument.
+// per failed one; either may be nil. The interval is Run's argument, measured
+// from read completion. Stop cancels the in-flight read; resume reads immediately.
 func NewPoller[S any](src Source, probe func(context.Context) (*S, error),
 	onSample func(S), onError func(error)) *Poller[S] {
 	return new(Poller[S]{newCollector(src,

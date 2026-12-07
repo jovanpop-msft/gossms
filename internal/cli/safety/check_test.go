@@ -52,7 +52,7 @@ func TestCheckNamesTheOffendingStatements(t *testing.T) {
 	if b == nil {
 		t.Fatal("not blocked")
 	}
-	want := "UPDATE Sales.Customer (line 2); DELETE dbo.t (line 5); DISABLE TRIGGER (line 7)"
+	want := "UPDATE Sales.Customer (line 2); DELETE dbo.t (line 5); DISABLE TRIGGER tr ON t (line 7)"
 	if got := b.Describe(); got != want {
 		t.Errorf("Describe() = %q\nwant         %q", got, want)
 	}
@@ -60,7 +60,7 @@ func TestCheckNamesTheOffendingStatements(t *testing.T) {
 		t.Errorf("detected %s, want ddl", b.Detected)
 	}
 	// Under --allow write only the ddl statement is named.
-	if got := Check(sc, Policy{Allow: write}).Describe(); got != "DISABLE TRIGGER (line 7)" {
+	if got := Check(sc, Policy{Allow: write}).Describe(); got != "DISABLE TRIGGER tr ON t (line 7)" {
 		t.Errorf("under write: %q", got)
 	}
 }
@@ -88,6 +88,8 @@ func TestCheckTransaction(t *testing.T) {
 		{"UPDATE t SET a = 1", ""},
 		{"BEGIN TRAN\nUPDATE t SET a = 1\nCOMMIT", "controls transactions"},
 		{"SET IMPLICIT_TRANSACTIONS ON", "controls transactions"},
+		{"SET ANSI_DEFAULTS ON", "controls transactions"},
+		{"SET ANSI_DEFAULTS OFF", ""},
 		{"ALTER DATABASE d SET RECOVERY SIMPLE", "inside a transaction"},
 		{"BACKUP LOG d TO DISK = 'x'", "inside a transaction"},
 	} {
@@ -126,8 +128,33 @@ func TestCheckMaxRowsAffectedBlindSpots(t *testing.T) {
 		{"UPDATETEXT dbo.t.x @p 0 NULL 'z'", true},
 		{"RECEIVE @h = conversation_handle FROM dbo.q", true},
 		{"IF @p IS NOT NULL WRITETEXT BULK dbo.t.x @p 'z'", true},
+		// C1: rows gone, no count — a TRUNCATE passed any limit and committed.
+		{"TRUNCATE TABLE t", true},
+		{"IF 1=1 TRUNCATE TABLE dbo.t", true},
+		{"UPDATE t SET a = 1 TRUNCATE TABLE u", true},
+		{"DROP TABLE t", true},
+		{"DROP TABLE IF EXISTS a, b", true},
+		{"DROP TABLE #a, dbo.b", true},
+		{"ALTER TABLE t SWITCH PARTITION 2 TO t2 PARTITION 2", true},
+		{"ALTER TABLE [dbo].[t] SWITCH TO dbo.t2", true},
+		// D2: a column of every row gone or converted, no count.
+		{"ALTER TABLE t DROP COLUMN c", true},
+		{"ALTER TABLE t DROP COLUMN IF EXISTS c, d", true},
+		{"ALTER TABLE dbo.t ALTER COLUMN c varchar(5)", true},
+		{"IF 1=1 ALTER TABLE t DROP COLUMN c", true},
+		{"ALTER TABLE t ADD c int", false},
+		{"ALTER TABLE t DROP c", false},
+		{"ALTER TABLE t DROP CONSTRAINT c", false},
+		{"ALTER TABLE #t DROP COLUMN c", false},
+		{"DROP VIEW v", false},
+		{"DROP INDEX ix ON t", false},
+		{"CREATE TABLE t (a int)", false},
+		{"SELECT [truncate], [switch] FROM t", false},
+		{"TRUNCATE TABLE #t", false},
+		{"DROP TABLE IF EXISTS #a, #b", false},
 		// A column of the name is counted like any other.
 		{"UPDATE t SET receive = 1 WHERE id = 1", false},
+		{"UPDATE t SET a = receive + 1", false},
 		{"UPDATE t SET a = 1 WHERE receive IS NULL", false},
 		{"UPDATE t SET a = x.receive FROM t JOIN x ON x.id = t.id", false},
 		{"UPDATE t SET writetext = 1", false},

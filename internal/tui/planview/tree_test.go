@@ -6,6 +6,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/showplan"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/theme"
 	"github.com/radix29/tuikit/tuikittest"
 )
@@ -19,6 +20,55 @@ func newTreeTabView(t *testing.T) *PlanView {
 	v.SetPlan(loadTestPlan(t))
 	v.setActiveTab(TabTree)
 	return v
+}
+
+func TestTreeSelectedNodeColors(t *testing.T) {
+	saved := *theme.Active()
+	defer theme.SetPalette(saved)
+	v := newTreeTabView(t)
+	v.SetBounds(0, 0, 160, 40)
+	v.currentStatement().Root.Warnings = []string{"Review warning"}
+	s := tuikittest.NewScreen(160, 40)
+	for _, live := range []bool{false, true} {
+		mode := "static"
+		if live {
+			mode = "live"
+			counters := liveCountersFor(v.Plan())
+			root := v.currentStatement().Root
+			counters[root.ID] = showplan.LiveCounters{
+				NodeID: root.ID, Rows: 500, EstRows: 1000, State: showplan.LiveRunning,
+			}
+			v.SetLive(v.Plan(), counters)
+		}
+		for name, p := range map[string]theme.Palette{
+			"Default": theme.Default, "Light": theme.Light, "MC": theme.MC, "MCRetro": theme.MCRetro,
+		} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				theme.SetPalette(p)
+				wantText, wantBg := tcell.NewRGBColor(255, 255, 255), tcell.NewRGBColor(0, 122, 204)
+				if name == "MCRetro" {
+					wantText, wantBg = tcell.NewRGBColor(12, 12, 12), tcell.NewRGBColor(58, 150, 221)
+				}
+				for _, focused := range []bool{false, true} {
+					v.SetActive(focused)
+					v.Draw(s)
+					x, y := v.treePaneRect.X, v.treePaneRect.Y
+					if live {
+						var found bool
+						x, y, found = s.Find("500 of 1000")
+						if !found || y != v.treePaneRect.Y {
+							t.Fatal("selected root's live counters are not visible")
+						}
+					}
+					st := s.StyleAt(x, y)
+					if st.GetForeground() != wantText ||
+						st.GetBackground() != wantBg {
+						t.Fatalf("focused=%t: selected operator colors = %v, want %v on %v", focused, st, wantText, wantBg)
+					}
+				}
+			})
+		}
+	}
 }
 
 // TestTreeScrollbarDragScrolls confirms dragging the tree pane's scrollbar
@@ -37,11 +87,11 @@ func TestTreeScrollbarDragScrolls(t *testing.T) {
 	selBefore := v.selectedID
 
 	sbX := r.Right() - 1
-	if !v.handleTreeTabMouse(tcell.NewEventMouse(sbX, r.Y+r.H-1, tcell.Button1, tcell.ModNone)) {
+	if !v.HandleMouse(tcell.NewEventMouse(sbX, r.Y+r.H-1, tcell.Button1, tcell.ModNone)) {
 		t.Fatal("handling a click on the tree pane's scrollbar column should return true")
 	}
-	if !v.treeSt.sbDragging {
-		t.Fatal("treeSt.sbDragging should be true after pressing on the scrollbar")
+	if z, held := v.drag.Owner(); !held || z != pzTreeBar {
+		t.Fatalf("drag owner = %v (held %v) after pressing on the scrollbar, want pzTreeBar", z, held)
 	}
 	if v.treeSt.scroll == 0 {
 		t.Error("treeSt.scroll should have jumped forward when clicking near the bottom of the track")
@@ -50,10 +100,92 @@ func TestTreeScrollbarDragScrolls(t *testing.T) {
 		t.Errorf("selectedID changed, clicking the scrollbar must not select a node")
 	}
 
-	v.handleTreeTabMouse(tcell.NewEventMouse(sbX, r.Y, tcell.ButtonNone, tcell.ModNone))
-	if v.treeSt.sbDragging {
-		t.Error("treeSt.sbDragging should reset on release")
+	// Held, the bar keeps the drag across the rows and off the pane: back to
+	// the top over the row column, then below the view to the end.
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y, tcell.Button1, tcell.ModNone))
+	if v.treeSt.scroll != 0 {
+		t.Errorf("dragging the thumb to the top over the rows left scroll = %d, want 0", v.treeSt.scroll)
 	}
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, r.Bottom()+5, tcell.Button1, tcell.ModNone))
+	if want := len(v.treeSt.rows) - r.H; v.treeSt.scroll != want {
+		t.Errorf("dragging the thumb below the pane left scroll = %d, want %d", v.treeSt.scroll, want)
+	}
+	if v.selectedID != selBefore {
+		t.Errorf("selectedID changed, dragging the thumb over the rows must not select a node")
+	}
+
+	v.HandleMouse(tcell.NewEventMouse(sbX, r.Y, tcell.ButtonNone, tcell.ModNone))
+	if _, held := v.drag.Owner(); held {
+		t.Error("the gesture should end on release")
+	}
+}
+
+// A collapse that lets every row fit scrolls back to the top: clamping only
+// to len(rows) left the first row hidden with no scrollbar drawn.
+func TestTreeCollapseClampsScroll(t *testing.T) {
+	v := New()
+	v.SetBounds(0, 0, 120, 8)
+	v.SetPlan(loadTestPlan(t))
+	v.setActiveTab(TabTree)
+	if len(v.treeSt.rows) <= v.treePaneRect.H {
+		t.Fatalf("test needs more tree rows (%d) than treePaneRect.H (%d)", len(v.treeSt.rows), v.treePaneRect.H)
+	}
+	v.selectNode(v.currentStatement().Root.ID)
+	v.treeSt.scroll = 1 // selectNode may scroll the root into view
+	if !v.collapseSelected() {
+		t.Fatal("collapsing the root should collapse something")
+	}
+	if len(v.treeSt.rows) > v.treePaneRect.H {
+		t.Fatalf("after collapsing the root %d rows remain, want them all to fit in %d", len(v.treeSt.rows), v.treePaneRect.H)
+	}
+	if v.treeSt.scroll != 0 {
+		t.Errorf("scroll = %d after a collapse that fits every row, want 0", v.treeSt.scroll)
+	}
+}
+
+// A press on a row, held and dragged onto the scrollbar column, is still the
+// row's: it must not grab the thumb and jump the scroll.
+func TestTreeRowDragOntoScrollbarDoesNotScroll(t *testing.T) {
+	v := New()
+	v.SetBounds(0, 0, 120, 8)
+	v.SetPlan(loadTestPlan(t))
+	v.setActiveTab(TabTree)
+	r := v.treePaneRect
+	if len(v.treeSt.rows) <= r.H {
+		t.Fatalf("test needs more tree rows (%d) than treePaneRect.H (%d)", len(v.treeSt.rows), r.H)
+	}
+
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.Button1, tcell.ModNone))
+	sel := v.selectedID
+	v.HandleMouse(tcell.NewEventMouse(r.Right()-1, r.Y+r.H-1, tcell.Button1, tcell.ModNone))
+	if v.treeSt.scroll != 0 {
+		t.Errorf("a row press dragged onto the scrollbar scrolled to %d, want 0", v.treeSt.scroll)
+	}
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+3, tcell.Button1, tcell.ModNone))
+	if v.selectedID != sel {
+		t.Errorf("a row press dragged over another row selected %d, want %d kept", v.selectedID, sel)
+	}
+}
+
+// A drag that began in the operator summary grid selects no tree row when it
+// enters the tree pane.
+func TestSummaryDragIntoTreeSelectsNoRow(t *testing.T) {
+	v := newSummaryTabView(t)
+	b, r := v.bottomRect, v.treePaneRect
+	sel := v.selectedID
+
+	v.HandleMouse(tcell.NewEventMouse(b.X+2, b.Y+summaryDataRowY, tcell.Button1, tcell.ModNone))
+	if z, held := v.drag.Owner(); !held || z != pzSummary {
+		t.Fatalf("drag owner = %v (held %v) after pressing in the summary grid, want pzSummary", z, held)
+	}
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+3, tcell.Button1, tcell.ModNone))
+	if v.selectedID != sel {
+		t.Errorf("a summary drag entering the tree selected %d, want %d kept", v.selectedID, sel)
+	}
+	if !v.bottomFocused {
+		t.Error("a summary drag entering the tree moved focus to the tree")
+	}
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+3, tcell.ButtonNone, tcell.ModNone))
 }
 
 func TestTree_DefaultSelectionIsRoot(t *testing.T) {
@@ -64,6 +196,88 @@ func TestTree_DefaultSelectionIsRoot(t *testing.T) {
 	}
 	if len(v.treeSt.rows) != 12 {
 		t.Fatalf("len(treeSt.rows) = %d, want 12 (fully expanded)", len(v.treeSt.rows))
+	}
+}
+
+func TestTreeRowText_PrefixesAlignUnderParentText(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		depth        int
+		last         bool
+		continuation []bool
+		branch       bool
+		collapsed    bool
+		prefix       string
+	}{
+		{"root leaf", 0, true, nil, false, false, ""},
+		{"root collapsed", 0, true, nil, true, true, ""},
+		{"root expanded", 0, true, nil, true, false, ""},
+		{"child leaf", 1, false, nil, false, false, "├─ "},
+		{"last child", 1, true, nil, false, false, "└─ "},
+		{"child collapsed", 1, false, nil, true, true, "├─ "},
+		{"child expanded", 1, true, nil, true, false, "└─ "},
+		{"grandchild leaf", 2, true, []bool{true}, false, false, "│  └─ "},
+		{"grandchild expanded", 2, false, []bool{false}, true, false, "   ├─ "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := New()
+			n := &showplan.Node{ID: 9000, PhysicalOp: "Op"}
+			if c.branch {
+				n.Children = []*showplan.Node{{ID: 9001}}
+			}
+			v.treeSt.collapsed[n.ID] = c.collapsed
+			row := treeRow{node: n, depth: c.depth, lastSib: c.last, continuation: c.continuation}
+			if got, want := v.treeRowText(row), c.prefix+"Op (0%)"; got != want {
+				t.Fatalf("row = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestLiveTreeKeepsDeepOperatorVisible(t *testing.T) {
+	v := newTreeTabView(t)
+	v.liveOn = true
+	v.treePaneRect = core.Rect{X: 3, Y: 2, W: 50, H: 2}
+	v.treeSt.rows = []treeRow{
+		{node: &showplan.Node{ID: 9002, PhysicalOp: "Shallow"}},
+		{node: &showplan.Node{ID: 9000, PhysicalOp: "DeepScan"}, depth: 7},
+		{node: &showplan.Node{ID: 9001, PhysicalOp: "Other"}},
+	}
+	s := tuikittest.NewScreen(60, 10)
+	v.drawTreePane(s)
+	if _, _, found := s.Find("DeepScan"); !found {
+		t.Fatalf("live column hid operator name\n%s", s.Snapshot())
+	}
+	v.treeSt.rows[1].depth = 17
+	v.drawTreePane(s)
+	liveX := v.treePaneRect.Right() - liveTreeColW - 1
+	if s.RuneAt(liveX, v.treePaneRect.Y) != '—' {
+		t.Fatalf("unreachable operator name unnecessarily hid live metrics\n%s", s.Snapshot())
+	}
+	v.treeSt.rows[1].depth = 16
+	v.drawTreePane(s)
+	if s.RuneAt(v.treePaneRect.Right()-2, v.treePaneRect.Y+1) != 'D' {
+		t.Fatalf("last usable column did not reveal operator text\n%s", s.Snapshot())
+	}
+	v.treeSt.rows[1].node.PhysicalOp = "\u754cScan"
+	v.drawTreePane(s)
+	if s.RuneAt(liveX, v.treePaneRect.Y) != '—' {
+		t.Fatalf("clipped wide operator unnecessarily hid live metrics\n%s", s.Snapshot())
+	}
+	v.treePaneRect.W++
+	v.drawTreePane(s)
+	if s.RuneAt(v.treePaneRect.X+48, v.treePaneRect.Y+1) != '\u754c' {
+		t.Fatalf("complete wide operator grapheme was not revealed\n%s", s.Snapshot())
+	}
+	v.treeSt.scroll = 1
+	v.drawTreePane(s)
+	if s.RuneAt(v.treePaneRect.X+48, v.treePaneRect.Y) != '\u754c' {
+		t.Fatalf("scrolled viewport did not keep the same prefix geometry\n%s", s.Snapshot())
+	}
+	v.treeSt.scroll = len(v.treeSt.rows) + 1
+	v.drawTreePane(s)
+	if s.RuneAt(v.treePaneRect.X, v.treePaneRect.Y) != ' ' {
+		t.Fatalf("out-of-range scroll left stale row text\n%s", s.Snapshot())
 	}
 }
 
@@ -295,12 +509,12 @@ func TestTreeRowClickIsOnePerPhysicalPress(t *testing.T) {
 	y := r.Y + 1
 	collapsedBefore := v.treeSt.collapsed[target.ID]
 
-	v.handleTreeTabMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
 	if v.selectedID != target.ID {
 		t.Fatalf("selectedID = %d after clicking row 1, want %d", v.selectedID, target.ID)
 	}
 	for range 3 {
-		v.handleTreeTabMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
+		v.HandleMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
 	}
 	if v.treeSt.collapsed[target.ID] != collapsedBefore {
 		t.Errorf("holding the press over row 1 toggled its expand state; collapsed = %v, want %v",
@@ -309,14 +523,14 @@ func TestTreeRowClickIsOnePerPhysicalPress(t *testing.T) {
 
 	// After the release the next press is a fresh one, and on the row that
 	// is now selected it toggles — exactly once.
-	v.handleTreeTabMouse(tcell.NewEventMouse(r.X+2, y, tcell.ButtonNone, tcell.ModNone))
-	v.handleTreeTabMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, y, tcell.ButtonNone, tcell.ModNone))
+	v.HandleMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
 	if v.treeSt.collapsed[target.ID] == collapsedBefore {
 		t.Errorf("a fresh press on the selected row did not toggle it; collapsed = %v",
 			v.treeSt.collapsed[target.ID])
 	}
 	for range 3 {
-		v.handleTreeTabMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
+		v.HandleMouse(tcell.NewEventMouse(r.X+2, y, tcell.Button1, tcell.ModNone))
 	}
 	if v.treeSt.collapsed[target.ID] == collapsedBefore {
 		t.Errorf("holding that press toggled row 1 back; collapsed = %v, want it left toggled",

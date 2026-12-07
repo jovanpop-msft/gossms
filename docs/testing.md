@@ -27,6 +27,27 @@ caught by driving the built binary. For TUI or database changes, run it:
 Tests assert an outcome, not "nothing panicked". Mutate the covered code and
 confirm the new test fails.
 
+**A dialect-adapted SQL test does not validate T-SQL syntax.** Parse the original
+batch with Microsoft's ScriptDom or run it on the target engine too. DuckDB
+accepted the unquoted `offsets` alias that Fabric rejected (error 156).
+
+**Build the exact executable you launch.** A temporary verification build does
+not update the repository's `gossms.exe`. Check its path and timestamp before
+launching it; never replace a binary while the user is still running it.
+
+**Verify a mouse test's target, not just its label.** A tab's full label may be
+clipped there but repeated in its panel title; confirm the tab row before clicking.
+
+**Batch-write refreshes cover every selected kind, not the first row.**
+A Keys folder starts with PK/unique keys before FKs, but a header sort can put
+an FK first. Drive that sort and the actual mixed delete; assert all backing
+catalog caches are invalidated together, without repeated refetches.
+
+**Immediate Properties buttons bypass Apply.** Exercise their real buttons
+and check Details invalidation even if the showing closes or is replaced before
+completion. Dropping obsolete page updates must not drop a completed write's
+cache invalidation; scripts and ordinary failures must leave the caches alone.
+
 **Static checks are part of "done", not of a tag.** Both run clean today; keep
 them clean (`go install honnef.co/go/tools/cmd/staticcheck@latest`,
 `golang.org/x/tools/cmd/deadcode@latest`):
@@ -145,7 +166,10 @@ a bug. `internal/fileutil`, `internal/config` and `internal/cli/audit` take
 10–45 s there and are the first to fail under full-suite load; rerun them
 alone (`scripts/wintest.sh test -count=3 ./internal/fileutil/
 ./internal/config/ ./internal/cli/audit/`) before calling a failure real.
-`-race` cannot run there (no C compiler; `CGO_ENABLED=0`).
+`-race` cannot run there (no C compiler; `CGO_ENABLED=0`). Instrument
+`WithLock` with stats only: reading the lock file opens a handle without
+`FILE_SHARE_DELETE`, the holder's remove fails, and the probe manufactures
+the very "locked" failures it is chasing (issue #56; it did, 20 of 20).
 
 **A timing test over pure channels and timers runs in `synctest.Test`.** The
 bubble's clock is fake, so a window holds exactly the ticks the schedule
@@ -162,6 +186,9 @@ or gone, so a post or a goroutine that should not exist has shown itself
 in a bubble). If the goroutine always posts and the post must be *ignored*,
 `waitAndDrain` for it instead. A goroutine parked on a `sync.Mutex` is not
 durably blocked, so `Wait` hangs on it (`clipboard_test.go` keeps its sleeps).
+
+**Test trigger coalescing while a read is blocked.** A burst against an
+immediate read can legitimately span several completed reads, even in synctest.
 
 **A `-race`-only failure can be a stale build cache.** After a mutation check
 edited and restored a file, `go test -race` kept failing on byte-identical

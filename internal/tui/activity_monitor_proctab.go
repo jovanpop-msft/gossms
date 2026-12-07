@@ -60,9 +60,10 @@ type amProcTab struct {
 	masterStale bool
 	// on is which of proc.Options are switched on, by index; all off at first.
 	// Per panel, not saved: a switch changes what the next run shows.
-	on     []bool
-	status string
-	busy   bool
+	on       []bool
+	status   string
+	busy     bool
+	sampleAt time.Time
 
 	// rect is the content area, gridRect the grid's part; they differ by the
 	// credit row.
@@ -483,7 +484,7 @@ func (pt *amProcTab) applyResult(res *query.Result) {
 		return
 	}
 	pt.busy = false
-	pt.am.buildTools()
+	defer pt.am.buildTools()
 	qualified := pt.proc.Qualified(pt.loc)
 	if res.HasErrors() {
 		for _, m := range res.Messages {
@@ -495,7 +496,7 @@ func (pt *amProcTab) applyResult(res *query.Result) {
 		pt.setStatus(qualified + " failed")
 		return
 	}
-	prev := pt.result
+	pt.sampleAt = time.Now()
 	pt.result = res
 	if len(res.Sets) == 0 {
 		pt.grid.SetData(nil, nil)
@@ -506,22 +507,18 @@ func (pt *amProcTab) applyResult(res *query.Result) {
 	// Re-applied per result, like QueryPanel.renderActiveTab, so Options' max
 	// cell length reaches this grid.
 	pt.grid.SetMaxCellWidth(pt.am.app.cfg.MaxCellLength + 2)
-	// Preserving the view, not SetSource: same columns, so keep dragged
-	// widths; different sessions, so don't keep the cursor row. The set itself
+	// Preserving the view, not SetSource: keep dragged widths and the sort
+	// arrow; different sessions, so don't keep the cursor row. The set itself
 	// is the source, so its NULLs draw dimmed. An option can change the
-	// columns (Additional Info adds one mid-row), and widths and sort are kept
-	// by index, so a changed column set starts afresh.
-	if prev != nil && len(prev.Sets) > 0 && slices.Equal(prev.Sets[0].Columns, set.Columns) {
-		pt.grid.SetSourcePreservingView(set.Columns, set)
-	} else {
-		pt.grid.SetSource(set.Columns, set)
-	}
-	// After either branch: SetSource clears the alignments, and a changed
-	// column set (an option toggled) has its numeric columns elsewhere.
+	// columns (Additional Info adds one mid-row); the grid keeps each
+	// column's state by name, so the others keep theirs.
+	pt.grid.SetSourcePreservingView(set.Columns, set)
+	// Re-derived each time: a changed column set (an option toggled) has its
+	// numeric columns elsewhere.
 	pt.grid.SetColumnAlignments(resultColumnAligns(set))
 	pt.grid.SetSelectedRow(0)
 	pt.setStatus(fmt.Sprintf("%d row(s)  %s  (%s)",
-		len(set.Rows), time.Now().Format("15:04:05"), qualified))
+		len(set.Rows), pt.sampleAt.Format("15:04:05"), qualified))
 }
 
 // confirmInstallInMaster asks before writing to master, the one thing these

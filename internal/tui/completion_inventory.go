@@ -33,7 +33,8 @@ type completionCaches struct {
 	// linked caches each server+login's linked servers, their databases and the
 	// remote catalogs a four-part name has reached, keyed like sysInventories
 	// (completion_linked.go).
-	linked map[string]*linkedDirectory
+	linked   map[string]*linkedDirectory
+	security map[string]*securityInventory
 }
 
 // completionInventory is one database's cached metadata snapshot for SQL editor
@@ -58,7 +59,8 @@ type completionInventory struct {
 	// shadow the first, so "Orders." offered orders' columns. "" (the sys-schema and
 	// linked inventories, or a failed read) folds. Matching a typed prefix stays
 	// case-insensitive regardless: a convenience, not identity.
-	collation string
+	collation     string
+	compatibility gosmo.CompatibilityLevel
 
 	// byQualifiedName indexes catalog.Objects by schema and name (see
 	// qualifiedKey), for resolving "schema.table." / "alias." member lookups.
@@ -168,6 +170,18 @@ func completionInventoryKey(opts config.Connection, database string) string {
 	return sysCompletionInventoryKey(opts) + "\x00" + database
 }
 
+// currentInventory is p's database's inventory when it is ready to read: nil
+// while it is missing, loading (a refresh included, which keeps the previous
+// catalog) or failed. Unlike ensureCompletionInventory it never starts a load,
+// so a lookup outside baseCompletionCandidates's own gate cannot either.
+func (p *QueryPanel) currentInventory() *completionInventory {
+	inv := p.app.completion.inventories[completionInventoryKey(p.conn.Opts, p.database)]
+	if inv == nil || inv.loading || inv.err != nil || inv.catalog == nil {
+		return nil
+	}
+	return inv
+}
+
 // ensureCompletionInventory returns the current inventory for sc+database,
 // possibly still loading or holding the last attempt's error, starting a
 // background load if there is no entry.
@@ -228,6 +242,7 @@ func (a *App) purgeCompletionInventories(sc *db.ServerConn) {
 		delete(a.completion.directories, serverKey)
 	}
 	a.purgeLinkedCompletion(serverKey)
+	a.purgeSecurityCompletion(serverKey)
 	// A query panel keeps its own connection, so its popup may be waiting on a load
 	// just abandoned: re-asking starts a fresh one on that panel's connection, or
 	// closes the popup if it has none.
@@ -254,6 +269,7 @@ func (p *QueryPanel) refreshCompletionCache() {
 	p.app.refreshCompletionDirectory(p.conn)
 	p.app.refreshCrossDatabaseInventories(p.conn)
 	p.app.purgeLinkedCompletion(sysCompletionInventoryKey(p.conn.Opts))
+	p.app.refreshSecurityCompletion(p.conn)
 	p.app.setStatus(fmt.Sprintf("Refreshing autocomplete inventory for %s...", p.database))
 }
 
@@ -263,10 +279,11 @@ func (p *QueryPanel) refreshCompletionCache() {
 // itself.
 func (a *App) loadCompletionInventory(sc *db.ServerConn, database, key string, inv *completionInventory) {
 	type result struct {
-		cat        *gosmo.Catalog
-		schema     string
-		collation  string
-		procedures []*gosmo.StoredProcedure
+		cat           *gosmo.Catalog
+		schema        string
+		collation     string
+		compatibility gosmo.CompatibilityLevel
+		procedures    []*gosmo.StoredProcedure
 	}
 	srv := sc.Server
 	startCompletionLoad(a, sc, inventoryLoad(a.completion.inventories, key, inv, completionInventoryTimeout,
@@ -285,6 +302,7 @@ func (a *App) loadCompletionInventory(sc *db.ServerConn, database, key string, i
 			// case-insensitive database wants anyway.
 			if d, err := srv.DatabaseByName(ctx, database); err == nil {
 				r.collation = databaseCollation(d)
+				r.compatibility = d.CompatibilityLevel
 			}
 			// Procedure suggestions are optional; a refused read must not
 			// disable table/column completion.
@@ -299,6 +317,7 @@ func (a *App) loadCompletionInventory(sc *db.ServerConn, database, key string, i
 				return
 			}
 			inv.applyCatalog(r.cat, r.collation)
+			inv.compatibility = r.compatibility
 			inv.defaultSchema = r.schema
 			inv.procedures = r.procedures
 			a.setStatus(fmt.Sprintf("Autocomplete ready for %s (%d tables/views)", database, len(r.cat.Objects)))

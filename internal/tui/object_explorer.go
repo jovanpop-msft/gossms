@@ -61,6 +61,15 @@ type ObjectExplorer struct {
 	view *controls.TreeView
 	tree *controls.TreeModel[*explorerNode]
 
+	// contextConn and contextDB are the active query panel's connection and
+	// database as of the last syncActiveDatabase: nil and "" when the active
+	// tab is not a connected query panel. row matches by IdentityKey
+	// (onExplorerConnection), but a pointer suffices here: a panel's conn is
+	// only ever replaced by a connect, so every identity change is a new
+	// pointer, and a reconnect under the same identity costs one spare rebuild.
+	contextConn *db.ServerConn
+	contextDB   string
+
 	// follow is a rename's or Move to Schema's forwarding address (see Follow),
 	// pending until the reload of the folder it names lands.
 	follow *followHint
@@ -73,10 +82,11 @@ type ObjectExplorer struct {
 // NewObjectExplorer creates the object explorer panel.
 func NewObjectExplorer(app *App) *ObjectExplorer {
 	oe := &ObjectExplorer{app: app, view: controls.NewTreeView()}
+	oe.view.SetConnectedBranches(oe.connectedBranches())
 	oe.tree = controls.NewTreeModel[*explorerNode](oe.view)
 	oe.tree.Row = oe.row
 	oe.tree.Placeholder = func(*explorerNode) controls.TreeNode {
-		return controls.TreeNode{Label: "Loading...", Icon: nodeIcon(nodeData{Type: NodeLoading}, oe.app.cfg.IconStyle, false)}
+		return controls.TreeNode{Label: "Loading...", Icon: oe.icon(nodeData{Type: NodeLoading}, false)}
 	}
 	oe.tree.Load = app.loadChildren
 	oe.tree.Same = sameObject
@@ -100,6 +110,7 @@ func NewObjectExplorer(app *App) *ObjectExplorer {
 		func() bool { return app.groupBySchema },
 		func() { app.toggleGroupBySchema() })
 	oe.view.SetTitleButtonTip("Group by Schema (Alt+G)")
+	oe.view.SetCloseButton(app.hideExplorer)
 	oe.view.OnRightClick = oe.handleRightClick
 	oe.view.OnActivate = oe.handleActivate
 	return oe
@@ -107,10 +118,31 @@ func NewObjectExplorer(app *App) *ObjectExplorer {
 
 func (oe *ObjectExplorer) SetBounds(x, y, w, h int)              { oe.view.SetBounds(x, y, w, h) }
 func (oe *ObjectExplorer) Focus(v bool)                          { oe.view.Focus(v) }
-func (oe *ObjectExplorer) Draw(s tcell.Screen)                   { oe.view.Draw(s) }
 func (oe *ObjectExplorer) DrawOverlay(s tcell.Screen)            { oe.view.DrawOverlay(s) }
 func (oe *ObjectExplorer) HandleKey(ev *tcell.EventKey) bool     { return oe.view.HandleKey(ev) }
 func (oe *ObjectExplorer) HandleMouse(ev *tcell.EventMouse) bool { return oe.view.HandleMouse(ev) }
+
+func (oe *ObjectExplorer) Draw(s tcell.Screen) { oe.view.Draw(s) }
+
+// syncActiveDatabase rebuilds the tree when the active query panel's
+// connection or database differs from the last call's, so row's emphasis on
+// the active database follows it. App.handleEvent runs it after every event
+// and every drained post — every way that pair changes (tab switch, connect,
+// close, setResult, changeDatabase) — rather than Draw: state is set in the
+// handler, never in Draw (docs/ui-rules.md § Mouse).
+func (oe *ObjectExplorer) syncActiveDatabase() {
+	var conn *db.ServerConn
+	var database string
+	if oe.app.panels != nil {
+		if qp := oe.app.activeQueryPanel(); qp != nil && qp.connected() {
+			conn, database = qp.conn, qp.database
+		}
+	}
+	if conn != oe.contextConn || database != oe.contextDB {
+		oe.contextConn, oe.contextDB = conn, database
+		oe.rebuild()
+	}
+}
 
 // AddRoot adds a new server root node and selects it, so Object Explorer Details
 // populates immediately after a connect (controls.TreeModel.AddRoot).
@@ -122,7 +154,27 @@ func (oe *ObjectExplorer) AddRoot(label string, sc *db.ServerConn) *explorerNode
 
 // rebuild projects the tree into the TreeView and puts the selection back
 // (controls.TreeModel.Rebuild): after anything that changes what a row shows.
-func (oe *ObjectExplorer) rebuild() { oe.tree.Rebuild() }
+func (oe *ObjectExplorer) rebuild() {
+	oe.tree.RebuildWithConnectedBranches(oe.connectedBranches())
+}
+
+func (oe *ObjectExplorer) connectedBranches() bool {
+	return oe.app.cfg.Theme == config.ThemeMC || oe.app.cfg.Theme == config.ThemeMCRetro
+}
+
+func isFixedExplorerFolder(t NodeType) bool {
+	// Schema groups carry a named schema's glyph, not a fixed folder label.
+	return isContainerNode(t) && t != NodeSchemaGroup
+}
+
+func (oe *ObjectExplorer) icon(data nodeData, expanded bool) rune {
+	style := oe.app.cfg.IconStyle
+	if oe.connectedBranches() && style != config.IconStyleEmoji &&
+		(style != config.IconStyleSymbols || isFixedExplorerFolder(data.Type)) {
+		return 0
+	}
+	return nodeIcon(data, style, expanded)
+}
 
 // ExpandNode expands n and fetches its children if not loaded: the path a click
 // on the expander glyph takes. connect uses it to open a new server node as SSMS
@@ -157,16 +209,16 @@ func (oe *ObjectExplorer) RemoveRootByConn(sc *db.ServerConn) {
 //     and a rename leaves the node's name stale, so every later menu action on
 //     it would name the old object.
 //
-// A folder never loaded is not in the tree and needs no action: its next expand
-// fetches the current list.
-func (oe *ObjectExplorer) ReloadFolders(sc *db.ServerConn, match func(nodeData) bool) {
+// Returns whether a real tree folder was reloaded. An embedded Details view
+// can exist before that folder does and needs its own invalidation on a miss.
+func (oe *ObjectExplorer) ReloadFolders(sc *db.ServerConn, match func(nodeData) bool) bool {
 	for _, r := range oe.tree.Roots() {
 		if r.data.conn != sc {
 			continue
 		}
 		if match(r.data) {
 			oe.Reload(r)
-			return
+			return true
 		}
 		var hits []*explorerNode
 		var walk func(*explorerNode)
@@ -183,8 +235,9 @@ func (oe *ObjectExplorer) ReloadFolders(sc *db.ServerConn, match func(nodeData) 
 		for _, n := range hits {
 			oe.Reload(n)
 		}
-		return
+		return len(hits) > 0
 	}
+	return false
 }
 
 // folderOf matches, for ReloadFolders, the folders of the given types that belong
@@ -460,6 +513,11 @@ func (oe *ObjectExplorer) row(n *explorerNode, depth int) controls.TreeNode {
 	// The suffix is added here rather than written into n.label, so clearing the
 	// filter needn't unpick it from a string the loaders own.
 	label := n.label
+	// The active query window's database is drawn in theme.StyleTreeCurrent.
+	current := false
+	if n.data.Type == NodeDatabase && oe.app.panels != nil {
+		current = activeDatabase(oe.app.activeQueryPanel(), resolveConn(n), n.data.DBName)
+	}
 	// A server root saved under a profile name leads with it. Display only:
 	// n.label stays the connection label sameObject matches by (the status-bar
 	// breadcrumb and the Details title add the profile name themselves).
@@ -471,11 +529,29 @@ func (oe *ObjectExplorer) row(n *explorerNode, depth int) controls.TreeNode {
 	if n.data.Filter.active() {
 		label += " (filtered)"
 	}
+	style := oe.app.cfg.IconStyle
+	hasKids := hasChildren(n.data.Type)
+	mc := oe.connectedBranches()
+	icon := oe.icon(n.data, n.Expanded)
+	if mc && depth == 0 && n.data.Type == NodeServer {
+		label = "/ " + label
+		icon = 0
+	} else if mc && (style == config.IconStyleSymbols || style == config.IconStylePortable) {
+		if (style == config.IconStyleSymbols && isFixedExplorerFolder(n.data.Type)) ||
+			(style == config.IconStylePortable && hasKids) {
+			label = "/" + label
+		}
+		if style == config.IconStylePortable && n.data.Type == NodeEventSession && !n.data.IsEnabled {
+			label += " (Stopped)"
+		}
+	}
 	return controls.TreeNode{
-		Label:   label,
-		Icon:    nodeIcon(n.data, oe.app.cfg.IconStyle, n.Expanded),
-		Dim:     n.data.dimmed(),
-		HasKids: hasChildren(n.data.Type),
+		Label:    label,
+		Icon:     icon,
+		IconText: nodeIconText(icon, style),
+		Dim:      n.data.dimmed(),
+		Emphasis: current,
+		HasKids:  hasKids,
 	}
 }
 

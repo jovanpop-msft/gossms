@@ -40,10 +40,12 @@ parser), `internal/cli/output` (envelope, renderers, exit codes),
 |---|---|
 | `gossms` (no argument at all) | Starts the interactive UI — but only with **both stdin and stdout on a terminal**. Otherwise it exits `1` at once, with one stderr line pointing at `gossms agent guide` |
 | `gossms --version` / `-version` / `-v` | The version block, byte-identical to every earlier release (`release.yml`'s Homebrew test matches it). Extra arguments are ignored |
+| `gossms <file>.sql` (one argument, an existing regular file, extension in any case) | Starts the interactive UI with the file open in a query panel, under the same terminal check. The panel waits disconnected for the Connect dialog's first connect. This is how Windows launches a double-clicked `.sql` under the MSIX file type association, and how Linux launches one through the launcher's `Exec=gossms %f` (`packaging/linux/gossms.desktop`). A missing file, a directory or any further argument goes to the command line |
 | `gossms <anything else>` | The command line. The interactive UI is never started, the TUI's log file is never opened, and the terminal is never put in raw mode |
 
 The rule: **no argument means the UI, any argument means the command line**;
-the version flags are the one exception, kept for compatibility.
+the exceptions are the version flags, kept for compatibility, and a lone `.sql`
+file, which no command or option is spelled like.
 
 Without the terminal check, bare gossms with piped stdio inside a terminal
 session would open `/dev/tty` (`CONIN$` on Windows) and wait for keys no one
@@ -128,6 +130,7 @@ close (edit distance ≤ 2), the hint is a did-you-mean: `Did you mean
 | `--max-output-bytes <n>` | | Cap on stdout (default 1048576; `0` is no cap) |
 | `--null-text <text>` | | How text and markdown show NULL (default `NULL`) |
 | `--no-headers` | | Leave out column headers (text, csv, tsv) |
+| `--csv-neutralize-formulas` | | csv and tsv: prefix `'` to a text cell a spreadsheet would run as a formula (§ `csv` and `tsv`) |
 | `--no-messages` | | Leave out PRINT and informational messages |
 | `--out-file <path>` | | Write every row to a file; stdout gets the summary |
 | `--force` | | Replace an existing `--out-file`, a `plan` command's `--plan-file` or a `script` command's `--script-file` |
@@ -358,7 +361,7 @@ STATUS: OK
 COMMAND: version
 DURATION_MS: 0
 
-VERSION: v0.2.1
+VERSION: v1.0.0
 COMMIT: 72a0e3c
 CLI_SCHEMA: 1.0
 ```
@@ -409,7 +412,7 @@ CLI_SCHEMA: 1.0
   "rowsAffected": null,
   "outFile": null,
   "data": {
-    "version": "v0.2.1",
+    "version": "v1.0.0",
     "commit": "72a0e3c",
     "cliSchema": "1.0"
   },
@@ -439,7 +442,8 @@ CLI_SCHEMA: 1.0
   that removed rows), `null` when whole. With `--out-file` the rows are in the
   file and `rows` is `[]`.
 - A cell is typed by its column's SQL type: `int`, `bigint`, `smallint`,
-  `tinyint`, `real`, `float` a number; `bit` `true`/`false`; NULL `null`;
+  `tinyint`, `real`, `float` a number (an integer beyond ±2^53−1 is a string,
+  as a parser would round it); `bit` `true`/`false`; NULL `null`;
   everything else — `decimal`, `numeric` and `money` included, which most
   parsers would round as a float — the grid's text as a string. A column of
   type `json` (`xevent capture`'s `data`) holds a document, written as a
@@ -483,13 +487,27 @@ keep every byte. Everything else — the header block, each set's
 marker and truncation note, messages, warnings, errors — goes to **stderr** as
 the text format's summary, on success too; the exit code carries the status. That stderr summary honours `--no-messages`.
 
+`--csv-neutralize-formulas` (off by default) guards a file meant for a
+spreadsheet against formula injection: a text cell, header included,
+starting with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading
+`'` (OWASP's rule), which Excel and LibreOffice hide. A numeric column (int,
+bigint, smallint, tinyint, real, float, decimal, numeric, money,
+smallmoney) is exempt, so `-5` stays a number. It applies to stdout and to a
+`.csv`/`.tsv` `--out-file`. Off keeps the bytes lossless, which `data import`
+relies on; on, `data import` reads the `'` back as part of the value
+(`docs/decisions.md` § CSV/TSV formula neutralization).
+
 ### `markdown`
 
 The text envelope with each set as a GitHub table, after a blank line: `|`
 and `\` escaped, `&`, `<` and `>` as `&amp;`, `&lt;` and `&gt;` (GitHub
 renders HTML in a cell, so an `xml` value would otherwise vanish), line
 breaks as `<br>` — the only markup a cell holds, so a value containing the
-text `<br>` reads `&lt;br&gt;`. Read raw, the source shows the entities.
+text `<br>` reads `&lt;br&gt;`. The inline-Markdown characters
+`` ` `` `*` `_` `[` `]` `!` `~` are backslash-escaped, so a value cannot
+render as an image, a link, emphasis or code once posted; the cost is that
+the raw source reads `order\_id` for a column named `order_id`. Read raw,
+the source shows the entities and escapes.
 `--no-headers` does not apply (a GitHub table needs its header row).
 
 ### Limits
@@ -636,7 +654,7 @@ second Ctrl+C kills the process.
 | `job stop <name> --allow admin [--dry-run] [-p <profile>] [connection options]` | Class `admin`, no `--confirm`. `sp_stop_job` through gosmo. Missing: exit 8; Agent not running: exit 11. Record: `job`, `state` (as read before), `dryRun`, then `tsql`, or `stopped` and `stateAfter` (read right after; stopping is asynchronous). A job not running is exit 0, `stopped` false, a warning — nothing is sent when the read says idle, and the server's Msg 22022 "not currently running" is answered alike |
 | `maint backup <database> [--to <path\|url>…] [--type full\|diff\|log] [--compression\|--no-compression] [--copy-only] [--checksum] [--init --confirm <database>] [--credential <name>] --allow admin [--dry-run] [-p <profile>] [connection options]` | Class `admin` (query run classes BACKUP so too), gated as `config set`; `--confirm` only with `--init`, which overwrites the sets the file holds (missing or not the name as given: `BLOCKED`, exit 7, before connecting; `--confirm` without `--init`: exit 2). `BACKUP DATABASE` (full; diff `WITH DIFFERENTIAL`) or `BACKUP LOG` through gosmo, always `WITH STATS = 10`: the percent and page messages go to stderr under `--verbose` only. `--to` repeats to stripe; a path is on the server, written by the service account; an `https` URL is `TO URL` (`--credential` for the storage-key form, refused with only files). Without `--to`: the instance's default backup directory (`InstanceDefaultBackupPath`) + `<database>_<type>_<UTC yyyymmdd_hhmmss>.bak` (`.trn` for log), joined with the directory's own separator, `\/:*?"<>\|` in the name made `_`. Neither compression flag: the server's `backup compression default`. Refused before sending, by gosmo's `Database.BackupRefusal` (the rules the TUI's Back Up dialog greys its types by): tempdb or a snapshot (exit 2), `--type diff`/`log` of master (exit 2), `--type log` on SIMPLE recovery (exit 2), `--type diff` with no differential base and `--type log` with no log chain (exit 2; read from `sys.database_recovery_status` and `sys.master_files` for those two types only — a read that fails or a primary file the login cannot see leaves the rule to the server), `--compression` on an edition without it (Express, Web: `UNSUPPORTED`, exit 11), Azure SQL Database (exit 11). Record: `database`, `type`, `to` (the files, comma-separated), `compression` (`on`, `off`, `default`), `copyOnly`, `checksum`, `init`, `dryRun` (+ `tsql`); a real run adds the new set read back with `RESTORE HEADERONLY` — `setNumber` (its `WITH FILE`), `backupStart`, `backupFinish`, `sizeBytes`, `compressedBytes`, `compressed`, `hasChecksums` (a failed read-back is a warning and nulls: the backup succeeded). A refused BACKUP reports its cause, not the closing Msg 3013: 4214/3035 (no full backup to base a log or differential on, when the pre-flight could not tell), 4208, 3201 (the file cannot be opened there), 3231 (part of a striped media set), 4030 (sets not expired) → exit 5 with a hint; 1844 → 11; 262 → `PERMISSION_DENIED`, exit 9 (db_backupoperator, db_owner, sysadmin) |
 | `maint backup-history <database>\|--all [--last] [--type full\|diff\|log] [--since <time>] [--top 50] [-p <profile>] [connection options]` | Exactly one of `<database>` or `--all` (exit 2). Set `backups`, newest first: `database`, `type` (`full`, `diff`, `log`, or msdb's other kinds: `file`, `partial`, `differential_file`, `differential_partial`), `copy_only`, `start`, `finish`, `duration_s`, `size_mb`, `set_number` (`WITH FILE`), `devices` (every file of a striped set, comma-separated; null for a Managed Instance's automated backups), `first_lsn`, `last_lsn` (msdb's numeric(25,0), the log chain), `user`, `server`. `<database>`: gosmo `BackupHistory` (a dropped database still has its history; neither history nor a database: exit 8). `--all`: one msdb read per database (not tempdb, not snapshots). `--last` (gosmo `LastBackups`): one row per database and type (`full`, `diff`, `log`), `recovery_model` after `database`, the rest null when msdb holds none (or `--since` drops it); warnings name the databases with no full backup, and those in FULL or BULK_LOGGED recovery with none of the log. `--type`, `--since` (as `job list --failed-since`: server local, or zoned through the server's offset), `--top` (≥ 1; caps rows, `truncated` set; not with `--last`, exit 2) |
-| `maint restore [<database>] --from <path\|url>… [--file-number <n>] [--with-move <logical>=<path>…\|--move-to-default] [--replace] [--norecovery\|--standby <undo file>] [--close-connections] [--checksum] [--verify-only] [--confirm <database>] --allow admin [--dry-run] [-p <profile>] [connection options]` | Class `admin` (query run classes RESTORE, VERIFYONLY included, so too). One backup set per call: no restore chain is planned — a full restore with `--norecovery`, then each differential or log restore, call by call. Before connecting: `--from` required; `<database>` required unless `--verify-only`; master, msdb, model, tempdb → `BLOCKED`, exit 7; `--confirm` given and not the name as given → 7; `--with-move` not `<logical>=<path>` or naming a file twice, `--with-move` with `--move-to-default`, `--norecovery` with `--standby`, a restore option with `--verify-only` → exit 2. The media is read first, in a dry run too (`RESTORE HEADERONLY`; a failed read reports its cause, not Msg 3013): set `backup` lists every set on it (`set_number selected database type copy_only start finish size_mb compressed checksums server version`). Several sets and no `--file-number` → exit 2 (RESTORE would read set 1, the oldest); no such set → 8. `--verify-only`: `RESTORE VERIFYONLY … WITH FILE = n [, CHECKSUM]` and nothing else — record `from setNumber backupType sourceDatabase checksum dryRun` (+ `valid` on a real run), a `<database>` other than the set's is a warning, `--checksum` on a set backed up without checksums → 2. Otherwise: a full set's file list (`RESTORE FILELISTONLY WITH FILE = n`) and set `files` (`logical_name type filegroup size_mb backup_path target_path`; `target_path` NULL for a differential or log set). Each file goes to its `--with-move` path (a logical name the set lacks → 8), else with `--move-to-default` into `InstanceDefaultDataPath`/`InstanceDefaultLogPath` — renamed `<database>_<logical><ext>` under a new name (gosmo's `RestoreRelocation`, shared with the TUI's Restore dialog) — else, over an existing database, that database's own file of the name (SQL Server overwrites its files where they are: probed on 17), else the path the backup recorded. `--with-move`/`--move-to-default` on a differential or log set → 2. Refused before sending: two files on one path → 2; a path another database's file holds (`sys.master_files`, compared without case) → 7, hinting `--move-to-default`; Azure SQL Database → 11. Over an existing database: `--confirm` with its name (exit 7 without, dry run included) — except a differential or log set onto a database left RESTORING, which overwrites nothing; a snapshot or the connection's own database → 2; a database in an availability group → 7. Record `database from setNumber backupType sourceDatabase backupFinish targetExists recovery (recovery\|norecovery\|standby) replace closeConnections checksum dryRun` (+ `tsql`), a real run adds `state` read back (`RESTORING` after `--norecovery`). Always `WITH STATS = 10`, the messages on stderr under `--verbose`. `--close-connections` is gosmo's in-batch SINGLE_USER (killed sessions on a Managed Instance). Server refusals by cause: 3154 (backup of another database: `--replace`), 3159 (log tail not backed up), 5133/3156 (a directory missing there), 3117 (no `--norecovery` before), 4305/4326, 3132/3231, 3241/3254, 3187/3183/3189, 3201 → exit 5 with a hint; 3101 (in use) and 1834/3176 → 7 hinting `--close-connections`/`--move-to-default`; 3169 (newer version) → 11; 262 → `PERMISSION_DENIED`, exit 9 (CREATE DATABASE, dbcreator, db_owner, sysadmin — the media reads need it too) |
+| `maint restore [<database>] --from <path\|url>… [--file-number <n>] [--with-move <logical>=<path>…\|--move-to-default] [--replace] [--norecovery\|--standby <undo file>] [--close-connections] [--checksum] [--verify-only] [--confirm <database>] --allow admin [--dry-run] [-p <profile>] [connection options]` | Class `admin` (query run classes RESTORE, VERIFYONLY included, so too). One backup set per call: no restore chain is planned — a full restore with `--norecovery`, then each differential or log restore, call by call. Before connecting: `--from` required; `<database>` required unless `--verify-only`; `--confirm` given and not the name as given → 7; `--with-move` not `<logical>=<path>` or naming a file twice, `--with-move` with `--move-to-default`, `--norecovery` with `--standby`, a restore option with `--verify-only` → exit 2. After connecting, the target is read: a system database (master, msdb, model, tempdb, by `database_id` 1–4, so `MASTER` on a case-sensitive server is a user database) → `BLOCKED`, exit 7. The media is read next, in a dry run too (`RESTORE HEADERONLY`; a failed read reports its cause, not Msg 3013): set `backup` lists every set on it (`set_number selected database type copy_only start finish size_mb compressed checksums server version`). Several sets and no `--file-number` → exit 2 (RESTORE would read set 1, the oldest); no such set → 8. `--verify-only`: `RESTORE VERIFYONLY … WITH FILE = n [, CHECKSUM]` and nothing else — record `from setNumber backupType sourceDatabase checksum dryRun` (+ `valid` on a real run), a `<database>` other than the set's is a warning, `--checksum` on a set backed up without checksums → 2. Otherwise: a full set's file list (`RESTORE FILELISTONLY WITH FILE = n`) and set `files` (`logical_name type filegroup size_mb backup_path target_path`; `target_path` NULL for a differential or log set). Each file goes to its `--with-move` path (a logical name the set lacks → 8), else with `--move-to-default` into `InstanceDefaultDataPath`/`InstanceDefaultLogPath` — renamed `<database>_<logical><ext>` under a new name (gosmo's `RestoreRelocation`, shared with the TUI's Restore dialog) — else, over an existing database, that database's own file of the name (SQL Server overwrites its files where they are: probed on 17), else the path the backup recorded. `--with-move`/`--move-to-default` on a differential or log set → 2. Refused before sending: two files on one path → 2; a path another database's file holds (`sys.master_files`, compared without case) → 7, hinting `--move-to-default`; Azure SQL Database → 11. Over an existing database: `--confirm` with its name (exit 7 without, dry run included) — except a differential or log set onto a database left RESTORING, which overwrites nothing; a snapshot or the connection's own database → 2; a database in an availability group → 7. Record `database from setNumber backupType sourceDatabase backupFinish targetExists recovery (recovery\|norecovery\|standby) replace closeConnections checksum dryRun` (+ `tsql`), a real run adds `state` read back (`RESTORING` after `--norecovery`). Always `WITH STATS = 10`, the messages on stderr under `--verbose`. `--close-connections` is gosmo's in-batch SINGLE_USER (killed sessions on a Managed Instance). Server refusals by cause: 3154 (backup of another database: `--replace`), 3159 (log tail not backed up), 5133/3156 (a directory missing there), 3117 (no `--norecovery` before), 4305/4326, 3132/3231, 3241/3254, 3187/3183/3189, 3201 → exit 5 with a hint; 3101 (in use) and 1834/3176 → 7 hinting `--close-connections`/`--move-to-default`; 3169 (newer version) → 11; 262 → `PERMISSION_DENIED`, exit 9 (CREATE DATABASE, dbcreator, db_owner, sysadmin — the media reads need it too) |
 | `maint checkdb [<database>] [--physical-only] [--no-index] [--extended-logical-checks] [--data-purity] [--maxdop <n>] --allow admin [--dry-run] [-p <profile>] [connection options]` | Class `admin` (query run classes DBCC CHECKDB so too). `<database>` defaults to the connection's. `DBCC CHECKDB (N'db'[, NOINDEX]) WITH NO_INFOMSGS, ALL_ERRORMSGS, TABLERESULTS[, …]` through gosmo, never retried. Before connecting: `--physical-only` with `--data-purity` or `--extended-logical-checks`, `--maxdop` outside 1–64 → exit 2. Missing → 8; not ONLINE → 2. Record `database physicalOnly noIndex extendedLogicalChecks dataPurity maxdop dryRun` (+ `tsql`); a real run adds `allocationErrors consistencyErrors` (from the 8989 summary row; without one, the rows counted) and `minimumRepair` (the heaviest `repair_level` named: `repair_rebuild` < `repair_allow_data_loss`; NULL when clean). Set `errors` (`error level state message repair_level object_id index_id partition_id alloc_unit_id file page slot`, the 8990/8989 summaries left out; ids NULL where zero); empty = clean. **Corruption is not a failure:** `STATUS: ok`, exit 0, and a warning with the counts and the least repair. No repair option, ever (D2: SINGLE_USER, and `REPAIR_ALLOW_DATA_LOSS` deletes what it cannot fix). Msg 7983 (neither sysadmin nor db_owner) → `PERMISSION_DENIED`, exit 9 |
 | `maint index-fragmentation [--min-percent 10] [--min-pages 1000] [--mode limited\|sampled\|detailed] [--schema <s>] [--top 50] [-p <profile>] [connection options]` | Class `read`, the connection's database (`-d`). One `sys.dm_db_index_physical_stats(db, NULL, …)` read, thresholds filtered on the server (gosmo `Database.FragmentationStats`): user tables' and indexed views' indexes, heaps and disabled indexes out, partitions folded. Set `indexes`, most fragmented first: `schema object object_type (table\|view) index index_id type partitions avg_fragmentation_pct page_count fragment_count avg_page_space_used_pct suggestion`; `avg_page_space_used_pct` NULL under `limited` (no leaf read); `suggestion` = `none` under 5 %, `reorganize` to 30 %, `rebuild` above — Microsoft's guideline, advice only. `--schema` case-insensitive, after the read; `--top` 0 keeps all (`truncated` when cut). Record `mode minPercent minPages`. Without VIEW DATABASE STATE → exit 9 with a hint |
 | `maint index-rebuild <schema.table> [--index <name>] [--reorganize] [--online] [--maxdop <n>] [--fill-factor <n>] --allow ddl [--dry-run] [-p <profile>] [connection options]` | Class `ddl` (ALTER INDEX). A table or indexed view in the connection's database (another kind → 2). `ALTER INDEX <index>\|ALL ON … REBUILD [WITH (FILLFACTOR, ONLINE = ON, MAXDOP)]` or `REORGANIZE`. Before connecting: `--reorganize` with `--online`/`--maxdop`/`--fill-factor`, `--maxdop` outside 1–64, `--fill-factor` outside 1–100 → 2. Before sending: `--online` on an edition without online index operations (gosmo `SupportsOnlineIndexOperations`: Enterprise/Developer, Azure SQL Database, Managed Instance) → exit 11, dry run too; no index (a heap) → 2; `--index` missing → 8 listing the indexes (exact name, else case-insensitive); `--reorganize` of a disabled index → 2. Record `schema name type index (NULL = all) operation (rebuild\|reorganize) online maxdop fillFactor dryRun` (+ `tsql`). Set `indexes`: `index index_id type disabled fragmentation_before_pct fragmentation_after_pct page_count` — a LIMITED read before (dry run too; disabled indexes NULL) and after a real run (`page_count` the newer read's); a failed read is a warning and NULLs. A rebuild of a disabled index enables it (warning). Msg 1088 on the write (the object was just read) → `PERMISSION_DENIED`, exit 9 (ALTER on the object); 1712 → 11; 1222, 1973, 2552 → 5 with a hint |
@@ -808,7 +826,7 @@ against `--allow` and the profile's ceiling (§ Safety) — a refusal is exit 7
 | `--transaction <auto\|commit\|rollback>` | § Transactions (default `auto`: each statement commits itself) |
 | `--max-rows-affected <n>` | § Transactions |
 | `--continue-on-error` | Send every batch even after one fails. The default stops after the first failing batch (within a batch SQL Server decides), with a warning naming how many batches were sent |
-| `--timeout <sec>` | How long the script may run (default 60, `0` no limit); `--connect-timeout` bounds the connect. Past it the run is cancelled: `TIMEOUT`, exit 6 |
+| `--timeout <sec>` | How long the script may run: 0 to 2147483647, default 60, `0` no limit (above the range: `USAGE_ERROR`, exit 2); `--connect-timeout` bounds the connect. Past it the run is cancelled: `TIMEOUT`, exit 6 |
 | `--statistics <io,time>` | `SET STATISTICS IO`/`TIME ON` for the run; their output is in `messages` |
 | `--param <name>=<value>:<type>` | § Parameters; repeat for each parameter |
 
@@ -866,20 +884,49 @@ gossms query run -p dev --file by-id.sql --param id=42:int --param "who=O'Brien:
 - The value is sent as a Unicode string literal and the server converts it to
   the declared type, as it does a client's string parameter; a value that
   does not convert is `SQL_ERROR` (Msg 8114, line 0 as the server reports
-  it). `binary`/`varbinary` take `0x` and hex digits instead (nvarchar does
+  it) — except `money`/`smallmoney`, whose conversion drops commas and takes
+  a currency sign (`12,50` would be 1250.00), so they are checked first
+  (below). `binary`/`varbinary` take `0x` and hex digits instead (nvarchar does
   not convert to binary). There is no NULL value: write `NULL` in the script.
+- **Dates are ISO 8601 only** — `date datetime smalldatetime datetime2
+  datetimeoffset` take `YYYY-MM-DD`, optionally followed by `T` or a space
+  and `hh:mm[:ss[.fffffff]]`, and for `datetimeoffset` a `Z` or `±hh:mm`
+  after the time; `date` takes no time. The value is sent as `YYYYMMDD`, or
+  `YYYY-MM-DDThh:mm:ss[.f…]` with a time: forms the server reads the same
+  under every `DATEFORMAT` and language. (Sent as written, `2026-01-02` is
+  1 February in `datetime` for a login whose language is British, German or
+  French; `01/02/2026` swaps for every type.) Another form, or a day or time
+  that does not exist, is `USAGE_ERROR`. A `time` takes `hh:mm[:ss[.fffffff]]`
+  alone (24-hour), sent as `hh:mm:ss[.f…]`: the server's conversion would
+  run a date or datetime as its clock part (`2026-01-02` as `00:00:00`) and
+  read `10:00 PM`, so any other form is `USAGE_ERROR`. A `bit` is `0`, `1`,
+  `true` or `false` (any case).
 - **A value that would change is refused before connecting** (`USAGE_ERROR`):
   an empty or blank value for any type but `char varchar nchar nvarchar
   sysname xml sql_variant` (the server would turn it into `0` or
   `1900-01-01`); a string longer than `(n)` (`sysname` is 128) — UTF-16 units
-  for `nchar`/`nvarchar`, characters for `char`/`varchar`, a floor since
-  code-page bytes depend on the collation; a `binary`/`varbinary` value of
+  for `nchar`/`nvarchar`, characters for `char`/`varchar` (exact for ASCII;
+  bytes are checked once connected, below); a `binary`/`varbinary` value of
   more than `n` bytes; a `decimal`/`numeric` value with more decimals than
   the scale or more digits before the point than precision minus scale (a
   bare `decimal` is `decimal(18,0)`, `(p)` is `(p,0)`; leading and trailing
-  zeros do not count). `sp_executesql` would silently truncate or round
-  these. `money`, `float`, `real` and the time types still round to their
-  own precision.
+  zeros do not count); a `money`/`smallmoney` value that is not
+  `[+-]digits[.digits]` (no grouping comma, no currency sign), has more than
+  four decimals (trailing zeros do not count), or is out of the type's range — the check `data import`
+  uses; a `uniqueidentifier` that is not one GUID, 8-4-4-4-12 hex digits
+  with optional braces (the server keeps the first 36 characters, so a
+  second pasted GUID or trailing text would be dropped). `sp_executesql`
+  would silently truncate, round or misread these.
+  `float`, `real` and the time types still round to their own precision.
+- **A `char`/`varchar` value with a non-ASCII character is checked once
+  connected**, before anything is sent: the server converts it in the
+  session database's default collation, turning a character its code page
+  lacks into `?` and cutting a value over `(n)` bytes (in a UTF-8 or
+  double-byte code page `é` or `日` is more than one), with no error. Either
+  is `USAGE_ERROR` naming the character, or the byte count and code page —
+  the check `data import` uses. A collation whose code page cannot be checked
+  (a Unicode-only one) refuses any such value. `--dry-run` does not connect,
+  so it passes such a value unchecked; an ASCII value needs no server.
 - The script must be **one batch, sent once** (no `GO`, no `GO n`):
   `sp_executesql` runs a single batch. Inside it, as in any dynamic SQL, `USE`
   and `SET` last only until the script ends, and a `#temp` table it creates is
@@ -904,7 +951,8 @@ commit on their own). The record's `transaction` says how it ended:
 
 - The check refuses (exit 7) a script that controls transactions itself
   (`BEGIN TRAN`, `COMMIT`, `ROLLBACK`, `SAVE TRAN`, `SET
-  IMPLICIT_TRANSACTIONS ON`) or holds a statement SQL Server refuses inside
+  IMPLICIT_TRANSACTIONS ON`, and `SET ANSI_DEFAULTS ON`, which sets it) or
+  holds a statement SQL Server refuses inside
   one (flag `not-in-transaction`): `CREATE`/`ALTER`/`DROP DATABASE` (every
   form) and `FULLTEXT`, `BACKUP`, `RESTORE`, `RECONFIGURE`, `KILL`, `DBCC
   SHRINKFILE`/`SHRINKDATABASE`, `CREATE`/`ALTER`/`DROP EVENT SESSION`, and a
@@ -930,26 +978,50 @@ commit on their own). The record's `transaction` says how it ended:
   BLOCKED, exit 7. With `--transaction rollback` it rolls back either way.
   It can only trust what the server counts, so it refuses (exit 7, before
   connecting) a script with `SET NOCOUNT ON`, dynamic SQL, a procedure call
-  not on the read allow-list, an `OUTPUT` clause, or `RECEIVE`, `WRITETEXT`
-  or `UPDATETEXT` (flag `uncounted`: `RECEIVE`'s count follows the rows it
-  returns, so it reads like a `SELECT`'s, and the text verbs report none).
+  not on the read allow-list, an `OUTPUT` clause, or `RECEIVE`, `WRITETEXT`,
+  `UPDATETEXT`, or `TRUNCATE TABLE`, `DROP TABLE`, or `ALTER TABLE …
+  SWITCH`, `… DROP COLUMN` or `… ALTER COLUMN` of a permanent table (flag
+  `uncounted`: `RECEIVE`'s count follows the rows it returns, so it reads
+  like a `SELECT`'s, and the others report none — a `TRUNCATE` of any size
+  would pass any limit, and an `ALTER COLUMN` rewrites every row, rounding
+  `decimal`/`datetime2` or turning characters a code page lacks into `?`).
+  `ALTER COLUMN … ADD/DROP ROWGUIDCOL` and similar options change no data
+  but are refused too; a bare `DROP c` is a constraint and passes. A `#temp`
+  table is exempt: what it held, the script put there.
 - **The server counts a write's own target only.** A trigger's changes are
   hidden by the `SET NOCOUNT ON` most triggers open with, and a foreign key's
   `ON DELETE`/`ON UPDATE` action (`CASCADE`, `SET NULL`, `SET DEFAULT`) is
-  never counted: a one-row `DELETE` of a parent can remove thousands of
-  children and report `(1 rows affected)`. So after connecting, before the
+  never counted, nor are the edges a graph edge constraint's `ON DELETE
+  CASCADE` removes with a node (SQL Server 2019+; no foreign key, so
+  `sys.foreign_keys` does not show it): a one-row `DELETE` of a parent can
+  remove thousands of children and report `(1 rows affected)`. So after connecting, before the
   script is sent, `--max-rows-affected` reads every `INSERT`, `UPDATE`,
   `DELETE` and `MERGE` target — nested behind `IF` or `WHILE` too, an alias
   resolved to its table, a synonym to its base — and refuses (BLOCKED, exit
   7, `statements` naming each write and what it found) one with an enabled
-  DML trigger the statement fires, or referenced by an enabled foreign key
-  whose action for it is not `NO ACTION`. It fails closed: a view, a name the
-  login cannot see or that is found nowhere, and a linked server's table are
-  refused too; a CTE, a derived table or a rowset function as the target
-  already before connecting (and so under `--dry-run`, which never
-  connects). A table variable or `#temp` table carries neither and passes. A
+  DML trigger the statement fires, referenced by an enabled foreign key
+  whose action for it is not `NO ACTION`, or — a `DELETE` or `MERGE` of a
+  node table — named by an enabled `ON DELETE CASCADE` edge constraint. It
+  fails closed: a view, a name the login cannot see or that is found
+  nowhere, and a linked server's table are refused too, and so is an
+  `UPDATE`, `DELETE` or `MERGE` of a table foreign keys reference when the
+  login cannot see them all, and a `DELETE` or `MERGE` of a node table when
+  the login cannot see every table (there is no catalog flag for "no edge
+  constraint names it", so the list is trusted only under the rule below). SQL Server shows a key
+  (or an edge constraint) only to a login with a permission on its own
+  table, yet runs its cascade without one; the list is trusted for a table no key references, for
+  `dbo`, and for a login holding `VIEW DEFINITION`, `SELECT`, `INSERT`,
+  `UPDATE`, `DELETE`, `REFERENCES`, `ALTER` or `CONTROL` on the database
+  (`db_datareader` counts) with none of those denied to it on an object,
+  schema or the database. Grant `VIEW DEFINITION` on the database, or run
+  with `--transaction rollback` first and check the child (or edge) tables. A CTE, a
+  derived table or a rowset function as the target is refused already before
+  connecting (and so under `--dry-run`, which never connects), and so is an
+  alias the target matches only ignoring case (`DELETE t FROM dbo.Other T`:
+  under a `_CS_` collation `t` is the table `dbo.t`, not the alias; match the
+  case). A table variable or `#temp` table carries neither and passes. A
   name is looked for in the run's database and every database a `USE` in the
-  script names (a three-part name in its own), a one-part name in every
+  script names, compared under the server collation (a three-part name in its own), a one-part name in every
   schema: a same-named table with a trigger elsewhere refuses too. When the
   limit cannot hold a script, run it without: `--transaction rollback`
   first, and check the changed tables themselves, since its `rowsAffected`
@@ -1210,8 +1282,11 @@ names its base object).
     `skipped (…)`, then the defaulted columns (`file_column` NULL, `default`).
   - **Conversion.** Each cell is parsed for its column's type (an alias
     type's base type) before it is sent, and checked as the driver does not:
-    range, precision and scale (more fractional digits than the column keeps
-    is an error, not rounding), length in the column's unit, `char` text
+    range, precision and scale (a fractional digit the column cannot keep is
+    an error, not rounding; trailing zeros do not count, so `12.5000` loads
+    into `decimal(10,2)` and `10:00:00.1230000` into `time(3)`; a
+    `smalldatetime` refuses any seconds, a `datetime` milliseconds off its
+    1/300 s grid — ending in other than 0, 3 or 7), length in the column's unit, `char` text
     encoded to the database's code page and refused by name where it or the
     column's code page lacks a character. The first cell that fails is exit
     2, `line n, column [c]: …`. `sql_variant`, CLR types (`geography`,

@@ -1,14 +1,16 @@
 package tui
 
 import (
+	"strings"
+
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
 )
 
 // tree_node_icons.go is the Object Explorer's glyphs: nodeIcon, which picks
 // one for a node from its type and state in a style (Emoji, Symbols,
-// Portable), and the substitutions a node's state makes (offline database,
-// stopped session, publication kind). Each type's own glyphs, and whether it
+// Portable), and the substitutions a node's state makes (stopped session,
+// publication kind). Each type's own glyphs, and whether it
 // is a folder, are nodeKinds' columns (tree_node_kinds.go).
 
 // nodeIcon returns the icon glyph for a node, in the given icon style.
@@ -36,8 +38,14 @@ func nodeIcon(d nodeData, style config.IconStyle, expanded bool) rune {
 	if d.Type == NodeColumn && d.IsPrimaryKey {
 		return primaryKeyIcon(style)
 	}
-	if d.Type == NodeDatabase && d.IsOffline {
-		return offlineDatabaseIcon(style)
+	if d.Type == NodeDatabase && d.conn.IsFabricDW() && !strings.EqualFold(d.DBName, "master") {
+		if style == config.IconStyleEmoji {
+			return '🏦'
+		}
+		return '⌂'
+	}
+	if d.Type == NodeFunction && d.FuncType == gosmo.FunctionTypeExternal && style != config.IconStyleEmoji {
+		return 'λ'
 	}
 	if d.Type == NodeEventSession && !d.IsEnabled {
 		return stoppedEventSessionIcon(style)
@@ -46,6 +54,20 @@ func nodeIcon(d nodeData, style config.IconStyle, expanded bool) rune {
 		return publicationIcon(d.ReplPubType, style)
 	}
 	return objectIcon(d.Type, style)
+}
+
+// nodeIconText requests emoji presentation for text-default pictographs.
+// Only standardized emoji variations belong here: symbols such as the table's
+// ▤ must keep their single-column presentation even in Emoji mode.
+func nodeIconText(icon rune, style config.IconStyle) string {
+	if style == config.IconStyleEmoji {
+		switch icon {
+		case '🖥', '🛢', '🏷', '🗝', '⚙', '⏱', '🗂', '✉', '🛎',
+			'🛣', '🎚', '✔', '🗄', '🛡', '🗒', '⚠', '⏹':
+			return string(icon) + "\uFE0F"
+		}
+	}
+	return ""
 }
 
 // publicationIcon returns a NodePublication's glyph by its kind, as SSMS
@@ -74,26 +96,14 @@ func publicationIcon(t gosmo.PublicationType, style config.IconStyle) rune {
 }
 
 // stoppedEventSessionIcon returns the glyph substituted for a NodeEventSession
-// that is not running — the hollow twin of the running one, the same idiom as
-// offlineDatabaseIcon. The label says nothing about the state, as SSMS's
-// doesn't: a session list is mostly stopped sessions, and a suffix on each
-// would crowd out the names.
+// that is not running — the hollow twin of the running one. With visible icons,
+// labels omit the state, as SSMS's do: mostly stopped sessions would crowd the
+// names with suffixes. The projected row supplies the cue in MC Portable.
 func stoppedEventSessionIcon(style config.IconStyle) rune {
 	if style == config.IconStyleEmoji {
 		return '⏹'
 	}
 	return '✧'
-}
-
-// offlineDatabaseIcon returns the glyph substituted for a NodeDatabase
-// that's currently offline — a hollow hexagon in the geometric styles
-// (vs. the filled '⬢' an online database uses), a "powered off" glyph
-// for Emoji.
-func offlineDatabaseIcon(style config.IconStyle) rune {
-	if style == config.IconStyleEmoji {
-		return '📴'
-	}
-	return '⬡'
 }
 
 // primaryKeyIcon returns the glyph substituted for a primary-key column's
@@ -162,9 +172,14 @@ func objectIconPortable(t NodeType) rune {
 // dimmed reports whether the node is an enable-able object that is currently
 // off, which the tree draws in the muted foreground (TreeNode.Dim). It is an
 // allowlist because IsEnabled is false for every type that never sets it. A
-// stopped event session is not here: its hollow glyph already says so.
+// stopped event session is not here: its hollow glyph or MC suffix says so. A
+// database (or snapshot) not ONLINE keeps its own glyph and is dimmed instead,
+// as a disabled job is — OFFLINE, RESTORING, RECOVERING alike, since none can
+// be browsed.
 func (d nodeData) dimmed() bool {
 	switch d.Type {
+	case NodeDatabase, NodeDatabaseSnapshot:
+		return d.IsOffline
 	case NodeLogin:
 		return d.LoginDisabled
 	case NodeServerTrigger, NodeEndpoint, NodeBrokerQueue, NodePlanGuide,

@@ -63,15 +63,23 @@ func (a *App) connectServer(ctx context.Context, opts config.Connection, phase f
 			sc.SetPeerCredentials(a.peerCredentialsFor)
 			a.connections = append(a.connections, sc)
 			// Expanded immediately, as SSMS opens a new connection.
-			a.explorer.ExpandNode(a.explorer.AddRoot(sc.Label(), sc))
+			a.explorer.ExpandNode(a.addServerRoot(sc))
 			info := sc.Server.Info()
 			a.setStatus(fmt.Sprintf("Connected to %s  |  %s %s", opts.Server, info.Edition, info.ProductVersion))
 			a.warnIfUnsupported(info)
 			a.ensureSysCompletionInventory(sc)
 			a.ensureCompletionDirectory(sc)
 			a.rememberConnection(opts)
+			a.connectStartupPanel(sc)
 		})
 	})
+}
+
+// addServerRoot adds sc's root to Object Explorer, showing the explorer first
+// if its [x] hid it: otherwise a connect lands in a tree nobody can see.
+func (a *App) addServerRoot(sc *db.ServerConn) *explorerNode {
+	a.showExplorer()
+	return a.explorer.AddRoot(sc.Label(), sc)
 }
 
 // warnIfUnsupported tells the user, once per connect, that the instance is
@@ -348,18 +356,58 @@ func (a *App) dialQueryPanel(ctx context.Context, qp *QueryPanel, opts config.Co
 // like connectForQueryPanel) and starts the collector. The panel owns and
 // closes it; frequent DMV reads mustn't queue ahead of Object Explorer's work.
 func (a *App) connectForActivityMonitor(am *ActivityMonitor, sc *db.ServerConn) {
+	a.dialActivityMonitor(am, sc, db.Connect)
+}
+
+func (a *App) dialActivityMonitor(am *ActivityMonitor, sc *db.ServerConn,
+	dial func(context.Context, config.Connection, db.Role) (*db.ServerConn, error)) {
+	if am.connecting {
+		return
+	}
+	am.connecting = true
+	if a.panelHosted(am) {
+		am.buildTools()
+	}
 	opts := sc.CloneOpts()
+	if sc.IsFabricDW() {
+		opts.Database = am.warehouse
+	}
 	// Scoped to sc for the duration of the dial only, exactly as
 	// connectForQueryPanel is.
 	parent := sc.Server.Context()
-	a.safego("connecting Activity Monitor", func() {
-		newConn, err := db.Connect(parent, opts, db.RoleActivityMonitor)
+	cancel := func() {}
+	if sc.IsFabricDW() {
+		parent, cancel = context.WithCancel(parent)
+		am.fabric.stopDial = cancel
+	}
+	a.safegoRepair("connecting Activity Monitor", func() {
+		if !sc.IsFabricDW() {
+			return
+		}
+		am.connecting = false
+		am.fabric.stopDial = nil
+		if a.panelHosted(am) {
+			am.feedError(am.feed(), errors.New("connection attempt failed; retry"))
+			am.buildTools()
+		}
+	}, func() {
+		defer cancel()
+		if sc.IsFabricDW() {
+			defer am.fabric.BeginLoad(parent)()
+		}
+		newConn, err := dial(parent, opts, db.RoleActivityMonitor)
 		a.postAndWake(func() {
+			am.connecting = false
+			am.fabric.stopDial = nil
 			if err != nil {
 				// Both feeds: neither collector will start, and TempDB would
 				// otherwise wait forever for a sample.
 				am.act.status = "Connection failed: " + firstErrorLine(err.Error())
 				am.td.status = am.act.status
+				am.fabric.status = am.act.status
+				if a.panelHosted(am) {
+					am.buildTools()
+				}
 				return
 			}
 			if !a.panelHosted(am) {
@@ -369,6 +417,7 @@ func (a *App) connectForActivityMonitor(am *ActivityMonitor, sc *db.ServerConn) 
 			}
 			newConn.SetPeerCredentials(a.peerCredentialsFor)
 			am.startCollector(newConn)
+			am.buildTools()
 		})
 	})
 }

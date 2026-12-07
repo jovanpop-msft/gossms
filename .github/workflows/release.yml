@@ -616,3 +616,20 @@ jobs:
 
           [ "${fail}" -eq 0 ] || exit 1
           echo "apt repository verified: origin/${branch} carries gossms ${VERSION} for amd64 and arm64."
+
+  # The Store submission lives in msstore.yml so it can also be run by hand
+  # for an existing tag. Not a dependency of homebrew or apt, and nothing
+  # depends on it: a Store failure never blocks the other channels. Its
+  # stable-tag, fork and environment guards are in msstore.yml.
+  microsoft-store:
+    name: Microsoft Store
+    needs: release
+    # As with the tap: only a real tag has published assets to package.
+    if: github.ref_type == 'tag'
+    # Caps the called workflow: it only reads the release, so it must not
+    # inherit this file's contents: write and id-token: write.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/msstore.yml
+    with:
+      tag: ${{ github.ref_name }}

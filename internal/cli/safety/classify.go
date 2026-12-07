@@ -23,8 +23,9 @@ import (
 type Flag uint16
 
 const (
-	// FlagTranControl: BEGIN TRAN, COMMIT, ROLLBACK, SAVE TRAN or SET
-	// IMPLICIT_TRANSACTIONS ON — refused under --transaction rollback.
+	// FlagTranControl: BEGIN TRAN, COMMIT, ROLLBACK, SAVE TRAN, SET
+	// IMPLICIT_TRANSACTIONS ON or SET ANSI_DEFAULTS ON (which sets it) —
+	// refused under --transaction rollback.
 	FlagTranControl Flag = 1 << iota
 	// FlagNotInTransaction: a statement SQL Server refuses inside a user
 	// transaction (ALTER DATABASE, BACKUP, KILL, a resumable index operation,
@@ -46,9 +47,11 @@ const (
 	// FlagSequence: NEXT VALUE FOR, which advances a sequence outside any
 	// transaction — a rollback does not undo it (docs/cli.md § Transactions).
 	FlagSequence
-	// FlagUncounted: RECEIVE, WRITETEXT or UPDATETEXT, whose changes the
-	// server's row counts miss (live, 17): RECEIVE's count arrives after its
-	// result set and so reads like a SELECT's, the text verbs report none.
+	// FlagUncounted: RECEIVE, WRITETEXT, UPDATETEXT, or TRUNCATE TABLE, DROP
+	// TABLE, ALTER TABLE … SWITCH, ALTER TABLE … DROP COLUMN or ALTER TABLE …
+	// ALTER COLUMN of a permanent table (uncountedDDL), whose
+	// changes the server's row counts miss (live, 17): RECEIVE's count arrives
+	// after its result set and so reads like a SELECT's, the others report none.
 	FlagUncounted
 )
 
@@ -156,12 +159,21 @@ func Classify(script string) *Script {
 func classifyBatch(text string, startLine int) []Statement {
 	toks, cuts := lexBatch(text, startLine)
 	var out []Statement
+	// Inside CREATE SCHEMA, CREATE VIEW is a schema element: its body ends at the
+	// next element (CREATE TABLE/VIEW, GRANT, REVOKE, DENY), and every element
+	// runs now, so each cut is classified on its own (a GRANT after the view was
+	// hidden as the view's body). The server refuses any other module there.
+	inSchema := false
+	if len(cuts) > 0 {
+		verb, obj := createAlterObject(toks[cuts[0]:])
+		inSchema = verb == "CREATE" && obj == "SCHEMA"
+	}
 	for ci, from := range cuts {
 		to := len(toks)
 		if ci+1 < len(cuts) {
 			to = cuts[ci+1]
 		}
-		if isModule(toks[from:]) {
+		if !inSchema && isModule(toks[from:]) {
 			// CREATE/ALTER PROCEDURE, FUNCTION, TRIGGER or VIEW is alone in its batch:
 			// everything after its header is its body, which runs when the module is
 			// called, not now. One ddl statement, no flags from the body.
@@ -215,7 +227,7 @@ func moduleStatement(toks []token) Statement {
 	for i < len(toks) && !toks[i].is(obj) && !(obj == "PROCEDURE" && toks[i].is("PROC")) {
 		i++
 	}
-	st.Object = objectName(toks, i+1)
+	st.Object = objectList(toks, i+1, obj, false)
 	if obj == "TRIGGER" && onAllServer(toks, i+1) {
 		st.Class, st.Reason = spec.ClassAdmin, serverTriggerReason
 	}
@@ -308,7 +320,12 @@ func leaderRule(st *Statement, toks []token, first bool) {
 		}
 	case "INSERT", "UPDATE", "DELETE", "MERGE":
 		st.Class = spec.ClassWrite
-		st.Object = dmlTarget(toks)
+		// readWrite resolves an alias to its table: UPDATE x … FROM dbo.t x is dbo.t.
+		if wr, ok := readWrite(toks, 0); ok {
+			st.Object = wr.Target
+		} else {
+			st.Object = dmlTarget(toks)
+		}
 		if w == "UPDATE" && next(1).is("STATISTICS") {
 			st.Class, st.Leader, st.Object = spec.ClassDDL, "UPDATE STATISTICS", objectName(toks, 2)
 		}
@@ -325,15 +342,15 @@ func leaderRule(st *Statement, toks []token, first bool) {
 		st.Class, st.Leader, st.Object = spec.ClassDDL, "TRUNCATE TABLE", objectName(toks, 2)
 	case "DISABLE", "ENABLE":
 		st.Class, st.Leader = spec.ClassDDL, w+" TRIGGER"
-		if next(1).is("TRIGGER") && onAllServer(toks, 2) {
-			st.Class, st.Reason = spec.ClassAdmin, serverTriggerReason
+		if next(1).is("TRIGGER") {
+			st.Object = objectList(toks, 2, "TRIGGER", true)
+			if onAllServer(toks, 2) {
+				st.Class, st.Reason = spec.ClassAdmin, serverTriggerReason
+			}
 		}
 	case "BACKUP", "RESTORE":
 		st.Class = spec.ClassAdmin
-		if n := next(1); n.kind == sqltext.KindWord {
-			st.Leader += " " + n.word
-			st.Object = objectName(toks, 2)
-		}
+		backupRestore(st, toks)
 	case "RECONFIGURE":
 		st.Class = spec.ClassAdmin
 	case "DBCC":
@@ -451,12 +468,19 @@ func createAlterDrop(st *Statement, toks []token) {
 	if verb == "DROP" && i+2 < len(toks) && toks[i+1].is("IF") && toks[i+2].is("EXISTS") {
 		i += 2
 	}
-	if !unnamedObjects[typ] {
-		st.Object = objectName(toks, i+1)
+	if verb == "DROP" && i+1 < len(toks) && toks[i+1].is("FROM") {
+		i++ // DROP SIGNATURE FROM p, DROP SENSITIVITY CLASSIFICATION FROM t.c
 	}
-	if adminObjects[obj] {
+	if !unnamedObjects[typ] {
+		st.Object = objectList(toks, i+1, typ, verb == "DROP")
+	}
+	switch {
+	case adminObjects[obj]:
 		st.Class = spec.ClassAdmin
 		st.Reason = verb + " " + obj + " is administration"
+	case adminObjects[typ]: // SERVICE MASTER KEY, not a Service Broker SERVICE
+		st.Class = spec.ClassAdmin
+		st.Reason = verb + " " + typ + " is administration"
 	}
 	if obj == "TRIGGER" && onAllServer(toks, i+1) {
 		st.Class, st.Reason = spec.ClassAdmin, serverTriggerReason
@@ -514,6 +538,14 @@ func setStatement(st *Statement, toks []token) {
 				case w == "IMPLICIT_TRANSACTIONS":
 					st.Class, st.Flags = spec.ClassWrite, st.Flags|FlagTranControl
 					st.Reason = "SET IMPLICIT_TRANSACTIONS ON opens transactions"
+				case w == "ANSI_DEFAULTS":
+					// ANSI_DEFAULTS ON sets IMPLICIT_TRANSACTIONS ON with the
+					// ANSI options: left read, a procedure's COMMIT would let
+					// the next statement open a transaction the wrapper then
+					// rolls back as its own, reporting rolled-back over
+					// committed rows. OFF turns it off, so it stays read.
+					st.Class, st.Flags = spec.ClassWrite, st.Flags|FlagTranControl
+					st.Reason = "SET ANSI_DEFAULTS ON turns on IMPLICIT_TRANSACTIONS, which opens transactions"
 				}
 			}
 		}
@@ -555,7 +587,8 @@ func raiserrorLogs(toks []token, i int) bool {
 // EXEC inside it (INSERT … EXEC). NEXT VALUE FOR is write: a SELECT of it
 // advances the sequence, for good. The floor is the three-word phrase, so a
 // column named next stays read. Read contexts are exempt: FOR UPDATE, a
-// trigger's UPDATE(col), a MERGE join or union hint, FETCH … INTO. (A foreign
+// trigger's UPDATE(col), a MERGE join or union hint, FETCH … INTO, a column
+// named receive (receiveColumn). (A foreign
 // key's ON DELETE/UPDATE needs none: it only stands in DDL, which outranks.)
 func floor(st *Statement, toks []token) {
 	fetch := toks[0].is("FETCH")
@@ -617,6 +650,8 @@ func floor(st *Statement, toks []token) {
 			continue
 		case fetch && w == "INTO": // FETCH NEXT FROM c INTO @v
 			continue
+		case w == "RECEIVE" && receiveColumn(toks, i): // SELECT receive FROM t
+			continue
 		case w == "UPDATE" && next.is("STATISTICS"):
 			// UPDATE STATISTICS the splitter did not cut at is ddl, as the leader
 			// rule makes it: it changes optimizer state, not rows.
@@ -625,7 +660,7 @@ func floor(st *Statement, toks []token) {
 		case w == "CREATE" || w == "ALTER" || w == "DROP":
 			// A CREATE/ALTER/DROP the splitter did not cut at: an administration
 			// object makes it admin, as the leader rule would.
-			if obj := next.word; next.kind == sqltext.KindWord && adminObjects[obj] {
+			if obj := next.word; next.kind == sqltext.KindWord && (adminObjects[obj] || adminObjects[objectType(toks, i+1)]) {
 				c = spec.ClassAdmin
 				st.raise(c, "keyword "+w+" "+obj+at)
 				continue
@@ -642,7 +677,7 @@ func floor(st *Statement, toks []token) {
 				st.Writes = append(st.Writes, wr)
 			}
 		}
-		if uncountedVerb(toks, i, v.name) {
+		if uncountedVerb(toks, i, v.name) || uncountedDDL(toks, i) {
 			st.Flags |= FlagUncounted
 		}
 		st.raise(c, "keyword "+v.name+at)
@@ -651,18 +686,13 @@ func floor(st *Statement, toks []token) {
 
 // uncountedVerb reports whether toks[i], the verb name, is RECEIVE, WRITETEXT
 // or UPDATETEXT used as one (FlagUncounted), not a column of that name. The
-// floor raises a bare column named receive to write regardless (fail-safe);
-// the flag would also make --max-rows-affected refuse a plain counted
+// flag would make --max-rows-affected refuse a plain counted
 // UPDATE t SET receive = 1, so it takes the verb's shape:
 //
 //   - WRITETEXT/UPDATETEXT [BULK] table.column …: a dotted name of two or
 //     more parts follows. A column of that name is followed by FROM, a
 //     comma, an operator — never a dotted name.
-//   - RECEIVE [TOP (n)] columns FROM queue: TOP, *, or a word or quoted
-//     name follows, and the word is not a select list's (after SELECT, a
-//     comma, SET, BY, DISTINCT or a dot). A word that only continues an
-//     expression (FROM, AS, IS, AND …) is a column's. What remains
-//     ambiguous (receive * 2) counts as the verb, the safe side.
+//   - RECEIVE: whatever receiveColumn does not call a column.
 func uncountedVerb(toks []token, i int, name string) bool {
 	at := func(k int) token {
 		if k >= 0 && k < len(toks) {
@@ -679,17 +709,144 @@ func uncountedVerb(toks []token, i int, name string) bool {
 		n, _, ok := readName(toks, j)
 		return ok && len(n.parts) >= 2
 	case "RECEIVE":
-		prev, next := at(i-1), at(i+1)
-		if prev.punct(".") || prev.punct(",") || prev.is("SELECT") || prev.is("SET") ||
-			prev.is("BY") || prev.is("DISTINCT") {
+		return !receiveColumn(toks, i)
+	}
+	return false
+}
+
+// receiveColumn reports whether toks[i], the word RECEIVE, has a column's
+// shape rather than the verb's (RECEIVE [TOP (n)] columns FROM queue, whose
+// next token is TOP, *, or a word or quoted name). floor and uncountedVerb
+// both ask it, so the two can't drift. It is a column:
+//
+//   - in a select list or an assignment: after SELECT, DISTINCT, a comma, SET,
+//     BY or a dot;
+//   - followed by a word that only continues an expression
+//     (receiveColumnFollowers: FROM, AS, IS, AND …), by punctuation other
+//     than * (an operator, a dot, a parenthesis, a comma), or by nothing.
+//
+// What remains ambiguous (receive * 2, receive @h, receive 1) is the verb,
+// the safe side.
+func receiveColumn(toks []token, i int) bool {
+	at := func(k int) token {
+		if k >= 0 && k < len(toks) {
+			return toks[k]
+		}
+		return token{}
+	}
+	prev, next := at(i-1), at(i+1)
+	if prev.punct(".") || prev.punct(",") || prev.is("SELECT") || prev.is("SET") ||
+		prev.is("BY") || prev.is("DISTINCT") {
+		return true
+	}
+	switch next.kind {
+	case sqltext.KindEnd:
+		return true
+	case sqltext.KindWord:
+		return receiveColumnFollowers[next.word]
+	case sqltext.KindPunct:
+		return !next.punct("*")
+	}
+	return false
+}
+
+// uncountedDDL reports whether toks[i] begins TRUNCATE TABLE, DROP TABLE,
+// ALTER TABLE … SWITCH, ALTER TABLE … DROP COLUMN or ALTER TABLE … ALTER
+// COLUMN of a permanent table (FlagUncounted): each removes or rewrites rows
+// and reports no count, so a --max-rows-affected limit of any size passed
+// them and committed (a 1000-row TRUNCATE under a limit of 10). A temporary
+// table is exempt, as Write.Local exempts it from the trigger check: what it
+// held, the script put there.
+func uncountedDDL(toks []token, i int) bool {
+	verb, obj := createAlterObject(toks[i:])
+	if toks[i].is("TRUNCATE") {
+		verb, obj = "TRUNCATE", ""
+		if i+1 < len(toks) && toks[i+1].is("TABLE") {
+			obj = "TABLE"
+		}
+	}
+	if obj != "TABLE" {
+		return false
+	}
+	permanent := func(j int) (bool, int) {
+		parts, next := nameParts(toks, j)
+		return len(parts) > 0 && !strings.HasPrefix(parts[len(parts)-1], "#"), next
+	}
+	j := i + 2
+	switch verb {
+	case "TRUNCATE":
+		p, _ := permanent(j)
+		return p
+	case "DROP":
+		// DROP TABLE [IF EXISTS] a, #b, c
+		if j+1 < len(toks) && toks[j].is("IF") && toks[j+1].is("EXISTS") {
+			j += 2
+		}
+		for {
+			p, next := permanent(j)
+			if p {
+				return true
+			}
+			if next >= len(toks) || !toks[next].punct(",") || next == j {
+				return false
+			}
+			j = next + 1
+		}
+	case "ALTER":
+		p, next := permanent(j)
+		if !p || next >= len(toks) {
 			return false
 		}
 		switch {
-		case next.is("TOP") || next.punct("*") || next.kind == sqltext.KindQuotedIdent:
+		case toks[next].is("SWITCH"): // ALTER TABLE t SWITCH [PARTITION n] TO t2 …
 			return true
-		case next.kind == sqltext.KindWord:
-			return !receiveColumnFollowers[next.word]
+		case toks[next].is("ALTER"):
+			// ALTER TABLE t ALTER COLUMN c <type> converts every row, and the
+			// conversion rounds or substitutes silently (decimal(10,4) → (10,2),
+			// datetime2(7) → (0), nvarchar → varchar's ?). ALTER COLUMN … ADD/DROP
+			// ROWGUIDCOL, PERSISTED, SPARSE, MASKED … change no data but are
+			// flagged too: one fail-safe rule rather than a branch per option.
+			return next+1 < len(toks) && toks[next+1].is("COLUMN")
+		case toks[next].is("DROP"):
+			return dropsColumn(toks, next+1)
 		}
+	}
+	return false
+}
+
+// dropsColumn reports whether the ALTER TABLE … DROP list starting at toks[j]
+// drops a column: its items are [CONSTRAINT] [IF EXISTS] name [WITH (…)],
+// COLUMN [IF EXISTS] name [, name …] or PERIOD FOR SYSTEM_TIME, so a column
+// can follow a constraint (DROP CONSTRAINT c, COLUMN d). A bare DROP c is a
+// constraint: DROP defaults to CONSTRAINT.
+func dropsColumn(toks []token, j int) bool {
+	for j < len(toks) {
+		switch {
+		case toks[j].is("COLUMN"):
+			return true
+		case toks[j].is("PERIOD"):
+			return false
+		case toks[j].is("CONSTRAINT"):
+			j++
+		}
+		if j+1 < len(toks) && toks[j].is("IF") && toks[j+1].is("EXISTS") {
+			j += 2
+		}
+		_, next := nameParts(toks, j)
+		if next == j {
+			return false
+		}
+		j = next
+		if j+1 < len(toks) && toks[j].is("WITH") && toks[j+1].punct("(") {
+			d := toks[j+1].depth
+			for j += 2; j < len(toks) && !(toks[j].punct(")") && toks[j].depth == d+1); j++ {
+			}
+			j++
+		}
+		if j >= len(toks) || !toks[j].punct(",") {
+			return false
+		}
+		j++
 	}
 	return false
 }

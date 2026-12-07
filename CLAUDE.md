@@ -54,6 +54,7 @@ first. Standing gotchas:
 
 - tcell v3 has no `Screen.PollEvent`/`PostEvent` — use the `EventQ()` channel.
   The modifier accessor is `Modifiers()`, not `Mod()`.
+  Styles use `GetForeground()`/`GetBackground()`, not `Decompose()`.
 - gosmo catalog state is exported *fields* (`Database.Name`, `.State`, …);
   only derivations (`IsSystem()`, `IsSnapshot()`) and back-pointers
   (`Server()`) are methods.
@@ -74,7 +75,7 @@ go test ./...                      # test
 gofmt -w .  &&  go vet ./...       # format, vet
 staticcheck ./...  &&  deadcode -test ./...   # must stay clean (docs/testing.md)
 go test -race -count=1 ./internal/<pkg>/...  # a change crossing goroutines (docs/testing.md)
-scripts/wintest.sh [go args]   # sync tree to win10cli over ssh and run go there (default: test ./...)
+scripts/wintest.sh [go args]   # sync tree to win11cli over ssh and run go there (default: test ./...)
 ```
 
 Version/Commit/Date (`internal/version`) resolve in order: `-ldflags -X` (set
