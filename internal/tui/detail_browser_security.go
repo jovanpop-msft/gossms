@@ -32,14 +32,20 @@ func principalDetailDependents(source nodeData) func(nodeData) bool {
 		}
 	case NodeLogin, NodeLogins:
 		return func(n nodeData) bool {
-			return isLoginDetailType(n.Type) || n.Type == NodeServerRoles || n.Type == NodeDatabaseRoles || n.Type == NodeUsers ||
+			return isLoginDetailType(n.Type) || n.Type == NodeServerRoles || isServerRoleDetailType(n.Type) ||
+				n.Type == NodeDatabaseRoles || n.Type == NodeUsers ||
 				n.Type == NodeUser || n.Type == NodeUserMembership || n.Type == NodeUserPermissions || n.Type == NodeUserOwnership ||
 				n.Type == NodeDatabaseRole || n.Type == NodeRoleMembers || n.Type == NodeRoleMembership ||
 				n.Type == NodeRolePermissions || n.Type == NodeRoleOwnership
 		}
-	case NodeServer, NodeServerRole, NodeServerRoles:
+	case NodeServer:
 		return func(n nodeData) bool {
 			return n.Type == NodeLoginServerRoles || n.Type == NodeLoginPermissions || n.Type == NodeLoginStatus
+		}
+	case NodeServerRole, NodeServerRoles:
+		return func(n nodeData) bool {
+			return n.Type == NodeServerRoles || isServerRoleDetailType(n.Type) ||
+				n.Type == NodeLoginServerRoles || n.Type == NodeLoginPermissions || n.Type == NodeLoginStatus
 		}
 	case NodeUser, NodeUsers, NodeApplicationRole, NodeApplicationRoles:
 		folders = folderOf(source.DBName, NodeDatabaseRoles, NodeSchemas, NodeSchema, NodeSchemaPermissions)

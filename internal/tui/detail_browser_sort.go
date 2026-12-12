@@ -185,7 +185,9 @@ func (db *DetailBrowser) detailRowIDOf(rows [][]string, objs []nodeData, i int) 
 				// Principal, permission and grantor; state may change.
 				return detailRowID{text: fmt.Sprintf("%q", []string{rows[i][0], rows[i][2], rows[i][4]})}
 			}
-		case NodeUserOwnership, NodeRoleOwnership:
+		case NodeServerRolePermissions:
+			fields = 2 // Permission and grantor, not mutable state.
+		case NodeUserOwnership, NodeRoleOwnership, NodeServerRoleOwnership:
 			fields = 2 // Kind and name, not the current owner.
 		case NodeLoginPermissions, NodeLoginUserMapping:
 			fields = 2 // Permission/grantor or database/user; values may change.
