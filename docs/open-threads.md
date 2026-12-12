@@ -3,6 +3,50 @@
 Open work only. Add an item when something is knowingly left undone; close it
 by deleting it. Settled answers move to `docs/decisions.md`, not history here.
 
+## Object Explorer: independent tree and Details listing reads
+
+Investigate the reported Fabric Users folder showing completed Details while
+its tree children still show Loading. `usersFolderDetail` and
+`loadUsersChildren` independently call `DatabaseByName` and `Database.Users`;
+expansion does not consume the Details result. Details can already be cached
+or start on selection before expansion. A temporary offline probe on both
+native and Fabric fixtures reproduced cached Details remaining visible while
+the second Users read was gated, then children appearing on release: two
+database lookups and two user-list reads in total, without per-user queries.
+
+`TestTablesDetailsDisplaysBeforeSlowTreeListing` covers the first Tables
+expander mouse click with an empty Details cache, using the real app loaders
+and rendered panes on native and Fabric fixtures. With only the tree SQL read
+delayed by three simulated seconds, Details displays `dbo.Orders` at time zero
+while the tree displays Loading; the tree table appears at three seconds.
+Zero-delay controls complete both panes immediately. Each case makes two
+independent table-list reads. This models the symptom without cached Details,
+but the injected delay does not establish why the live tree query is slow.
+
+Further investigation reproduced an active child-read context surviving
+collapse, and re-expansion cancelling that context and starting a second
+database/user read, on both native and Fabric fixtures. Collapsed reads can
+therefore compete with the newly opened folder for pool connections; this
+existing behavior is not proof of the reported live delay. Mouse selection
+starts Details before expansion, so even a cold Details fetch can acquire a
+warm connection first. Parallel reads may require another physical login;
+the existing dialog measurements in `docs/decisions.md` show that cost, not
+a timing measurement of this Fabric folder.
+
+Users is a full metadata read, including login/SID joins and mapped-object
+fields, not a name-only list. Transient reads get up to three attempts; the
+SDK backoffs themselves are only 50 and 100 ms. Source inspection found no
+global tree-worker queue, I/O under the filter lock, or missing completion
+wake. Rebuild processes all projected rows, not just viewport rows, so large
+expanded trees remain a lower-priority CPU candidate. The capability probe
+is normally already cached after database expansion.
+
+This proves independent reads, not the source of the live delay. Measure pool
+acquisition/login, SQL execution and UI delivery on the affected connection
+before choosing a fix. Preserve the intentional Details cache/freshness rules
+and the measured-only `DatabaseRef` decision; no SDK or production change was
+made during the investigation.
+
 ## Details and Activity Monitor: align inactive tab styling
 
 User, Login, Database Role and Server Role Details share Fabric Activity Monitor's
