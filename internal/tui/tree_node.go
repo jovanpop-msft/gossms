@@ -249,6 +249,10 @@ const (
 	NodeLoginUserMapping
 	NodeLoginPermissions
 	NodeLoginStatus
+	NodeServerRoleMembers
+	NodeServerRoleMembership
+	NodeServerRolePermissions
+	NodeServerRoleOwnership
 
 	// nodeTypeCount is the number of NodeTypes, for tests that must cover every
 	// one (a hand-written list silently misses a new type; 0..nodeTypeCount can't).

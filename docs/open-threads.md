@@ -5,7 +5,8 @@ by deleting it. Settled answers move to `docs/decisions.md`, not history here.
 
 ## Details and Activity Monitor: align inactive tab styling
 
-User, Role and Login Details share Fabric Activity Monitor's `panelTabBar` styling
+User, Login, Database Role and Server Role Details share Fabric Activity Monitor's
+`panelTabBar` styling
 (`ChartSectionText` on `ChartSectionBg`). Native Activity Monitor overrides
 the inactive foreground with `palette.Text`, so the chrome differs in palettes
 such as Default and Light. These views should eventually use the same
@@ -22,6 +23,14 @@ UI smoke check. Race verification remains blocked: CGO is disabled and enabling
 it fails because this environment has no C compiler. Comprehensive live SQL
 acceptance for restricted metadata visibility, inaccessible databases and
 certificate/key-mapped logins has not been run.
+
+## Server Role Details: remaining verification
+
+The five-tab view has offline regression coverage for catalog data, direct and
+implicit membership, collation, failure/retry, refresh identity, Properties and
+tab navigation. Comprehensive live SQL acceptance with restricted metadata
+visibility has not been run. Race verification remains blocked by the missing
+C compiler in this environment.
 
 ## Object Explorer Details: remaining SDK/editor contracts
 

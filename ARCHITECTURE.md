@@ -468,6 +468,7 @@ gossms/
 │       ├── detail_browser_schema.go     # Schema Details: existing object-pane layout, schema-scoped object lists and explicit permissions, without tree drill-down
 │       ├── detail_browser_tabs.go      # Read-only object tabs: layout, scope text, keyboard and gesture-owned mouse routing
 │       ├── detail_browser_roles.go     # Database Role Details: identity, direct members and parent roles, explicit permissions, owned schemas and roles
+│       ├── detail_browser_server_roles.go # Server Role Details: shared principal tabs, identity, direct members and parent roles, explicit SERVER permissions and owned server roles
 │       ├── detail_browser_dependencies.go # Shared Used by metadata backfill and read-only reference definitions; uses the existing object pane and input routing
 │       ├── detail_browser_table_summary.go # Table metrics and Fabric health summary
 │       ├── detail_browser_view_summary.go # View definition adapter for the shared SQL editor

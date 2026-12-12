@@ -32,6 +32,7 @@ var objectDetailConfigs = map[NodeType]objectDetailConfig{
 	NodeLogin:           {summary: loginDetailsSummary, folders: loginDetailsFolders, tabs: loginDetailTabs, tabInfo: loginDetailsInfo},
 	NodeSchema:          {summary: schemaSummaryRows, folders: schemaFoldersDetail, selectorWidth: 26},
 	NodeDatabaseRole:    {summary: roleDetailsSummary, folders: roleDetailsFolders, tabs: roleDetailTabs, tabInfo: roleDetailsInfo},
+	NodeServerRole:      {summary: serverRoleDetailsSummary, folders: serverRoleDetailsFolders, tabs: serverRoleDetailTabs, tabInfo: serverRoleDetailsInfo},
 	NodeView:            {summary: viewDefinitionRows, sqlText: true, hideSingleFolder: true},
 	NodeStoredProcedure: {summary: moduleDefinitionRows, sqlText: true, hideEmptyUsedBy: true},
 	NodeFunction:        {summary: moduleDefinitionRows, sqlText: true, hideEmptyUsedBy: true},

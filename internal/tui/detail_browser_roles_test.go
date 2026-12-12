@@ -294,6 +294,7 @@ func TestPrincipalDetailsTabsShareMonitorChrome(t *testing.T) {
 		{"role", newRoleDetailsBrowser},
 		{"user", newUserDetailsReviewBrowser},
 		{"login", newLoginDetailsBrowser},
+		{"server role", newServerRoleDetailsBrowser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, browser := tc.new(t)
@@ -366,6 +367,7 @@ func TestPrincipalDetailsTabSummariesReserveTwoRows(t *testing.T) {
 		{"role", newRoleDetailsBrowser},
 		{"user", newUserDetailsReviewBrowser},
 		{"login", newLoginDetailsBrowser},
+		{"server role", newServerRoleDetailsBrowser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, browser := tc.new(t)

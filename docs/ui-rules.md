@@ -17,7 +17,8 @@ which owns them; the entries here say how goSSMS applies them.
   never a repeated scope label or a deletable object identity.
   Tabs own their entire mouse gesture. Ctrl+PgUp/PgDn also reaches tabs in
   narrow panes, where the strip shows the active tab's number and name.
-  User, Role and Login Details share Fabric Activity Monitor's palette-aware tab chrome;
+  User, Login, Database Role and Server Role Details share Fabric Activity
+  Monitor's palette-aware tab chrome;
   inactive tabs and the empty row above them use the same section background.
   Scope summaries occupy two rows, clipped with an ellipsis in narrow panes,
   so metadata starts at the same height on every tab. Full scope and keyboard
@@ -33,6 +34,15 @@ which owns them; the entries here say how goSSMS applies them.
   login history. Keep good rows when related reads fail, mark them unavailable
   and do not cache partial failures. Reload keys are permission/grantor and
   database/user, not mutable state, schema or role lists.
+- **Server Role Details reuses the User/Database Role tab host and grid.**
+  General, Members, Member of, Permissions and Ownership are read-only;
+  Properties targets the owning server role. Membership is direct without
+  nested-role or external-group expansion; public lists visible logins
+  implicitly. Permissions contain only explicit SERVER entries, not
+  login/endpoint securables or inherited/fixed-role rights. Ownership lists
+  owned server roles only. Catalog visibility applies; retain available rows,
+  mark failed reads Unavailable and do not cache failures. Reload keys are
+  permission/grantor and ownership kind/name, not mutable state or owner.
 - **Reports share fixed footer actions.** Every report in the right pane uses
   Close, NewQuery, ObjectExplorerDetails and Refresh at buttons 2 through 5,
   between Help and Quit. Unsupported actions stay visible but disabled,

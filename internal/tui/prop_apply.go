@@ -612,7 +612,7 @@ func (d *PropDialog) saved() {
 // columns) and its cached children (the edited object, when opened from a row of
 // the folder's list). Database-scoped saves can also change users' and roles'
 // direct permissions and login mappings; server-scoped saves can change Login
-// Details. The one on screen refetches.
+// and Server Role Details. The one on screen refetches.
 func (d *PropDialog) staleDetails() {
 	node := d.detailNode
 	if node == nil && d.sc == nil {
@@ -628,7 +628,7 @@ func (d *PropDialog) staleDetails() {
 		return d.sc != nil && resolveConn(n) == d.sc &&
 			(d.database != "" && (n.data.Type == NodeLoginUserMapping ||
 				n.data.DBName == d.database && (n.data.Type == NodeUserPermissions || n.data.Type == NodeRolePermissions)) ||
-				d.database == "" && isLoginDetailType(n.data.Type)) ||
+				d.database == "" && (isLoginDetailType(n.data.Type) || isServerRoleDetailType(n.data.Type))) ||
 			node != nil && (n == node || (node.Parent != nil && n == node.Parent) || n.Parent == node ||
 				resolveConn(n) == resolveConn(node) &&
 					(schemaDetailDependsOn(n, node.data) || related != nil && related(n.data) ||
