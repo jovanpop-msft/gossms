@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
 	"github.com/radix29/gosmo"
+	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/sqltext"
 	"github.com/radix29/gossms/internal/tui/sqlparse"
 	"github.com/radix29/tuikit/controls/editor"
@@ -62,8 +64,30 @@ func (p *QueryPanel) sqlCompletionCandidates(req editor.CompletionRequest) ([]ed
 	items, replaceCol, post := p.baseCompletionCandidates(req)
 	items = post.apply(items)
 	items = slices.DeleteFunc(items, func(item editor.CompletionItem) bool { return hasControlChar(item.Label) })
-	softenExactMatches(items, req, replaceCol, post.collation)
+	reuseQualifierDots(items, req)
+	// Inside a closed bracket ("[Orders|]") a commit still moves the cursor past
+	// the ']', and Enter as a newline would split the name: nothing is Soft.
+	if post.shift == 0 {
+		softenExactMatches(items, req, replaceCol, post.collation)
+	}
 	return items, replaceCol
+}
+
+// reuseQualifierDots widens a qualifier's (qualifierItem) replaced span over
+// the '.' already after it, which its own would otherwise double ("sales..Region").
+// Before "..", a default schema's empty part, it does not reopen: the part
+// the popup would offer is the one left empty.
+func reuseQualifierDots(items []editor.CompletionItem, req editor.CompletionRequest) {
+	if req.Row < 0 || req.Row >= len(req.Lines) {
+		return
+	}
+	line := req.Lines[req.Row]
+	for i := range items {
+		if at := req.Col + items[i].ReplaceAfter; items[i].Reopen && at >= 0 && at < len(line) && line[at] == '.' {
+			items[i].ReplaceAfter++
+			items[i].Reopen = at+1 >= len(line) || line[at+1] != '.'
+		}
+	}
 }
 
 // hasControlChar reports a C0 control character or DEL in s. A catalog name
@@ -80,6 +104,8 @@ func hasControlChar(s string) bool {
 // [replaceCol, Col+ReplaceAfter) already equals under collation: committing it
 // would change nothing, so Enter after a name typed in full ("FROM
 // sys.tables⏎") must break the line, not swallow the key. Tab still commits.
+// A qualifier (qualifierItem) typed in full is soft too: its '.' is no reason
+// to take the Enter.
 // Under a case-sensitive collation `ORDERS` is not `Orders`, and Enter commits
 // the fix. Keywords are left alone: a fully typed one still commits on Enter,
 // upper-cased with its space (TestSQLKeywordCompletionKeepsFullyTypedKeywords).
@@ -101,7 +127,8 @@ func softenExactMatches(items []editor.CompletionItem, req editor.CompletionRequ
 			continue
 		}
 		if typed := string(line[replaceCol:end]); typed != "" &&
-			(gosmo.SameName(collation, typed, item.Text) || qualifiesTyped(collation, typed, item.Text)) {
+			(gosmo.SameName(collation, typed, item.Text) || qualifiesTyped(collation, typed, item.Text) ||
+				item.Reopen && gosmo.SameName(collation, typed, strings.TrimSuffix(item.Text, "."))) {
 			item.Soft = true
 		}
 	}
@@ -127,12 +154,19 @@ func qualifiesTyped(collation, typed, text string) bool {
 //     neither filtered nor re-rendered.
 //  2. keywords: merge the keyword/template candidates — "keyword" items lead,
 //     the rest sort in with the catalog items. On a lone loading placeholder
-//     with no prefix, only the built-in TVF templates join it.
-//  3. shift: in an unterminated bracket identifier whose ']' was found further
+//     with no prefix, only the built-in TVF templates join it. An APPLY source
+//     then orders its functions, VALUES, schemas and databases
+//     (applySourceRank).
+//  3. bracket: the user opened the name with '[', so bracket every part of the
+//     inserted name (bracketNameParts), needed or not.
+//  4. shift: in an unterminated bracket identifier whose ']' was found further
 //     on, extend every item's replaced span past it.
 //
-// keywords is armed only in normal lexer state and shift only in a bracket,
-// so steps 2 and 3 never both apply.
+// Last, the foreign-key join conditions lead whatever the steps left, keywords
+// included, unless they matched only mid-text.
+//
+// keywords is armed only in normal lexer state, bracket and shift only in a
+// bracket, so step 2 never applies with 3 or 4.
 type completionPost struct {
 	tvf      bool
 	tvfApply bool   // the cursor is an APPLY source (completionContext.apply)
@@ -146,7 +180,8 @@ type completionPost struct {
 	keywordsHavingAgg  bool // a HAVING frame expecting an aggregate
 	keywordsQualifyWin bool // a QUALIFY frame expecting a window function
 
-	shift int
+	bracket bool
+	shift   int
 
 	// collation is the database's (completionInventory.collation) once the
 	// inventory was read; softenExactMatches compares under it (empty folds).
@@ -185,22 +220,102 @@ func (post completionPost) apply(items []editor.CompletionItem) []editor.Complet
 		sortCompletionItemsInContext(items, post.keywordsTableSort, post.keywordsHavingAgg, post.keywordsQualifyWin)
 		items = append(leadingKeywords, items...)
 	}
+	if post.tvfApply {
+		// An APPLY source is a call first: the functions and VALUES, then the
+		// names that qualify one.
+		slices.SortStableFunc(items, func(a, b editor.CompletionItem) int {
+			// A prefix match still leads a substring match (Tab commits the first).
+			if a.Partial != b.Partial {
+				if a.Partial {
+					return 1
+				}
+				return -1
+			}
+			return applySourceRank(a) - applySourceRank(b)
+		})
+	}
+	if post.bracket {
+		for i := range items {
+			items[i].Text = bracketNameParts(items[i].Text)
+		}
+	}
 	if post.shift != 0 {
 		for i := range items {
 			items[i].ReplaceAfter += post.shift
 		}
 	}
+	leads := func(item editor.CompletionItem) bool { return item.Detail == joinConditionDetail && !item.Partial }
+	if slices.ContainsFunc(items, leads) {
+		slices.SortStableFunc(items, func(a, b editor.CompletionItem) int {
+			switch {
+			case leads(a) == leads(b):
+				return 0
+			case leads(a):
+				return -1
+			}
+			return 1
+		})
+	}
 	return items
+}
+
+// applySourceRank orders an APPLY source's candidates (completionPost.apply).
+func applySourceRank(item editor.CompletionItem) int {
+	switch {
+	case item.Detail == "table-valued function", item.Detail == "table-valued constructor":
+		return 0
+	case item.Detail == "schema":
+		return 1
+	case strings.HasPrefix(item.Detail, "database"):
+		return 2
+	}
+	return 3
+}
+
+// bracketNameParts brackets each bare part of the dotted name text starts with
+// ("dbo.Fn()" gives "[dbo].[Fn]()"), leaving bracketed parts and whatever
+// follows the name alone. A variable stays bare: "[@t]" names a column or
+// object, not the table variable.
+func bracketNameParts(text string) string {
+	buf := []rune(text)
+	var out strings.Builder
+	at := 0
+	for {
+		tok, _ := sqltext.Next(buf, at, len(buf), sqltext.State{})
+		if tok.Start != at || tok.Kind != sqltext.KindWord && tok.Kind != sqltext.KindQuotedIdent || buf[at] == '@' {
+			break
+		}
+		part := string(buf[at:tok.End])
+		if tok.Kind == sqltext.KindWord {
+			part = gosmo.QuoteName(part)
+		}
+		out.WriteString(part)
+		at = tok.End
+		if at == len(buf) || buf[at] != '.' {
+			break
+		}
+		out.WriteRune('.')
+		at++
+	}
+	return out.String() + string(buf[at:])
 }
 
 // baseCompletionCandidates is sqlCompletionCandidates before its
 // completionPost steps. Its phases run in a fixed order, each either answering
-// or passing on: routine signatures (read from the un-narrowed prefix), the
-// positional answers that need no inventory, the catalog answers (DDL targets,
-// procedures), then the relation answers. They arm post as they go, so moving
-// a phase changes which steps a return carries (see completionPost).
+// or passing on: a routine's RETURN value, a trigger's events, what follows a RETURN's
+// value (afterReturnCandidates) and routine signatures (read from the
+// un-narrowed prefix), an option inside parentheses
+// (optionListCandidates), a table's hints (tableHintCandidates), the option a SET sets (settingCandidates), an @name
+// (variableCandidates), an empty procedure argument (callParameterCandidates),
+// a named one's value or the call's WITH options (callPlaceCandidates),
+// a select list's star (starCandidates), an INSERT's column list
+// (insertColumnCandidates), a place inside a CREATE, ALTER or DROP
+// (ddlPositionCandidates), the positional answers that need no inventory, the
+// catalog answers (DDL targets, procedures), then the relation answers. They
+// arm post as they go, so moving a phase changes which steps a return carries
+// (see completionPost).
 func (p *QueryPanel) baseCompletionCandidates(req editor.CompletionRequest) (items []editor.CompletionItem, replaceCol int, post completionPost) {
-	if p.app.cfg.IntelliSenseDisabled {
+	if p.app.cfg.IntelliSenseDisabled || p.lang != format.LangSQL {
 		return nil, req.Col, post
 	}
 	if p.conn == nil || !p.app.isConnected(p.conn) {
@@ -210,11 +325,53 @@ func (p *QueryPanel) baseCompletionCandidates(req editor.CompletionRequest) (ite
 	if !ok {
 		return nil, req.Col, post
 	}
+	if items, done := p.returnValueCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.triggerEventCandidates(pos); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.moduleOptionCandidates(pos); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.afterReturnCandidates(pos); done {
+		return items, pos.replaceFrom, post
+	}
 	if items, done := p.routineSignatureCandidates(pos); done {
 		return items, pos.replaceFrom, post
 	}
 	p.scopeCompletionPosition(pos)
+	if items, done := p.optionListCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.tableHintCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.settingCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
 	if items, handled := p.securityCompletionCandidates(pos, &post); handled {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.variableCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.callParameterCandidates(pos); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.callPlaceCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.starCandidates(pos); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.insertColumnCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.ddlPositionCandidates(pos, &post); done {
+		return items, pos.replaceFrom, post
+	}
+	if items, done := p.pivotCandidates(pos); done {
 		return items, pos.replaceFrom, post
 	}
 	if items, done := p.positionalCandidates(pos, &post); done {
@@ -222,6 +379,12 @@ func (p *QueryPanel) baseCompletionCandidates(req editor.CompletionRequest) (ite
 	}
 	inv := p.app.ensureCompletionInventory(p.conn, p.database)
 	if inv.loading {
+		// The common sys procedures need no catalog: offered at once, the
+		// placeholder says the rest are on the way.
+		known := &completionInventory{systemProcedures: knownSystemProcedures(systemProcedureGroups(p.conn))}
+		if items, ok := p.procedureCallCandidates(pos, known); ok && len(items) > 0 {
+			return append(items, loadingCompletionItem), pos.replaceFrom, post
+		}
 		return []editor.CompletionItem{loadingCompletionItem}, pos.replaceFrom, post
 	}
 	if inv.err != nil || inv.catalog == nil {
@@ -257,6 +420,9 @@ type completionPosition struct {
 	// tokens is the statement up to the cursor: split at a DML header by
 	// completionPositionAt, then narrowed by scopeCompletionPosition.
 	tokens []sqlparse.Token
+	// routine is the un-narrowed batch up to the replaced span where it opens
+	// with a CREATE or ALTER of a procedure or function (batchObjectTokens).
+	routine []sqlparse.Token
 
 	// Set by scopeCompletionPosition.
 	stmt               []rune           // buf up to the statement's end
@@ -302,7 +468,8 @@ func (p *QueryPanel) completionPositionAt(req editor.CompletionRequest, post *co
 		// An unterminated bracket identifier ("FROM [Cus|") is the one
 		// non-normal lexer state completion still works in: everything after
 		// the '[' is the prefix, and the whole "[..." span is replaced on
-		// commit (gosmo.QuoteNameIfNeeded re-quotes only when needed).
+		// commit by a bracketed name (post.bracket).
+		post.bracket = true
 		pos.qualifier, _, _, pos.hasQualifier = sqlparse.TokenContext(tokens, quoteStart)
 		pos.chain = sqlparse.QualifierChain(tokens, quoteStart)
 		pos.prefix = string(buf[quoteStart+1 : upTo])
@@ -356,7 +523,11 @@ func (p *QueryPanel) completionPositionAt(req editor.CompletionRequest, post *co
 		action, objectType, tail := ddlCompletionTarget(current, pos.at)
 		if action == "CREATE" && objectType == "TABLE" {
 			depth, closed := 0, false
+			storage := false // the last word is ON or its kin, which takes a filegroup
 			for _, tok := range tail {
+				if tok.Start < pos.at {
+					storage = keywordIs(tok, "ON") || keywordIs(tok, "TEXTIMAGE_ON") || keywordIs(tok, "FILESTREAM_ON")
+				}
 				switch tok.Kind {
 				case sqlparse.TokenParenOpen:
 					depth++
@@ -365,7 +536,7 @@ func (p *QueryPanel) completionPositionAt(req editor.CompletionRequest, post *co
 					closed = closed || depth == 0
 				}
 			}
-			if closed && depth == 0 && (pos.prefix == "" || slices.ContainsFunc(
+			if closed && depth == 0 && !storage && (pos.prefix == "" || slices.ContainsFunc(
 				[]string{"CREATE", "ALTER", "DROP", "TRUNCATE", "SELECT", "INSERT", "UPDATE", "DELETE", "EXEC", "EXECUTE", "DECLARE"},
 				func(word string) bool { return strings.HasPrefix(word, strings.ToUpper(pos.prefix)) },
 			)) {
@@ -374,7 +545,11 @@ func (p *QueryPanel) completionPositionAt(req editor.CompletionRequest, post *co
 		}
 		tokens, pos.batchStart = sqlparse.TokensFrom(tokens, start), start
 	}
+	if start, ok := controlStatementStart(tokens, pos.at); ok {
+		tokens, pos.batchStart = sqlparse.TokensFrom(tokens, start), start
+	}
 	pos.tokens = tokens
+	pos.routine = batchObjectTokens(buf, pos.pre, pos.at, "PROCEDURE", "PROC", "FUNCTION")
 	return pos, true
 }
 
@@ -383,18 +558,17 @@ func (p *QueryPanel) completionPositionAt(req editor.CompletionRequest, post *co
 // '[' reaches it too: there it starts a user-defined type name
 // (keywordCandidates).
 func (p *QueryPanel) routineSignatureCandidates(pos *completionPosition) ([]editor.CompletionItem, bool) {
+	if len(pos.routine) == 0 {
+		return nil, false
+	}
 	if !pos.hasQualifier && len(pos.chain) == 0 {
-		if routine := routineCompletionTokens(pos.buf, pos.pre, pos.at); len(routine) > 0 {
-			if keywords, only := p.keywordCandidates(pos.buf, routine, nil, pos.at, pos.upTo, pos.prefix); only {
-				return keywords, true
-			}
+		if keywords, only := p.keywordCandidates(pos.buf, pos.buf, pos.routine, nil, pos.at, pos.upTo, pos.prefix); only {
+			return keywords, true
 		}
 	}
 	if len(pos.chain) == 1 {
-		if routine := routineCompletionTokens(pos.buf, pos.pre, pos.at); len(routine) > 0 {
-			if types, handled := p.qualifiedTypeCandidates(pos.buf, routine, nil, pos.at, pos.upTo, pos.prefix); handled {
-				return types, true
-			}
+		if types, handled := p.qualifiedTypeCandidates(pos.buf, pos.routine, nil, pos.at, pos.upTo, pos.prefix); handled {
+			return types, true
 		}
 	}
 	return nil, false
@@ -419,7 +593,7 @@ func (p *QueryPanel) scopeCompletionPosition(pos *completionPosition) {
 	// statement the parser can make nothing of leaves Query nil, and the flat
 	// FROM-scope scan answers for it.
 	pos.scope = sqlparse.ScopeAt(pos.stmtTokens, pos.upTo)
-	pos.refs, pos.clause = pos.scope.Query.FromRefs(), pos.scope.Clause
+	pos.refs, pos.clause = pos.scope.Refs, pos.scope.Clause
 	if pos.scope.Query == nil {
 		pos.refs, pos.clause = sqlparse.ParseFromScope(pos.stmtTokens), sqlparse.CurrentClause(pos.tokens)
 	}
@@ -429,6 +603,9 @@ func (p *QueryPanel) scopeCompletionPosition(pos *completionPosition) {
 	}
 	if predicateClause(pos.cc.clause) {
 		pos.clause = sqlparse.ClauseColumn
+	}
+	if pos.cc.output != nil {
+		pos.refs, pos.clause = pos.cc.output.Refs, sqlparse.ClauseColumn
 	}
 
 	for _, tok := range pos.tokens {
@@ -473,12 +650,12 @@ func (p *QueryPanel) positionalCandidates(pos *completionPosition, post *complet
 	}
 	switch pos.state {
 	case sqlparse.LexBracket:
-		if types, only := p.keywordCandidates(pos.stmt, pos.stmtTokens, pos.scope.Query, pos.at, pos.upTo, pos.prefix); only {
+		if types, only := p.keywordCandidates(pos.stmt, pos.buf, pos.stmtTokens, pos.scope.Query, pos.at, pos.upTo, pos.prefix); only {
 			return types, true
 		}
 	case sqlparse.LexNormal:
-		keywords, sourceComplete := p.keywordCandidates(pos.stmt, pos.stmtTokens, pos.scope.Query, pos.at, pos.upTo, pos.prefix)
-		keywords = append(options, keywords...)
+		keywords, sourceComplete := p.keywordCandidates(pos.stmt, pos.buf, pos.stmtTokens, pos.scope.Query, pos.at, pos.upTo, pos.prefix)
+		keywords = viewQueryChoices(pos, append(options, keywords...))
 		for i := range keywords {
 			if strings.HasSuffix(keywords[i].Label, "DISTINCT FROM") {
 				keywords[i] = reuseDistinctCompletionTail(keywords[i], pos.buf, pos.upTo)
@@ -546,6 +723,12 @@ func (p *QueryPanel) catalogCandidates(pos *completionPosition, inv *completionI
 	}
 	post.tvf, post.tvfApply, post.tvfWhere = true, pos.cc.apply, pos.cc.clause
 	post.callBuf, post.callFrom = pos.stmt, pos.forwardFrom
+	return p.procedureCallCandidates(pos, inv)
+}
+
+// procedureCallCandidates answers a statement's procedure-name position from
+// inv's user and system procedures, passing on anywhere else.
+func (p *QueryPanel) procedureCallCandidates(pos *completionPosition, inv *completionInventory) ([]editor.CompletionItem, bool) {
 	if statementProcedureContext(pos.buf, pos.tokens, pos.at, len(pos.chain)) {
 		tokens := pos.tokens
 		procStart := pos.at
@@ -559,7 +742,13 @@ func (p *QueryPanel) catalogCandidates(pos *completionPosition, inv *completionI
 		if !explicit && keywordNextToken(pos.buf, pos.pre.GoStart).Start < procStart {
 			return nil, true
 		}
-		return p.procedureCandidates(inv, pos.chain, pos.prefix), true
+		items := procedureItems(inv, pos.chain, pos.prefix, false)
+		items = append(items, procedureItems(inv, pos.chain, pos.prefix, true)...)
+		if explicit && len(pos.chain) == 0 && inv.catalog != nil {
+			items = append(items, p.schemaItems(inv.catalog.Schemas, strings.ToLower(pos.prefix))...)
+		}
+		sortCompletionItemsInContext(items, false, false, false)
+		return items, true
 	}
 	return nil, false
 }
@@ -585,6 +774,8 @@ func (p *QueryPanel) relationCandidates(pos *completionPosition, inv *completion
 			wantBindings = wantBindings || bindingsWanted(clause, outer.Query, nil, outer.CTEs, qualifier, prefix)
 		}
 	}
+	// An INSERT without INTO leaves its target out of the query's refs.
+	wantBindings = wantBindings || pos.cc.output != nil && refsUseSigil(refs)
 	if wantBindings && sqlparse.ContainsSigil(pos.buf, 0) {
 		bindings = p.completionBatch.Bindings(pos.req.Lines, pos.buf, pos.req.Row)
 	}
@@ -592,25 +783,30 @@ func (p *QueryPanel) relationCandidates(pos *completionPosition, inv *completion
 	// pending set: the column answer would be missing its columns, so the
 	// loading row stands in until refreshSysCompletionPopups re-asks.
 	var pending bool
-	rc := newResolveCtx(inv, sysInv, scope.CTEs, bindings)
-	rc.otherDB = func(name string) (*completionInventory, bool) { return p.databaseInventory(inv, name) }
-	rc.linked = p.linkedObject
-	rc.pending = &pending
-	rels := resolveRefs(rc, refs)
+	rc := p.panelResolveCtx(inv, scope.CTEs, bindings, &pending)
+	var rels []relation
+	if pos.cc.output != nil && !pos.hasQualifier {
+		// An OUTPUT column needs its qualifier: names alone, resolved or not.
+		for _, ref := range refs {
+			rels = append(rels, relation{name: refName(ref)})
+		}
+	} else {
+		rels = resolveRefs(rc, refs)
+	}
 	sourceObject := clause == sqlparse.ClauseTable && !pos.cc.scalar
+	qualifiedRelation := false
 	if pos.hasQualifier && !sourceObject {
 		matches := func(ref sqlparse.FromRef) bool {
-			name := ref.Alias
-			if name == "" {
-				name = ref.Name
-			}
+			name := cmp.Or(ref.Alias, ref.Name)
 			return inv.sameName(name, qualifier)
 		}
-		if !slices.ContainsFunc(refs, matches) {
+		qualifiedRelation = slices.ContainsFunc(refs, matches)
+		if !qualifiedRelation {
 		outerScopes:
 			for _, outer := range scope.Outer {
-				for _, ref := range outer.Query.FromRefs() {
+				for _, ref := range outer.Refs {
 					if matches(ref) {
+						qualifiedRelation = true
 						outerRC := rc
 						outerRC.ctes = outer.CTEs
 						rels = append(rels, resolveRefs(outerRC, []sqlparse.FromRef{ref})...)
@@ -624,6 +820,38 @@ func (p *QueryPanel) relationCandidates(pos *completionPosition, inv *completion
 		if spatial, handled := p.spatialMemberCandidates(pos.stmt, tokens, pos.pre.GoStart, pos.at, pos.upTo, rels, inv.collation, prefix); handled {
 			return spatial
 		}
+	}
+	var scalarFunctions []editor.CompletionItem
+	scalarAllowed := func(cc completionContext, at int) bool {
+		// UDFs share grammar gates, but not Fabric's built-in GROUP BY restriction.
+		if cc.clause == "GROUP" {
+			cc.classifyPosition(pos.stmt, at, false)
+		}
+		if cc.parenthesized && !cc.scalar && !cc.only && p.conn.IsFabricDW() {
+			start := 0
+			if scope.Query != nil {
+				start = scope.Query.StartAt(at)
+			}
+			stack, _ := completionFrames(pos.stmt, pos.stmtTokens, start, at, true)
+			if len(stack) > 1 {
+				p.parenthesizedPosition(pos.stmt, stack, at, false, &cc)
+			}
+		}
+		return cc.scalar && !cc.only
+	}
+	scalarContext := scalarAllowed(pos.cc, pos.at)
+	// Classify before the schema, so AS/COLLATE stay name-only contexts.
+	if pos.hasQualifier && len(chain) == 1 {
+		for i := len(pos.tokens) - 1; i > 0; i-- {
+			if pos.tokens[i].Start < pos.at && pos.tokens[i].Kind == sqlparse.TokenDot {
+				cc := p.analyzeCompletionContext(pos.stmt, pos.stmtTokens, scope.Query, pos.tokens[i-1].Start)
+				scalarContext = scalarAllowed(cc, pos.tokens[i-1].Start)
+				break
+			}
+		}
+	}
+	if scalarContext && !qualifiedRelation && len(chain) < 2 {
+		scalarFunctions = p.scalarFunctionCandidates(inv, qualifier, prefix, pos.stmt, pos.forwardFrom)
 	}
 	loadingOr := func(items []editor.CompletionItem, wait bool) []editor.CompletionItem {
 		if len(items) == 0 && wait {
@@ -643,33 +871,83 @@ func (p *QueryPanel) relationCandidates(pos *completionPosition, inv *completion
 	}
 
 	switch {
+	case openQueryServer(pos):
+		items := p.linkedServerItems(strings.ToLower(prefix))
+		for i := range items {
+			items[i].Text, items[i].Reopen = strings.TrimSuffix(items[i].Text, "."), false
+		}
+		sortCompletionItems(items)
+		return items
 	case len(chain) >= 2:
 		return loadingOr(p.chainCandidates(inv, sysInv, chain, prefix))
 	case pos.hasQualifier:
+		if qualifiedRelation {
+			if r, ok := findRelation(inv.collation, rels, qualifier); ok {
+				return p.columnItemsFor(r.columns(), prefix)
+			}
+			return loadingOr(nil, pending)
+		}
+		for _, in := range []*completionInventory{inv, sysInv} {
+			if in != nil {
+				if objs, ok := in.bySchema.Get(qualifier); ok {
+					if sourceObject {
+						return p.objectItems(objs, prefix)
+					}
+					return scalarFunctions
+				}
+			}
+		}
 		if sourceObject {
 			rels = nil
 		}
+		if pos.cc.output != nil {
+			// A table outside the clause's refs, the target's own name included.
+			if _, ok := resolveQualifierToRelation(inv, sysInv, nil, qualifier); ok {
+				return nil
+			}
+		}
 		items, wait := p.memberCandidates(inv, sysInv, rels, qualifier, prefix)
-		return loadingOr(items, wait || pending)
-	case clause == sqlparse.ClauseTable:
+		return loadingOr(append(items, scalarFunctions...), wait || pending)
+	case sourceObject:
 		return p.tableCandidates(inv, sysInv, scope.CTEs, bindings, prefix)
 	case pending:
 		return []editor.CompletionItem{loadingCompletionItem}
-	case len(rels) == 0:
+	case len(rels) == 0 && pos.cc.clause != "GROUP":
 		// Column context but nothing resolvable FROM'd yet: no columns to
 		// pull, so fall back to the object list.
-		return p.tableCandidates(inv, sysInv, nil, bindings, prefix)
+		items := append(p.tableCandidates(inv, sysInv, nil, bindings, prefix), scalarFunctions...)
+		return append(p.scopedColumnCandidates(outerRelations(scope, inv.collation), inv.collation, prefix), items...)
 	default:
-		items := p.scopedColumnCandidates(rels, inv.collation, prefix)
-		if pos.cc.analytic && !pos.cc.frame.aggregate && p.conn.IsFabricDW() {
+		items := p.scopedColumnCandidates(append(rels, outerRelations(scope, inv.collation)...), inv.collation, prefix)
+		if scalarContext || pos.cc.analytic && !pos.cc.frame.aggregate && p.conn.IsFabricDW() {
 			pl := strings.ToLower(prefix)
 			items = append(items, p.schemaItems(inv.catalog.Schemas, pl)...)
 			if sysInv != nil && sysInv.catalog != nil {
 				items = append(items, p.schemaItems(sysInv.catalog.Schemas, pl)...)
 			}
 		}
-		return items
+		items = append(items, scalarFunctions...)
+		return append(p.joinConditionCandidates(pos, rc), items...)
 	}
+}
+
+// outerRelations is the references of the queries around s's that no nearer
+// one hides, by name alone: their columns come after "alias.".
+func outerRelations(s sqlparse.Scope, collation string) []relation {
+	seen := newNameSet(collation)
+	for _, ref := range s.Refs {
+		seen.Add(refName(ref))
+	}
+	var rels []relation
+	for _, outer := range s.Outer {
+		for _, ref := range outer.Refs {
+			if name := refName(ref); name != "" && !seen.Has(name) {
+				seen.Add(name)
+				rels = append(rels, relation{name: name})
+			}
+		}
+	}
+	return rels
 }
 
 // bindingsWanted reports whether this keystroke's answer can depend on the batch's
@@ -715,19 +993,9 @@ func queryUsesSigil(q *sqlparse.Query, depth int) bool {
 			return true
 		}
 	}
-	for _, cte := range q.CTEs {
-		if queryUsesSigil(cte.Body, depth+1) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(q.CTEs, func(cte sqlparse.CTE) bool { return queryUsesSigil(cte.Body, depth+1) })
 }
 
 func refsUseSigil(refs []sqlparse.FromRef) bool {
-	for _, r := range refs {
-		if r.Derived == nil && r.Schema == "" && sqlparse.HasSigil(r.Name) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(refs, func(r sqlparse.FromRef) bool { return r.Derived == nil && r.Schema == "" && sqlparse.HasSigil(r.Name) })
 }

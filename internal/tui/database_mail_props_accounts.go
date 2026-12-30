@@ -24,7 +24,7 @@ import (
 // Only an account whose authentication and user name are both untouched can
 // keep it: gosmo then sends @no_credential_change = 1. Any change to either
 // replaces the credential, and for Basic authentication that needs the
-// password typed again (W8: sysmail_update_account_sp would otherwise store
+// password typed again (sysmail_update_account_sp would otherwise store
 // an empty one). The typed password reaches the server only on the statement
 // that runs; Script Changes shows gosmo's PasswordPlaceholder.
 
@@ -89,15 +89,15 @@ func (e *mailAccountEdit) checkBasic() error {
 	return nil
 }
 
-// credentialRefusal is why applying e needs ALTER ANY CREDENTIAL, "" when it does
-// not. A Basic account's password is a server credential (W8, Msg 15247), and the
-// sysmail procedures find it by joining sys.credentials, which shows a login
-// without that right nothing (W14). Such a login is not refused by the server:
-// sysmail_delete_account_sp deletes the account and leaves its credential behind,
-// and sysmail_update_account_sp — @no_credential_change = 1 included — writes the
-// NULL it read back as the credential id, so a display-name edit leaves the
-// account its user name and no password. So an existing Basic account is
-// untouchable without the right, not only its credential fields.
+// credentialRefusal is why applying e needs ALTER ANY CREDENTIAL, "" when it
+// does not. A Basic account's password is a server credential (Msg 15247), and
+// the sysmail procedures find it by joining sys.credentials, which shows a
+// login without that right nothing. Such a login is not refused by the server:
+// sysmail_delete_account_sp deletes the account and leaves its credential
+// behind, and sysmail_update_account_sp — @no_credential_change = 1 included —
+// writes the NULL it read back as the credential id, so a display-name edit
+// leaves the account its user name and no password. So an existing Basic
+// account is untouchable without the right, not only its credential fields.
 func (e *mailAccountEdit) credentialRefusal() string {
 	basic := gosmo.MailAuthBasic
 	switch {
@@ -202,7 +202,7 @@ func pageMailAccounts(sc *db.ServerConn, model *mailModel) propPage {
 			}
 			// A Basic credential is a server credential: ALTER ANY
 			// CREDENTIAL, which CONTROL SERVER implies and msdb db_owner
-			// lacks (W8, Msg 15247). Asked here, for these fields alone.
+			// lacks (Msg 15247). Asked here, for these fields alone.
 			credsAllowed := gate.RightsAllow(sc.Capabilities(), func(name string) *gosmo.DatabaseCapabilities {
 				return sc.DatabaseCapabilities(ctx, name)
 			}, "", "", "", gate.AlterAnyCredential)
@@ -253,7 +253,7 @@ func pageMailAccounts(sc *db.ServerConn, model *mailModel) propPage {
 						return "", true
 					}
 					// The server removes it from every profile without a
-					// word (W8), so this page says it instead.
+					// word, so this page says it instead.
 					return e.orig.name + " is deleted on Apply, and leaves every profile that uses it.", true
 				},
 				Dirty: edits.Dirty,
@@ -267,7 +267,12 @@ func pageMailAccounts(sc *db.ServerConn, model *mailModel) propPage {
 				// selection move as well.
 				Changed: publish,
 			})
-			d.authRow.SetOnChange(func(i int) { d.credFieldsFor(list.Current() != nil, gosmo.MailAuthentication(i)) })
+			preview := func() { previewEdit(list.Current(), list.Commit, list.Redraw) }
+			onDetailEdit(d.gridRows, preview)
+			d.authRow.SetOnChange(func(i int) {
+				d.credFieldsFor(list.Current() != nil, gosmo.MailAuthentication(i))
+				preview()
+			})
 			// A new account's name is what the Profiles page lists it by, so
 			// a rename of one is published as typed. An existing account is
 			// listed there by its stored name until Apply.
@@ -276,7 +281,9 @@ func pageMailAccounts(sc *db.ServerConn, model *mailModel) propPage {
 					list.Commit()
 					list.Redraw()
 					publish()
+					return
 				}
+				preview()
 			})
 
 			rows := []propsheet.Row{
@@ -300,8 +307,10 @@ func pageMailAccounts(sc *db.ServerConn, model *mailModel) propPage {
 // mailAccountDetail is the Accounts page's selected account: its rows, and
 // what moves an edit into them and back.
 type mailAccountDetail struct {
-	nameRow       *propsheet.TextRow
-	authRow       *propsheet.RadioRow
+	nameRow *propsheet.TextRow
+	authRow *propsheet.RadioRow
+	// gridRows are the other rows with a column in the grid.
+	gridRows      []propsheet.Row
 	rows          []propsheet.Row
 	show          func(*mailAccountEdit)
 	commit        func(*mailAccountEdit)
@@ -382,8 +391,9 @@ func newMailAccountDetail(credsAllowed bool) *mailAccountDetail {
 		credFieldsFor(true, v.auth)
 	}
 	return &mailAccountDetail{
-		nameRow: nameRow,
-		authRow: authRow,
+		nameRow:  nameRow,
+		authRow:  authRow,
+		gridRows: []propsheet.Row{emailRow, serverRow, portRow, sslRow},
 		rows: []propsheet.Row{
 			propsheet.Section("Selected account"),
 			nameRow, descRow,
@@ -402,7 +412,7 @@ func newMailAccountDetail(credsAllowed bool) *mailAccountDetail {
 // mailAccountsApply plans the Accounts page's creates, drops and alters.
 func mailAccountsApply(sc *db.ServerConn, edits *propsheet.PendingEdits[*mailAccountEdit], credsAllowed bool) propApply {
 	return func(ctx context.Context) error {
-		plan, err := mailPlanFrom(ctx)
+		plan, err := planFrom(ctx)
 		if err != nil {
 			return err
 		}

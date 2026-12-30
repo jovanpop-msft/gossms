@@ -17,7 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/radix29/gossms/internal/fileutil"
+	"github.com/radix29/gokit/fileutil"
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gossms/internal/version"
 )
 
@@ -117,11 +118,7 @@ func (c Connection) NeedsPassword() bool {
 
 // AllAuthMethods returns all auth methods in display order.
 func AllAuthMethods() []AuthMethod {
-	out := make([]AuthMethod, len(authMethods))
-	for i, info := range authMethods {
-		out[i] = info.method
-	}
-	return out
+	return slicex.Map(authMethods, func(info authMethodInfo) AuthMethod { return info.method })
 }
 
 // IconStyle selects the Object Explorer icon glyph set; the zero value is the default.
@@ -153,7 +150,7 @@ func AllIconStyles() []IconStyle {
 	return []IconStyle{IconStyleEmoji, IconStyleSymbols, IconStylePortable, IconStyleNone}
 }
 
-// ColorTheme selects the UI palette; the zero value is the default.
+// ColorTheme selects the UI palette. Keep the saved values stable.
 type ColorTheme int
 
 const (
@@ -162,6 +159,10 @@ const (
 	// ThemeMCRetro keeps the original "Midnight Commander" theme's saved value.
 	ThemeMCRetro
 	ThemeMC
+	// ThemeClassic is SSMS 2012/2014's look (the Visual Studio 2010 shell).
+	ThemeClassic
+	// ThemeNorton is Norton Commander 5's colour mode.
+	ThemeNorton
 )
 
 // ColorThemeName returns the Options dialog label for t.
@@ -169,17 +170,77 @@ func ColorThemeName(t ColorTheme) string {
 	switch t {
 	case ThemeLight:
 		return "Light"
+	case ThemeClassic:
+		return "Classic"
 	case ThemeMC:
-		return "mc"
+		return "Midnight"
 	case ThemeMCRetro:
-		return "mc - retro"
+		return "Midnight Blue"
+	case ThemeNorton:
+		return "Norton"
 	}
 	return "Dark"
 }
 
 // AllColorThemes returns the color themes in Options-dialog order.
 func AllColorThemes() []ColorTheme {
-	return []ColorTheme{ThemeDark, ThemeLight, ThemeMC, ThemeMCRetro}
+	return []ColorTheme{ThemeDark, ThemeLight, ThemeClassic, ThemeMC, ThemeMCRetro, ThemeNorton}
+}
+
+// TreeStyle is how Object Explorer draws its hierarchy.
+type TreeStyle int
+
+const (
+	// TreeStylePlus draws "[+]"/"[-]" expanders indented by depth.
+	TreeStylePlus TreeStyle = iota + 1
+	// TreeStyleLines draws mc-style connected branches ("├", "└").
+	TreeStyleLines
+)
+
+// TreeStyleName returns the Options dialog label for s.
+func TreeStyleName(s TreeStyle) string {
+	if s == TreeStyleLines {
+		return "lines"
+	}
+	return "[+]"
+}
+
+// AllTreeStyles returns the tree styles in Options-dialog order.
+func AllTreeStyles() []TreeStyle {
+	return []TreeStyle{TreeStylePlus, TreeStyleLines}
+}
+
+// DefaultTreeStyle is t's tree style when none is saved for it: lines for the
+// mc themes and Norton (NC's tree panel), [+] for the rest.
+func DefaultTreeStyle(t ColorTheme) TreeStyle {
+	if t == ThemeMC || t == ThemeMCRetro || t == ThemeNorton {
+		return TreeStyleLines
+	}
+	return TreeStylePlus
+}
+
+// TreeStyleFor returns the tree style saved for theme t, or its default.
+func (c *Config) TreeStyleFor(t ColorTheme) TreeStyle {
+	if s, ok := c.TreeStyles[t]; ok && (s == TreeStylePlus || s == TreeStyleLines) {
+		return s
+	}
+	return DefaultTreeStyle(t)
+}
+
+// SetTreeStyle saves s as theme t's tree style. Its default is stored as no
+// entry, so a theme left on its default follows a later change of default.
+func (c *Config) SetTreeStyle(t ColorTheme, s TreeStyle) {
+	if s == DefaultTreeStyle(t) {
+		delete(c.TreeStyles, t)
+		if len(c.TreeStyles) == 0 {
+			c.TreeStyles = nil
+		}
+		return
+	}
+	if c.TreeStyles == nil {
+		c.TreeStyles = make(map[ColorTheme]TreeStyle)
+	}
+	c.TreeStyles[t] = s
 }
 
 // Connection is one saved server connection. Password is plaintext in memory;
@@ -279,10 +340,18 @@ func (c Connection) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON reads "encrypt_mode"; without it, the boolean "encrypt" maps
 // true to Mandatory, false or absent to Optional.
+//
+// A wrongly typed field (*json.UnmarshalTypeError) leaves that field zero and
+// the rest decoded: c is assigned before the error is returned, and
+// encoding/json carries on with the next connection. Returning early would
+// blank the whole entry, name included.
 func (c *Connection) UnmarshalJSON(data []byte) error {
 	var w connectionWire
-	if err := json.Unmarshal(data, &w); err != nil {
-		return err
+	err := json.Unmarshal(data, &w)
+	if err != nil {
+		if _, ok := errors.AsType[*json.UnmarshalTypeError](err); !ok {
+			return err
+		}
 	}
 	*c = Connection(w.connectionFields)
 	if c.Encrypt == "" {
@@ -291,15 +360,13 @@ func (c *Connection) UnmarshalJSON(data []byte) error {
 			c.Encrypt = EncryptMandatory
 		}
 	}
-	return nil
+	return err
 }
 
 // ConnectionName builds "server,port,database,user", the prefix of a saved
 // connection's generated name. Port 0 is spelled 1433, as dialled.
 func ConnectionName(server string, port int, database, user string) string {
-	if port == 0 {
-		port = 1433
-	}
+	port = cmp.Or(port, 1433)
 	return server + "," + strconv.Itoa(port) + "," + database + "," + user
 }
 
@@ -355,16 +422,30 @@ func (c *Connection) DisplayName() string {
 type Config struct {
 	// Connections is read freely but changed only through AddOrUpdate and
 	// RemoveConnection: Save replays the recorded operations, not this slice.
-	Connections   []Connection `json:"connections"`
-	IconStyle     IconStyle    `json:"icon_style"`
-	Theme         ColorTheme   `json:"theme"`
-	MaxCellLength int          `json:"max_cell_length"`
+	Connections []Connection `json:"connections"`
+	IconStyle   IconStyle    `json:"icon_style"`
+	Theme       ColorTheme   `json:"theme"`
+	// TreeStyles is Object Explorer's tree style per color theme; a theme with
+	// no entry uses DefaultTreeStyle. Read it through TreeStyleFor.
+	TreeStyles    map[ColorTheme]TreeStyle `json:"tree_styles,omitempty"`
+	MaxCellLength int                      `json:"max_cell_length"`
 	// MaxTextColumnLength is how many characters Results to Text shows per
 	// column. Zero or negative means DefaultMaxTextColumnLength.
 	MaxTextColumnLength int `json:"max_text_column_length"`
 	// IntelliSenseDisabled turns off editor autocomplete. Inverted so the zero
 	// value keeps it on.
 	IntelliSenseDisabled bool `json:"intellisense_disabled"`
+	// MarkUnknownTables underlines table names the IntelliSense cache does not
+	// hold. Off by default: a stale cache marks names that exist.
+	MarkUnknownTables bool `json:"mark_unknown_tables,omitempty"`
+	// ConfirmDestructive asks before a query window runs a script with an UPDATE
+	// or DELETE of a whole table, a TRUNCATE TABLE, DROP TABLE or DROP DATABASE.
+	// Off by default.
+	ConfirmDestructive bool `json:"confirm_destructive,omitempty"`
+	// BuiltInFileDialog makes prompts for a local file or folder use goSSMS's own
+	// File dialog even where the desktop's file window could be shown. Off by
+	// default.
+	BuiltInFileDialog bool `json:"builtin_file_dialog,omitempty"`
 	// IndentWidth is the query editor's indent in spaces. Zero or outside
 	// 1..MaxIndentWidth means DefaultIndentWidth.
 	IndentWidth int `json:"indent_width"`
@@ -372,6 +453,9 @@ type Config struct {
 	// unknown means the first registered style (format.StyleByID owns the
 	// fallback; config does not import format).
 	SQLFormatStyle string `json:"sql_format_style,omitempty"`
+	// SQLScriptFolder is the starting directory for opening and saving new
+	// queries. Empty keeps the process working directory.
+	SQLScriptFolder string `json:"sql_script_folder,omitempty"`
 	// XEventStoreCapacity is how many events an Extended Events viewer holds
 	// before dropping the oldest. Outside Min..MaxXEventStoreCapacity means
 	// DefaultXEventStoreCapacity.
@@ -381,9 +465,15 @@ type Config struct {
 	// included (query.WithMaxRows). Zero means unlimited; Load turns negatives
 	// into zero.
 	MaxFetchRows int `json:"max_fetch_rows"`
-	// ExportKeepFormulas turns off Results To File's and Export Results'
-	// formula neutralization (export.RecordWriter.NeutralizeFormulas) for CSV
-	// and TSV. Inverted so the zero value keeps the protection on.
+	// AutoReconnect makes a query window that finds its session lost, after a
+	// run or the Query menu's Commit/Rollback, dial a new session at once, in
+	// the database it was in. Nothing is run again, and Messages (or the alert)
+	// says the old session's state is gone; close and quit never redial. Off by
+	// default: Query > Reconnect.
+	AutoReconnect bool `json:"auto_reconnect,omitempty"`
+	// ExportKeepFormulas turns off Results To File's, Export Results' and the
+	// XEvent viewer's CSV export's formula neutralization
+	// (export.RecordWriter.NeutralizeFormulas) for CSV and TSV. Inverted so the zero value keeps the protection on.
 	ExportKeepFormulas bool `json:"export_keep_formulas,omitempty"`
 	// PictureASCII renders pictures in result cells as ASCII art instead of
 	// block sextants (U+1FB00), for a terminal font that lacks those glyphs.
@@ -532,63 +622,15 @@ func RecoveredDir() (string, error) {
 // MaxLogSize is the size past which OpenLogFile starts a fresh log.
 const MaxLogSize = 5 << 20
 
-// OpenLogFile opens the log for appending, first moving a file past MaxLogSize
-// to gossms.log.1 (one generation). Rotation happens only at startup, so a
-// session never loses its own lines.
-//
-// The file is 0600 (it records server names, logins and errors). OpenFile's
-// mode applies only at create, so a log (or its .1) left 0644 by an older
-// build is narrowed here. On Windows Chmod only toggles read-only, which the
-// owner bits preserve.
-//
-// Rotating and narrowing are best effort, but not silent: each failure is
-// written to the opened log itself, so a log still 0644, or one growing past
-// MaxLogSize because .1 can't be replaced, leaves a trace for whoever reads it.
+// OpenLogFile opens the log for appending (fileutil.OpenLog): owner-only,
+// with a file past MaxLogSize first moved to gossms.log.1. Rotation happens only
+// at startup, so a session never loses its own lines.
 func OpenLogFile() (*os.File, error) {
 	path, err := LogFilePath()
 	if err != nil {
 		return nil, err
 	}
-	var warnings []error
-	if err := rotateLog(path, MaxLogSize); err != nil {
-		warnings = append(warnings, err)
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if fi, err := f.Stat(); err == nil && fi.Mode().Perm()&^0o600 != 0 {
-		if err := f.Chmod(fi.Mode().Perm() & 0o600); err != nil {
-			warnings = append(warnings, fmt.Errorf("narrowing %s to owner-only: %w", path, err))
-		}
-	}
-	// Regular files only: a directory narrowed to 0600 loses its search bit.
-	if fi, err := os.Stat(path + ".1"); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&^0o600 != 0 {
-		if err := os.Chmod(path+".1", fi.Mode().Perm()&0o600); err != nil {
-			warnings = append(warnings, fmt.Errorf("narrowing %s.1 to owner-only: %w", path, err))
-		}
-	}
-	// Same flags as the standard logger main points at f next, so the lines
-	// read like every other one in the file.
-	w := log.New(f, "", log.LstdFlags)
-	for _, err := range warnings {
-		w.Printf("log: %v", err)
-	}
-	return f, nil
-}
-
-// rotateLog renames path to path+".1" when larger than limit. A failed rename
-// (e.g. the file held open on Windows) is returned for OpenLogFile to record;
-// the log just keeps appending.
-func rotateLog(path string, limit int64) error {
-	fi, err := os.Stat(path)
-	if err != nil || fi.Size() <= limit {
-		return nil
-	}
-	if err := fileutil.Rename(path, path+".1"); err != nil {
-		return fmt.Errorf("rotating a %d-byte log: %w", fi.Size(), err)
-	}
-	return nil
+	return fileutil.OpenLog(path, MaxLogSize)
 }
 
 // Load reads the config, returning an empty one if there is no file. Passwords
@@ -603,7 +645,7 @@ func Load() *Config {
 	// on a later save, which a read-only session never makes.
 	fileutil.RemoveStaleTemps(path)
 	fileutil.RemoveStaleTemps(filepath.Join(filepath.Dir(path), keyFileName))
-	data, err := os.ReadFile(path)
+	data, err := fileutil.ReadFile(path)
 	if err != nil {
 		cfg := defaultConfig()
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -618,7 +660,7 @@ func Load() *Config {
 	if err != nil {
 		// Not marked unreadable: Save re-reads the file, refusing while it is
 		// corrupt and uncopied, saving once repaired.
-		log.Printf("config: %v; starting with no saved settings and not saving over it", err)
+		log.Printf("config: %v; not saving over it", err)
 	}
 	cfg.base = cfg.settingsSnapshot()
 
@@ -648,6 +690,7 @@ func defaultConfig() *Config {
 	cfg.MaxTextColumnLength = DefaultMaxTextColumnLength
 	cfg.IndentWidth = DefaultIndentWidth
 	cfg.XEventStoreCapacity = DefaultXEventStoreCapacity
+	cfg.Theme = ThemeClassic
 	return cfg
 }
 
@@ -658,15 +701,20 @@ var keepCorrupt = fileutil.KeepCorrupt
 // parseConfig decodes config.json's bytes, settings clamped, passwords still
 // sealed.
 //
-// Unparseable bytes are kept aside by fileutil.KeepCorrupt before the config
-// starts empty. The error is non-nil only when that copy failed: the bytes then
-// exist nowhere else, and the caller must not write over path.
+// Bytes that don't decode cleanly are kept aside by fileutil.KeepCorrupt: the
+// config then starts empty (unparseable) or with the bad values defaulted (a
+// wrongly typed field, see decodeConfig), and the next Save rewrites the file
+// without the original bytes. The error is non-nil only when that copy failed:
+// the bytes then exist nowhere else, and the caller must not write over path.
 func parseConfig(path string, data []byte) (*Config, error) {
 	cfg, err := decodeConfig(data)
 	var keepErr error
 	if err != nil {
 		if kept, kerr := keepCorrupt(path, data, time.Now()); kerr != nil {
 			keepErr = fmt.Errorf("%s did not parse (%v) and could not be kept aside: %w", path, err, kerr)
+		} else if isTypeError(err) {
+			log.Printf("config: %s has a wrongly typed value (%v); using the default "+
+				"for it, the rest loaded; original kept as %s", path, err, kept)
 		} else {
 			log.Printf("config: %s did not parse (%v); kept as %s", path, err, kept)
 		}
@@ -674,13 +722,26 @@ func parseConfig(path string, data []byte) (*Config, error) {
 	return cfg, keepErr
 }
 
-// decodeConfig is parseConfig without the corrupt-file copy: bytes that do
-// not parse give an empty, clamped Config and the error.
+// isTypeError reports whether a config decode error is only a wrongly typed
+// value: encoding/json then skips that value and decodes everything else.
+func isTypeError(err error) bool {
+	_, ok := errors.AsType[*json.UnmarshalTypeError](err)
+	return ok
+}
+
+// decodeConfig is parseConfig without the corrupt-file copy, returning the
+// decode error. Bytes that do not parse give an empty, clamped Config.
+//
+// A wrongly typed value (an older or newer build, a hand edit) is not a parse
+// failure: encoding/json zeroes just that value and decodes the rest, and the
+// partial Config is kept, its settings clamped below. Discarding it made one
+// bad setting hide every saved connection, and the next Save wrote the file
+// back without them.
 func decodeConfig(data []byte) (*Config, error) {
-	cfg := new(Config)
+	cfg := defaultConfig()
 	err := json.Unmarshal(data, cfg)
-	if err != nil {
-		cfg = new(Config)
+	if err != nil && !isTypeError(err) {
+		cfg = defaultConfig()
 	}
 	if cfg.MaxCellLength <= 0 {
 		cfg.MaxCellLength = DefaultMaxCellLength
@@ -803,9 +864,33 @@ func mergeSettings(cur, base, dst *Config) {
 		if f := t.Field(i); !f.IsExported() || f.Name == "Connections" {
 			continue
 		}
-		if !reflect.DeepEqual(cv.Field(i).Interface(), bv.Field(i).Interface()) {
-			dv.Field(i).Set(cv.Field(i))
+		c, b, d := cv.Field(i), bv.Field(i), dv.Field(i)
+		if reflect.DeepEqual(c.Interface(), b.Interface()) {
+			continue
 		}
+		if c.Kind() != reflect.Map {
+			d.Set(deepCopy(c))
+			continue
+		}
+		// Named settings merge per entry: only our edits and deletions win,
+		// not an unrelated entry still present in our stale snapshot.
+		merged := deepCopy(d)
+		for _, key := range b.MapKeys() {
+			if !c.MapIndex(key).IsValid() {
+				merged.SetMapIndex(key, reflect.Value{})
+			}
+		}
+		for _, key := range c.MapKeys() {
+			value, before := c.MapIndex(key), b.MapIndex(key)
+			if before.IsValid() && reflect.DeepEqual(value.Interface(), before.Interface()) {
+				continue
+			}
+			if merged.IsNil() {
+				merged = reflect.MakeMap(c.Type())
+			}
+			merged.SetMapIndex(key, deepCopy(value))
+		}
+		d.Set(merged)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/dialogs"
+	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/widgets"
 )
 
@@ -23,33 +24,26 @@ const (
 	restoreModeProgress
 )
 
-// File-relocation modes, in the order the Files view's radio lists them.
-// relocation maps each onto gosmo.RelocationMode, which owns the rules.
-const (
-	// relocAuto relocates every file to the server's default data/log folders, but
-	// only when the target name differs from the backup's: restoring a copy next to
-	// the original would otherwise have the two databases fighting over the same
-	// physical files. The dialog's default.
-	relocAuto = iota
-	// relocOriginal restores every file to the path recorded in the backup.
-	relocOriginal
-	// relocFolder relocates every file into the folders named in the Files view,
-	// whether or not the database is being renamed.
-	relocFolder
-)
+func restoreSourceLabel(history bool) string {
+	if history {
+		return "Backup History"
+	}
+	return "Backup File"
+}
 
-// Recovery Options radio entries, in the order it lists them; recoveryStates maps
-// each onto gosmo's recovery state.
-const (
-	recoverOnline = iota
-	recoverNoRecovery
-	recoverStandby
-)
+func restoreRecoveryLabel(recovery gosmo.RestoreRecovery) string {
+	return "WITH " + string(recovery)
+}
 
-var recoveryStates = []gosmo.RestoreRecovery{
-	recoverOnline:     gosmo.RestoreWithRecovery,
-	recoverNoRecovery: gosmo.RestoreWithNoRecovery,
-	recoverStandby:    gosmo.RestoreWithStandBy,
+func restoreRelocationLabel(mode gosmo.RelocationMode) string {
+	switch mode {
+	case gosmo.RelocateNone:
+		return "Keep the locations recorded in the backup"
+	case gosmo.RelocateToFolders:
+		return "Relocate all files to the folders below"
+	default:
+		return "Relocate to the default folders when renaming the database"
+	}
 }
 
 const (
@@ -66,16 +60,6 @@ const maxHistorySets = 10
 // thing clipped.
 const histSetWidth = 53
 
-// Button rows. The form's labels are kept short deliberately: five buttons at
-// "Analyze Backup" width don't fit inside restoreDialogW. The inspect row has room
-// to spell "File Locations" out but says "Files" like the form, because both open
-// the same view and two names read as two destinations.
-var (
-	restoreFormButtons    = []string{"Analyze", "Files", "Script", "Start Restore", "Cancel"}
-	restoreInspectButtons = []string{"Files", "Restore", "Back"}
-	restoreFilesButtons   = []string{"Restore", "Back"}
-)
-
 // RestoreDialog is the Restore Database dialog (Object Explorer, database node and
 // Databases folder). The source is either a backup file path or an entry picked
 // from msdb backup history; the restore runs as a background Task (tasks.go), so
@@ -86,22 +70,26 @@ var (
 // "<target>_<logical name>" name, so restoring a copy next to the original works
 // without the two databases fighting over the same files.
 type RestoreDialog struct {
-	dialogs.ModalDialog
+	*propsheet.FormDialog
 	app *App
 	sc  *db.ServerConn
 
 	mode int
 
-	rbSource   *widgets.RadioBox
-	fFile      *widgets.InputField
-	btnBrowse  *widgets.Button
-	ddHistDB   *widgets.DropDown
-	ddHistSet  *widgets.DropDown
-	fTarget    *widgets.InputField
-	rbRecovery *widgets.RadioBox
-	cbReplace  *widgets.CheckBox
-	cbVerify   *widgets.CheckBox
-	cbClose    *widgets.CheckBox
+	rbSource        *widgets.RadioBox
+	sourceChoice    *widgets.RadioBoxBinding[bool]
+	fFile           *widgets.InputField
+	btnBrowse       *widgets.Button
+	ddHistDB        *widgets.DropDown
+	ddHistSet       *widgets.DropDown
+	historyDBChoice *widgets.DropDownBinding[string]
+	historyChoice   *widgets.DropDownBinding[*gosmo.BackupInfo]
+	fTarget         *widgets.InputField
+	rbRecovery      *widgets.RadioBox
+	recoveryChoice  *widgets.RadioBoxBinding[gosmo.RestoreRecovery]
+	cbReplace       *widgets.CheckBox
+	cbVerify        *widgets.CheckBox
+	cbClose         *widgets.CheckBox
 	// cbTail backs up the tail of the log before a plan's restore, in the form
 	// only while the plan entry is picked (planPicked).
 	cbTail *widgets.CheckBox
@@ -111,22 +99,21 @@ type RestoreDialog struct {
 	fStopAt  *widgets.InputField
 
 	// Files view (restoreModeFiles): where the restored database's files land, and
-	// the folders relocFolder puts them in.
-	rbReloc   *widgets.RadioBox
-	fDataDir  *widgets.InputField
-	fLogDir   *widgets.InputField
-	btnDefLoc *widgets.Button
+	// the folders the custom-location option puts them in.
+	rbReloc          *widgets.RadioBox
+	relocationChoice *widgets.RadioBoxBinding[gosmo.RelocationMode]
+	fDataDir         *widgets.InputField
+	fLogDir          *widgets.InputField
+	btnDefLoc        *widgets.Button
 	// filesFocus is the Files view's focusIdx, over filesFocusable.
 	filesFocus int
 
-	// focusIdx == len(focusable) is the form's button row, the stop after the
-	// last field (dialogs.RingStep, ButtonRowKey), and filesFocus ==
-	// len(filesFocusable()) the Files view's; the view's fields are blurred
-	// while it holds focus. btnFocus is the button the row would press: the
-	// first while focus is in a field, so Enter from one presses it.
-	focusIdx  int
-	focusable []focusable
-	btnFocus  int
+	formFile     propsheet.Row
+	formHistory  []propsheet.Row
+	formTarget   propsheet.Row
+	formRecovery [2]propsheet.Row
+	formStandby  propsheet.Row
+	formStopAt   propsheet.Row
 
 	status    string
 	statusErr bool
@@ -134,15 +121,11 @@ type RestoreDialog struct {
 	// replace as the form changes; any other message stays until the next one.
 	statusResting bool
 
-	// Label rows computed by layoutForm, read by Draw.
-	sourceLabelY int
-	targetLabelY int
-
 	// Source-change detection (syncSourceState): prevSource tracks the Restore From
 	// radio, prevHistDB the history-database dropdown.
-	prevSource   int
+	prevSource   bool
 	prevHistDB   string
-	prevRecovery int
+	prevRecovery gosmo.RestoreRecovery
 	prevPlan     bool
 
 	// lastAutoTarget mirrors BackupDialog.lastAutoDest: the target name the dialog
@@ -153,16 +136,10 @@ type RestoreDialog struct {
 	lastAutoStandby string
 
 	// histLoaded records that the history-database list fetch has been kicked off for
-	// this show(); history holds the selected database's backup sets, in the Backup
-	// Set dropdown's order.
+	// this show(). historyChoice holds the offered records; a present nil is a plan.
 	histLoaded bool
-	history    []*gosmo.BackupInfo
-	// allHistory is the selected database's restorable history uncapped, what a
-	// plan is previewed from; planOffered puts the plan entry (planEntryLabel)
-	// first in the Backup Set dropdown, ahead of history, when it holds a full
-	// backup to start one.
-	allHistory  []*gosmo.BackupInfo
-	planOffered bool
+	// allHistory is the selected database's uncapped restorable plan history.
+	allHistory []*gosmo.BackupInfo
 
 	// One latest per kind of load, so a newer load supersedes and cancels only its own
 	// kind: a single shared token let a history load started during "Checking target
@@ -200,17 +177,21 @@ type RestoreDialog struct {
 	// RESTORE without WITH FILE = n always takes the first, so leaving this at 0 would
 	// restore the full backup whichever set the user was looking at.
 	headerIdx int
-
-	// task is the running (or finished) restore the progress view renders.
-	task       *Task
-	taskTarget string
-	taskSource string
 }
 
 // NewRestoreDialog creates the dialog. Widgets are built per show().
 func NewRestoreDialog(app *App) *RestoreDialog {
-	d := &RestoreDialog{app: app}
-	d.InitModal("Restore Database", restoreDialogW, restoreDialogH)
+	d := &RestoreDialog{
+		app: app,
+		FormDialog: propsheet.NewFormDialog("Restore Database", restoreDialogW, restoreDialogH,
+			propsheet.NewForm(), nil),
+	}
+	d.StatusRows = 2
+	d.StatusFrame = func() widgets.StateFrame { return backupRestoreStatus(d.status, d.statusErr) }
+	d.OnCancel = d.Hide
+	d.SetContainer(true)
+	d.FieldGesture = &d.drag
+	d.setModeButtons()
 	return d
 }
 
@@ -218,11 +199,10 @@ func NewRestoreDialog(app *App) *RestoreDialog {
 func (d *RestoreDialog) show(sc *db.ServerConn, dbName string) {
 	d.sc = sc
 	d.mode = restoreModeForm
-	d.btnFocus = 0
-	d.task = nil
+	d.setModeButtons()
 	d.headers, d.files, d.inspectDevs = nil, nil, nil
 	d.headerIdx = 0
-	d.history, d.allHistory, d.planOffered = nil, nil, false
+	d.allHistory = nil
 	d.histLoaded = false
 	d.abandonLoads()
 	d.SetTitle("Restore Database")
@@ -231,18 +211,23 @@ func (d *RestoreDialog) show(sc *db.ServerConn, dbName string) {
 	// they exist.
 	d.setStatusMsg("Ready", false)
 
-	d.rbSource = widgets.NewRadioBox("Restore From:", []string{"Backup File", "Backup History"})
+	d.rbSource = widgets.NewRadioBox("Restore From:", nil)
+	d.sourceChoice = widgets.BindRadioBox(d.rbSource, []bool{false, true}, restoreSourceLabel)
 	d.btnBrowse = widgets.NewButton("Browse", d.browseFile)
-	d.fFile = widgets.NewInputField("", d.fileFieldWidth(), false)
+	d.fFile = widgets.NewInputField("", restoreDialogW, false)
 	var histItems []string
 	if dbName != "" {
 		histItems = []string{dbName}
 	}
-	d.ddHistDB = widgets.NewDropDown("Database:   ", histItems, 40)
+	d.ddHistDB = widgets.NewDropDown("Database:   ", nil, 40)
+	d.historyDBChoice = widgets.BindDropDown(d.ddHistDB, histItems, nil)
 	d.ddHistSet = widgets.NewDropDown("Backup Set: ", nil, histSetWidth)
+	d.historyChoice = widgets.BindDropDown(d.ddHistSet, nil, restoreHistoryLabel)
 	// As wide as the Backup File row above it: its field, the gap and Browse.
-	d.fTarget = widgets.NewInputField("", d.fileFieldWidth()+1+d.btnBrowse.Width(), false)
-	d.rbRecovery = widgets.NewRadioBox("Recovery Options:", []string{"WITH RECOVERY", "WITH NORECOVERY", "WITH STANDBY"})
+	d.fTarget = widgets.NewInputField("", restoreDialogW, false)
+	d.rbRecovery = widgets.NewRadioBox("Recovery Options:", nil)
+	d.recoveryChoice = widgets.BindRadioBox(d.rbRecovery,
+		[]gosmo.RestoreRecovery{gosmo.RestoreWithRecovery, gosmo.RestoreWithNoRecovery, gosmo.RestoreWithStandBy}, restoreRecoveryLabel)
 	d.cbReplace = widgets.NewCheckBox("Replace existing database (WITH REPLACE)")
 	d.cbVerify = widgets.NewCheckBox("Verify backup before restore")
 	d.cbVerify.SetChecked(true)
@@ -251,15 +236,13 @@ func (d *RestoreDialog) show(sc *db.ServerConn, dbName string) {
 	d.cbTail = widgets.NewCheckBox("Tail-log backup first")
 	d.fStandby = widgets.NewInputField("Standby file: ", standbyFieldWidth, false)
 	d.fStopAt = widgets.NewInputField("Point in time:", stopAtFieldWidth, false)
-	d.prevRecovery = recoverOnline
+	d.prevRecovery = gosmo.RestoreWithRecovery
 	d.prevPlan = false
 	d.lastAutoStandby = ""
 
-	d.rbReloc = widgets.NewRadioBox("File Locations:", []string{
-		"Relocate to the default folders when renaming the database",
-		"Keep the locations recorded in the backup",
-		"Relocate all files to the folders below",
-	})
+	d.rbReloc = widgets.NewRadioBox("File Locations:", nil)
+	d.relocationChoice = widgets.BindRadioBox(d.rbReloc,
+		[]gosmo.RelocationMode{gosmo.RelocateIfRenamed, gosmo.RelocateNone, gosmo.RelocateToFolders}, restoreRelocationLabel)
 	d.btnDefLoc = widgets.NewButton("Default Location", d.fillDefaultLocation)
 	d.fDataDir = widgets.NewInputField("Data folder:", d.dirFieldWidth(), false)
 	d.fLogDir = widgets.NewInputField("Log folder: ", d.dirFieldWidth(), false)
@@ -270,19 +253,18 @@ func (d *RestoreDialog) show(sc *db.ServerConn, dbName string) {
 	d.fillDefaultLocation()
 	d.loadDefaultPaths()
 
-	d.prevSource = 0
+	d.prevSource = false
 	d.prevHistDB = d.ddHistDB.Value()
 	d.lastAutoTarget = dbName
 	d.fTarget.SetValue(dbName)
 
 	d.applyDeviceRules()
 
-	d.rebuildFocusable()
-	d.ModalDialog.Show()
+	d.buildForm()
+	d.FormDialog.Show()
 	// A latch must not survive into the next showing: a dialog dismissed mid-drag
 	// would reopen still routing every click to that field.
 	d.drag.Clear()
-	d.setFocus(0)
 }
 
 // Hide closes the dialog and abandons every load still out, so none keeps holding
@@ -290,19 +272,13 @@ func (d *RestoreDialog) show(sc *db.ServerConn, dbName string) {
 // a load, and carries on.
 func (d *RestoreDialog) Hide() {
 	d.abandonLoads()
-	d.ModalDialog.Hide()
+	d.FormDialog.Hide()
 }
 
 func (d *RestoreDialog) abandonLoads() {
 	for _, l := range []*latest{&d.dbListRun, &d.historyRun, &d.infoRun, &d.fileRun, &d.checkRun, &d.scriptRun, &d.defPaths} {
 		l.Abandon()
 	}
-}
-
-// fileFieldWidth computes the backup-file input's content width so the input box
-// plus the Browse button fill the dialog's inner width.
-func (d *RestoreDialog) fileFieldWidth() int {
-	return restoreDialogW - 2 /*border*/ - 2 /*margins*/ - 2 /*brackets*/ - 1 /*gap*/ - d.btnBrowse.Width()
 }
 
 // Content widths of the standby-file and point-in-time inputs. The standby file
@@ -313,64 +289,68 @@ const (
 	stopAtFieldWidth  = 19
 )
 
-// rebuildFocusable assembles the Tab cycle for the current source mode (the file
-// input + Browse button, or the two history dropdowns) and recovery option (the
-// standby file only for WITH STANDBY). Focus on the button row stays there: its
-// index moves with the cycle's length.
-func (d *RestoreDialog) rebuildFocusable() {
-	onButtons := d.focusable != nil && d.onButtons()
-	if d.rbSource.Selected() == 0 {
-		d.focusable = []focusable{d.rbSource, d.fFile, d.btnBrowse, d.fTarget}
+func (d *RestoreDialog) buildForm() {
+	d.formFile = propsheet.Columns(
+		propsheet.FormColumn{MinWidth: 20, Rows: []propsheet.Row{propsheet.NewFieldRow(d.fFile)}},
+		propsheet.FormColumn{Width: d.btnBrowse.Width(), Rows: []propsheet.Row{propsheet.NewFieldRow(d.btnBrowse)}},
+	)
+	d.formHistory = []propsheet.Row{propsheet.NewFieldRow(d.ddHistDB), propsheet.NewFieldRow(d.ddHistSet)}
+	d.formTarget = propsheet.NewFieldRow(d.fTarget)
+	for plan := range d.formRecovery {
+		checks := []propsheet.Row{
+			propsheet.Note(""), propsheet.NewFieldRow(d.cbReplace),
+			propsheet.NewFieldRow(d.cbVerify), propsheet.NewFieldRow(d.cbClose),
+		}
+		if plan == 1 {
+			checks = append(checks, propsheet.NewFieldRow(d.cbTail))
+		}
+		d.formRecovery[plan] = propsheet.Columns(
+			propsheet.FormColumn{Width: 21, Rows: []propsheet.Row{propsheet.NewFieldRow(d.rbRecovery)}},
+			propsheet.FormColumn{MinWidth: 30, Rows: checks},
+		)
+	}
+	d.formStandby = propsheet.NewFieldRow(d.fStandby)
+	d.formStopAt = propsheet.Columns(
+		propsheet.FormColumn{Width: d.fStopAt.Bounds().W, Rows: []propsheet.Row{propsheet.NewFieldRow(d.fStopAt)}},
+		propsheet.FormColumn{MinWidth: 12, Rows: []propsheet.Row{propsheet.Note(stopAtHint)}},
+	)
+	d.setFormRows()
+}
+
+func (d *RestoreDialog) setFormRows() {
+	rows := []propsheet.Row{propsheet.NewFieldRow(d.rbSource), propsheet.Note("")}
+	if !d.fromHistory() {
+		rows = append(rows, propsheet.Note("Backup File:"), d.formFile)
 	} else {
-		d.focusable = []focusable{d.rbSource, d.ddHistDB, d.ddHistSet, d.fTarget}
+		rows = append(rows, d.formHistory...)
 	}
-	d.focusable = append(d.focusable, d.rbRecovery, d.cbReplace, d.cbVerify, d.cbClose)
+	rows = append(rows, propsheet.Note(""), propsheet.Note("Target Database:"), d.formTarget, propsheet.Note(""))
+	plan := 0
 	if d.planPicked() {
-		d.focusable = append(d.focusable, d.cbTail)
+		plan = 1
 	}
-	if d.rbRecovery.Selected() == recoverStandby {
-		d.focusable = append(d.focusable, d.fStandby)
+	rows = append(rows, d.formRecovery[plan])
+	if plan == 0 {
+		rows = append(rows, propsheet.Note(""))
 	}
-	d.focusable = append(d.focusable, d.fStopAt)
-	if onButtons || d.focusIdx > len(d.focusable) {
-		d.focusIdx = len(d.focusable)
+	if d.selectedRecovery() == gosmo.RestoreWithStandBy {
+		rows = append(rows, d.formStandby)
+	} else {
+		rows = append(rows, propsheet.Note(""))
 	}
+	d.Form.SetRows(append(rows, d.formStopAt)...)
 }
 
-// setFocus focuses the form's focusable[i], or its button row at
-// len(focusable). setFocus(d.focusIdx) re-applies focus after rebuildFocusable
-// swapped a widget, leaving it on the button row if it was there; see
-// BackupDialog.setFocus.
-func (d *RestoreDialog) setFocus(i int) {
-	d.focusIdx = dialogs.SetFocusIn(d.focusable, i, i)
+func (d *RestoreDialog) fromHistory() bool {
+	history, _ := d.sourceChoice.Selected()
+	return history
 }
 
-// onButtons reports whether the form's button row has focus.
-func (d *RestoreDialog) onButtons() bool { return d.focusIdx == len(d.focusable) }
-
-// focused is the form's focused field, or nil on its button row.
-func (d *RestoreDialog) focused() focusable {
-	if d.focusIdx < 0 || d.focusIdx >= len(d.focusable) {
-		return nil
+func (d *RestoreDialog) selectedRecovery() gosmo.RestoreRecovery {
+	if recovery, ok := d.recoveryChoice.Selected(); ok {
+		return recovery
 	}
-	return d.focusable[d.focusIdx]
-}
-
-// moveFocus steps the form's ring by dir, past a greyed control
-// (dialogs.RingStep). Leaving the button row resets it to Analyze, the button
-// Enter presses from a field.
-func (d *RestoreDialog) moveFocus(dir int) {
-	d.setFocus(dialogs.RingStep(d.focusable, d.focusIdx, dir))
-	if !d.onButtons() {
-		d.btnFocus = 0
-	}
-}
-
-// focusTo moves focus to w, if it's in the focusable list.
-func (d *RestoreDialog) focusTo(w focusable) {
-	if i := dialogs.IndexOfFocusable(d.focusable, w); i >= 0 {
-		d.setFocus(i)
-	}
+	return gosmo.RestoreWithRecovery
 }
 
 func (d *RestoreDialog) setStatusMsg(msg string, isErr bool) {
@@ -391,16 +371,15 @@ func (d *RestoreDialog) syncSourceState() {
 	if d.mode != restoreModeForm {
 		return
 	}
-	if src := d.rbSource.Selected(); src != d.prevSource {
+	if src := d.fromHistory(); src != d.prevSource {
 		d.prevSource = src
-		d.rebuildFocusable()
-		d.setFocus(d.focusIdx)
-		if src == 1 && !d.histLoaded {
+		d.setFormRows()
+		if src && !d.histLoaded {
 			d.histLoaded = true
 			d.loadHistoryDatabases()
 		}
 	}
-	if d.rbSource.Selected() == 1 {
+	if d.fromHistory() {
 		if dbName := d.ddHistDB.Value(); dbName != d.prevHistDB {
 			d.prevHistDB = dbName
 			d.loadHistory(dbName)
@@ -409,14 +388,12 @@ func (d *RestoreDialog) syncSourceState() {
 	}
 	if plan := d.planPicked(); plan != d.prevPlan {
 		d.prevPlan = plan
-		d.rebuildFocusable()
-		d.setFocus(d.focusIdx)
+		d.setFormRows()
 	}
-	if rec := d.rbRecovery.Selected(); rec != d.prevRecovery {
+	if rec := d.selectedRecovery(); rec != d.prevRecovery {
 		d.prevRecovery = rec
-		d.rebuildFocusable()
-		d.setFocus(d.focusIdx)
-		if rec == recoverStandby {
+		d.setFormRows()
+		if rec == gosmo.RestoreWithStandBy {
 			d.autoFillStandby()
 		}
 	}
@@ -476,15 +453,15 @@ func parseStopAt(s string) (*time.Time, error) {
 // that does not parse, before any read: it reports on the form, whichever view
 // Restore was pressed in, and focuses the field to fix.
 func (d *RestoreDialog) checkRecoveryFields() bool {
-	refuse := func(msg string, f focusable) bool {
+	refuse := func(msg string, f propsheet.Field) bool {
 		if d.mode != restoreModeForm {
 			d.backToForm()
 		}
 		d.setStatusMsg(msg, true)
-		d.focusTo(f)
+		d.FocusField(f)
 		return false
 	}
-	if d.rbRecovery.Selected() == recoverStandby && strings.TrimSpace(d.fStandby.Value()) == "" {
+	if d.selectedRecovery() == gosmo.RestoreWithStandBy && strings.TrimSpace(d.fStandby.Value()) == "" {
 		return refuse("WITH STANDBY needs a standby file.", d.fStandby)
 	}
 	if _, err := parseStopAt(d.fStopAt.Value()); err != nil {
@@ -525,7 +502,7 @@ func (d *RestoreDialog) selectedSetType() (gosmo.BackupSetType, bool) {
 	if h := d.selectedHeader(); h != nil && slices.Equal(d.inspectDevs, src.devices) {
 		return h.SetType, true
 	}
-	if d.rbSource.Selected() == 1 {
+	if d.fromHistory() {
 		if b := d.historyPick(); b != nil {
 			return b.SetType, true
 		}
@@ -580,66 +557,21 @@ func (d *RestoreDialog) browseFile() {
 	})
 }
 
-func (d *RestoreDialog) progressButtons() []string {
-	if d.task != nil && d.task.Done {
-		return []string{"Close"}
-	}
-	return []string{"Hide", "Cancel"}
-}
-
-func (d *RestoreDialog) doFormButton() {
-	switch d.btnFocus {
-	case 0:
-		d.analyze()
-	case 1:
-		d.showFileLocations()
-	case 2:
-		d.script()
-	case 3:
-		d.startRestore()
-	case 4:
-		d.Hide()
-	}
-}
-
-func (d *RestoreDialog) doInspectButton() {
-	switch d.btnFocus {
-	case 0:
-		d.showFileLocations()
-	case 1:
-		d.startRestore()
-	case 2:
-		d.backToForm()
-	}
-}
-
-func (d *RestoreDialog) doFilesButton() {
-	switch d.btnFocus {
-	case 0:
-		d.startRestore()
-	case 1:
-		d.backToForm()
-	}
-}
-
 // backToForm returns from the inspect or files view to the option form.
 func (d *RestoreDialog) backToForm() {
 	d.mode = restoreModeForm
-	d.btnFocus = 0
+	d.setModeButtons()
 	d.SetTitle("Restore Database")
 	// Into the field the form was left from, even if the view being left had focus on
 	// its buttons. A form left from its own button row comes back on its first
 	// field: the view was opened from there.
-	if d.onButtons() {
-		d.focusIdx = dialogs.RingStep(d.focusable, d.focusIdx, +1)
+	if d.ButtonsFocused() {
+		d.FocusForm(+1)
+	} else {
+		d.FocusField(d.Form.FocusedField())
 	}
-	d.setFocus(d.focusIdx)
 	// The inspect view's ←/→ may have picked a set of another type.
 	d.applyDeviceRules()
-}
-
-func (d *RestoreDialog) doProgressButton() {
-	runProgressButton(d.task, d.btnFocus, d.Hide)
 }
 
 // FocusClipboardTargetAt implements core.ClipboardFocuser: a right-click on a
@@ -648,10 +580,7 @@ func (d *RestoreDialog) doProgressButton() {
 func (d *RestoreDialog) FocusClipboardTargetAt(x, y int) bool {
 	switch d.mode {
 	case restoreModeForm:
-		if i := dialogs.ClipboardFieldAt(d.focusable, x, y); i >= 0 {
-			d.setFocus(i)
-			return true
-		}
+		return d.FormDialog.FocusClipboardTargetAt(x, y)
 	case restoreModeFiles:
 		if i := dialogs.ClipboardFieldAt(d.filesFocusable(), x, y); i >= 0 {
 			d.setFilesFocus(i)
@@ -667,7 +596,7 @@ func (d *RestoreDialog) FocusClipboardTargetAt(x, y int) bool {
 func (d *RestoreDialog) FocusedClipboardTarget() core.ClipboardTarget {
 	switch d.mode {
 	case restoreModeForm:
-		return dialogs.FocusedClipboardTarget(d.focusable, d.focusIdx)
+		return d.FormDialog.FocusedClipboardTarget()
 	case restoreModeFiles:
 		// The Files view's folder fields: without this arm Ctrl+C/V there did nothing.
 		return dialogs.FocusedClipboardTarget(d.filesFocusable(), d.filesFocus)

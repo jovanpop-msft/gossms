@@ -129,7 +129,7 @@ func gateResourceGovernorEdition(item controls.MenuItem, sc *db.ServerConn) cont
 // pre-2025 Standard refuse it, and the node there expands to a single row saying
 // so rather than to folders every read and write of would fail.
 //
-// From documentation only: no refusal was driven live (W1). No server info
+// From documentation only: no refusal was driven live (V5). No server info
 // answers yes, per gate.AllowsOn's fail-open rule.
 func resourceGovernorSupported(info *gosmo.ServerInfo) bool {
 	if info == nil {
@@ -142,4 +142,13 @@ func resourceGovernorSupported(info *gosmo.ServerInfo) bool {
 		return info.AtLeast(gosmo.SQLServer2025)
 	}
 	return false
+}
+
+// policyManagementCanRun reports whether the edition evaluates policies on
+// change and on schedule. Express and Azure SQL Edge do not: they read Enabled as
+// off whatever is stored, and refuse to turn it on (Msg 34054). From the source
+// of syspolicy_configuration and sp_syspolicy_set_config_enabled; neither edition
+// was driven live.
+func policyManagementCanRun(info *gosmo.ServerInfo) bool {
+	return info == nil || info.EngineEdition != gosmo.EngineExpress && info.EngineEdition != gosmo.EngineAzureSQLEdge
 }

@@ -21,6 +21,7 @@ import (
 // redraw.
 type DeviceCodeDialog struct {
 	dialogs.MessageDialog
+	core.CopyOnly
 	app *App
 
 	msg gosmo.DeviceCodeMessage
@@ -58,7 +59,11 @@ func NewDeviceCodeDialog(app *App) *DeviceCodeDialog {
 // polling for the user once it returns — so it posts the dialog and returns.
 func (a *App) promptDeviceCode(ctx context.Context, m gosmo.DeviceCodeMessage) error {
 	cancel, done := db.SignInCanceller(ctx), ctx.Done()
-	a.postAndWake(func() { a.deviceCodeDialog().showCode(m, cancel, done) })
+	a.postAndWake(func() {
+		if ctx.Err() == nil {
+			a.deviceCodeDialog().showCode(m, cancel, done)
+		}
+	})
 	if done != nil {
 		a.safego("waiting for a device-code sign-in to end", func() {
 			<-done
@@ -143,17 +148,9 @@ func (d *DeviceCodeDialog) FocusedClipboardTarget() core.ClipboardTarget {
 }
 
 // The code is the dialog's one piece of text, always selected and never
-// editable: Cut copies it and Paste does nothing.
+// editable. Cut overrides core.CopyOnly's so that Ctrl+X copies it too.
 
 func (d *DeviceCodeDialog) HasSelection() bool   { return d.msg.UserCode != "" }
 func (d *DeviceCodeDialog) SelectedText() string { return d.msg.UserCode }
 func (d *DeviceCodeDialog) Cut() string          { return d.msg.UserCode }
-func (d *DeviceCodeDialog) Paste(string)         {}
-func (d *DeviceCodeDialog) SelectAll()           {}
-
-// CanCopy, CanCut and CanPaste implement core.ClipboardTarget: the code is
-// copied, never edited, so its right-click menu is Copy alone.
-func (d *DeviceCodeDialog) CanCopy() bool      { return d.HasSelection() }
-func (d *DeviceCodeDialog) CanCut() bool       { return false }
-func (d *DeviceCodeDialog) CanPaste() bool     { return false }
-func (d *DeviceCodeDialog) CanSelectAll() bool { return false }
+func (d *DeviceCodeDialog) CanCopy() bool        { return d.HasSelection() }

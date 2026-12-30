@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -74,20 +75,14 @@ func pageMailProfiles(sc *db.ServerConn, model *mailModel) propPage {
 			if err != nil {
 				return nil, nil, err
 			}
-			loadedAccounts := make([]string, len(accounts))
-			for i, a := range accounts {
-				loadedAccounts[i] = a.Name
-			}
+			loadedAccounts := slicex.Map(accounts, func(a *gosmo.MailAccount) string { return a.Name })
 			// available is read on the UI goroutine only; the apply asks the
 			// model itself.
 			available := model.accountNames(loadedAccounts)
 
 			loaded := make([]*mailProfileEdit, len(profiles))
 			for i, p := range profiles {
-				names := make([]string, len(p.Accounts))
-				for j, a := range p.Accounts {
-					names[j] = a.AccountName
-				}
+				names := slicex.Map(p.Accounts, func(a *gosmo.MailProfileAccount) string { return a.AccountName })
 				loaded[i] = &mailProfileEdit{origName: p.Name, name: p.Name, origDesc: p.Description, desc: p.Description,
 					origAccounts: names, accounts: slices.Clone(names)}
 			}
@@ -148,10 +143,7 @@ func pageMailProfiles(sc *db.ServerConn, model *mailModel) propPage {
 				GridHeight: min(len(loaded)+4, 7),
 				Items:      visible,
 				Cells: func(e *mailProfileEdit) []string {
-					accts := make([]string, len(e.accounts))
-					for j, a := range e.accounts {
-						accts[j] = accountText(a)
-					}
+					accts := slicex.Map(e.accounts, accountText)
 					return []string{mailEditName(e.origName, e.name, e.IsNew), strings.Join(accts, ", "), e.desc}
 				},
 				Commit: func(e *mailProfileEdit) { e.name, e.desc = nameRow.Value(), descRow.Value() },
@@ -188,11 +180,13 @@ func pageMailProfiles(sc *db.ServerConn, model *mailModel) propPage {
 				Revert:  edits.Revert,
 				Changed: publish,
 			})
-			nameRow.SetOnChange(func(string) {
-				if cur := list.Current(); cur != nil && cur.IsNew {
+			onDetailEdit([]propsheet.Row{nameRow, descRow}, func() {
+				if cur := list.Current(); cur != nil {
 					list.Commit()
 					list.Redraw()
-					publish()
+					if cur.IsNew {
+						publish()
+					}
 				}
 			})
 
@@ -212,7 +206,7 @@ func pageMailProfiles(sc *db.ServerConn, model *mailModel) propPage {
 				nameRow, descRow,
 				propsheet.Section("SMTP accounts, in failover order"),
 			}
-			rows = append(rows, mailProfileAccountRows(list, acctGrid, addRow, syncAccounts)...)
+			rows = append(rows, mailProfileAccountRows(list, acctGrid, addRow, syncAccounts, acctHeaders, acctRows)...)
 			rows = append(rows, list.AddRemoveRows()...)
 			rows = append(rows,
 				propsheet.Note("A message goes through the first account; the next is tried only when one fails. Accounts added on the Accounts page are offered here at once; a profile added here is offered on Profile Security at once. A renamed profile or account keeps its old name on the other pages until Apply."),
@@ -230,23 +224,24 @@ func pageMailProfiles(sc *db.ServerConn, model *mailModel) propPage {
 // selected profile, and the buttons that reorder, remove and add accounts;
 // syncAccounts redraws it.
 func mailProfileAccountRows(list *propsheet.ListEditor[*mailProfileEdit], acctGrid *controls.DataGrid,
-	addRow *propsheet.SelectRow, syncAccounts func(p *mailProfileEdit, row int)) []propsheet.Row {
+	addRow *propsheet.SelectRow, syncAccounts func(p *mailProfileEdit, row int),
+	headers []string, rowsFor func(*mailProfileEdit) [][]string) []propsheet.Row {
 	hint := list.Hint()
-	// moveAccount moves the selected account by delta in the failover
-	// order.
+	move := propsheet.BindGridMove(acctGrid, headers,
+		func() [][]string { return rowsFor(list.Current()) }, list.Commit, list.Redraw,
+		func(from, to int) bool {
+			cur := list.Current()
+			if cur == nil {
+				return false
+			}
+			cur.accounts[from], cur.accounts[to] = cur.accounts[to], cur.accounts[from]
+			return true
+		})
 	moveAccount := func(delta int) {
-		cur := list.Current()
-		if cur == nil {
-			return
+		if !move(delta) {
+			// A refused move still commits the profile, which has its own grid.
+			list.Redraw()
 		}
-		i := acctGrid.SelectedRow()
-		j := i + delta
-		if i < 0 || i >= len(cur.accounts) || j < 0 || j >= len(cur.accounts) {
-			return
-		}
-		cur.accounts[i], cur.accounts[j] = cur.accounts[j], cur.accounts[i]
-		syncAccounts(cur, j)
-		list.Redraw()
 	}
 	upBtn := widgets.NewButton("Move Up", func() { moveAccount(-1) })
 	downBtn := widgets.NewButton("Move Down", func() { moveAccount(1) })
@@ -292,7 +287,7 @@ func mailProfileAccountRows(list *propsheet.ListEditor[*mailProfileEdit], acctGr
 // account lists, leaving out accounts the Accounts page removes.
 func mailProfilesApply(sc *db.ServerConn, model *mailModel, edits *propsheet.PendingEdits[*mailProfileEdit], loadedAccounts []string) propApply {
 	return func(ctx context.Context) error {
-		plan, err := mailPlanFrom(ctx)
+		plan, err := planFrom(ctx)
 		if err != nil {
 			return err
 		}
@@ -406,7 +401,7 @@ func (g mailGrants) principals(h mailGrants) []string {
 // toggle changes principal's access to profile in the column the user
 // activated, keeping what the server enforces: a default is a granted
 // profile, and a principal has one default at most — the procedures clear
-// the previous one themselves (W8), so the page mirrors that rather than
+// the previous one themselves, so the page mirrors that rather than
 // refusing it.
 func (g mailGrants) toggle(principal, profile string, defaultColumn bool, profiles []string) {
 	v := g.get(principal, profile)
@@ -468,7 +463,7 @@ func mailGrantWrites(sc *db.ServerConn, orig, cur mailGrants, profiles []string)
 }
 
 // mailPrincipalCandidates is who Private profiles offers: msdb's users, less
-// the ones a grant cannot name — guest is public's SID (W8: adding it beside
+// the ones a grant cannot name — guest is public's SID (adding it beside
 // public breaks the primary key) — and the server's own ##…## certificate
 // users, which never send mail; plus anyone already granted, so a grant the
 // user list does not show still has a row.
@@ -512,10 +507,7 @@ func pageMailSecurity(sc *db.ServerConn, model *mailModel) propPage {
 			// refusal still leaves the granted principals to list.
 			users, _ := sc.Server.DatabaseRef("msdb").Users(ctx)
 
-			loadedProfiles := make([]string, len(profiles))
-			for i, p := range profiles {
-				loadedProfiles[i] = p.Name
-			}
+			loadedProfiles := slicex.Map(profiles, func(p *gosmo.MailProfile) string { return p.Name })
 			shown := model.profileNames(loadedProfiles)
 			orig := mailGrants{}
 			var grantedNames []string
@@ -609,7 +601,7 @@ func pageMailSecurity(sc *db.ServerConn, model *mailModel) propPage {
 			}
 
 			apply := func(ctx context.Context) error {
-				plan, err := mailPlanFrom(ctx)
+				plan, err := planFrom(ctx)
 				if err != nil {
 					return err
 				}

@@ -33,6 +33,11 @@ cd internal/cli && go list -deps ./... ../scripting | grep -E 'internal/tui|radi
 ```
 
 and fails on any match, naming the import chain.
+The other direction is allowed for two leaves only: `internal/tui` imports
+`internal/cli/safety` for its destructive-statement warning
+(`safety.Destructive`), and `internal/cli/output` for the `.jsonl` Export Data
+writes. `internal/dataload`, which both sides share, imports those two and
+`spec` as well, and nothing else under `internal/cli`.
 `internal/scripting` is a root of its own there: it is the Script As table the
 TUI and the command line's script commands share, held headless on its own
 account.
@@ -49,9 +54,11 @@ a sentence and link.
 | `docs/db-rules.md` | Permission gating, emitted T-SQL, Object Explorer filters, query execution |
 | `docs/testing.md` | What counts as verification: tmux and live-server harnesses, `gosmotest_fixtures_test.go` rules |
 | `docs/cli.md` | The command-line contract: syntax, output formats, exit codes, safety classes |
+| `docs/policy-management.md` | Policy Management: what SSMS 22 shows and emits, where goSSMS departs from it, and the server and policy-file rules behind it |
 | `ARCHITECTURE.md` | Package map, layering, data flow, threading, and the long-form *why* behind each idiom |
 | tuikit's `README.md` / `ARCHITECTURE.md` (`~/go/tuikit`) | Everything inside the library: package map, design principles, the gesture protocol, library-level widget and dialog rules |
-| `docs/open-threads.md` | Work knowingly left undone: bugs, deferred scope, release blockers |
+| `docs/open-threads.md` | Open work only: bugs, things that could be built, release blockers |
+| `docs/unverified.md` | Built but never proven against a live system |
 | `docs/decisions.md` | Settled decisions and exclusions — the "do not re-raise" record |
 
 `README.md` is user-facing and owns features; the F1 help dialog
@@ -96,15 +103,24 @@ a sentence and link.
    verify against a live server.
 4. **`internal/showplan`** only *parses* (no TUI, no DB — testable from a
    file): `ParseAll` builds one navigable `Plan`, rendered by
-   `internal/tui/planview` as Plan/Tree/XML tabs.
+   `internal/tui/planview` as Plan/Tree/XML/Summary views.
 
 Query execution and database-context changes share `QueryPanel.launchSession`
 (`query_panel_exec.go`): executor on a background goroutine, `Result` back via
 `postAndWake`. IntelliSense and
 catalog reads use the `ServerConn` pool, never the session, so they never
 queue behind a query. A lost session closes the panel's connection (Query >
-Reconnect opens a new one); closing, reconnecting or quitting with
-`@@TRANCOUNT > 0` asks to commit first (`confirmOpenTransactions`).
+Reconnect opens a new one; with Options' auto-reconnect a run or a Query menu
+Commit/Rollback dials one at once, `QueryPanel.reconnectLost`, but a close or
+quit never does); closing, reconnecting or quitting with
+`@@TRANCOUNT > 0` asks to commit first (`confirmOpenTransactions`). A run whose
+state read failed leaves the count *unknown* (`QueryPanel.tranUnknown`), never
+the stale one: the prompt re-reads it (`Session.ReadState`, the script is never
+re-run) and asks conservatively if the session still won't say. The same count
+is the header's and tab list's `TRAN n` / `TRAN ?` mark (`tranMark`), and Query >
+Commit/Rollback Transaction (`settleTransactions`) act on it. There the session
+goes on, so a rollback is confirmed by a state read too (`endTransactions` with
+a nil `then`).
 
 ## How a CLI call runs
 
@@ -175,7 +191,7 @@ race. Background work has one shape:
 A panic on the UI goroutine itself is not recovered in place: `cmd/gossms/main.go`'s
 `run` catches it after `Fini`, logs it, and calls **`App.EmergencySave`**
 (`emergency_save.go`), writing every dirty query panel to
-`<config dir>/recovered/<time>-<title>.sql` and printing the paths. Resuming
+`<config dir>/recovered/<time>-<title>.<sql|xml|json|txt>` and printing the paths. Resuming
 the loop was rejected — half-mutated state is worse than a clean exit with the
 text saved. SIGHUP/SIGTERM take the same save via **`App.SaveOnSignal`**
 (relayed by `cmd/gossms`'s `watchTermSignals`) as a `postAndWake` callback that
@@ -210,33 +226,30 @@ gossms/
 │   ├── config/              # saved connections (JSON, in $XDG_CONFIG_HOME/gossms/); profile.go: a profile is a saved connection named in the TUI (Profile, MaxAllow; SetProfile, ProfileByName) and LoadReadOnly, the command line's load that writes nothing; tracked.go is the Query Store panel's pinned-query sets, its own file beside config.json; address.go is the one address fold (DialPort, ResolveServer, InstanceKey, ConnectionAddress, Connection.IdentityKey) that peers, saved credentials, tracked queries and the per-identity IntelliSense and OE-filter caches key by
 │   ├── db/                  # gosmo connection wrapper: config.Connection → gosmo.ConnectionOptions (toGosmoOptions), per-role application name, masked preview
 │   │                        #   peer.go: cached connections to other instances (Always On: read the group from its primary), reached with that instance's own saved credentials
-│   │                        #   capabilities.go: the connect-time capability probe (what this login may do) + the lazy per-database one, cached on ServerConn
+│   │                        #   capabilities.go: the connect-time capability probe (what this login may do) + the lazy per-database one, cached on ServerConn (a server Refresh clears all database answers; a database or database-folder Refresh, a Details state/access recheck, or an Apply that changed that database's rights (tui rights_written.go) evicts single answers)
 │   │                        #   flight.go: the keyed single-flight both share (a probe or dial in progress; later callers wait on it)
 │   │                        #   entra.go: the process-wide gosmo.EntraCache every Entra connection shares, the device-code prompt hook, and the sign-in phase (SignIn) run before the dial
-│   ├── fabricdw/            # Fabric Warehouse Query Insights: UTC windows, snapshots, numeric formatting, warehouse-scoped SQL reads and source aggregation; gosmo + stdlib, no db wrapper or TUI dependency
+│   ├── fabricdw/            # Fabric Warehouse Query Insights and read-only blocking: UTC windows, snapshots, numeric formatting, warehouse-scoped SQL reads and source aggregation; sql/ embeds the Fabric blocking batches; gosmo + stdlib, no db wrapper or TUI dependency
 │   ├── activity/            # Activity Monitor collection over gosmo's DMV readings (Source): cntr_type decode, wait categories, 30-minute store, collector goroutines, Poller for a feed whose source is already aggregated, and the Block/Sessions helper procedures — no TUI imports, no DMV SQL of its own
 │   │                        #   proc.go: helper-procedure lookup/install shared by the Block and Sessions tabs; block.go: sp_block; whoisactive.go + whoisactive.sql: the embedded GPL-3.0 sp_WhoIsActive
 │   │                        #   tempdb.go + tempdb_collector.go: tempdb space/file/session usage on its own slower cadence
 │   ├── query/               # SSMS-style script executor: GO batches (split by internal/sqltext, the editor's own rule), result sets, message stream, plan capture
 │   │                        #   arena.go: chunk-packed cell storage for a retained result set; coltype.go: SSMS-style declared type names; cells.go: each type's cell text as SSMS's grid shows it; cellparse.go: the inverse for a bulk load — NewCellParser reads a cell's date/time and binary text (refusing fractional digits the column would round) and hands every value to gosmo's BulkColumn.Converter, which owns the range, scale, length and code-page checks
 │   │                        #   for the command line, structured halves of the messages (Message.SQL, Message.RowsAffected), TypedRowSink, WithStopOnError, WithoutSinkNotices
-│   ├── export/              # delimited result text (RecordWriter: CSV, TSV) with the settled NULL convention — the one writer behind Results To File and the command line's csv/tsv; RecordReader, its exact inverse, for import; JSONWriter/XMLWriter/WriteTable for the results grid's Export Results, and the JSON value/key rules (KindOf, ColumnKeys) the command line's json/jsonl share. Stdlib only
-│   ├── showplan/            # parses ShowPlanXML (estimated/actual) into a navigable operator tree; compare.go pairs two plans of one query (Compare Showplan); live.go merges per-thread query-profile rows into Live Query Statistics counters and progress. No TUI/DB deps
+│   ├── showplan/            # parses ShowPlanXML (estimated/actual) into a navigable operator tree; compare.go pairs two plans of one query (Compare Showplan); cut_short.go finds the operators a merge join above may have stopped reading (the CLI's misestimate); live.go merges per-thread query-profile rows into Live Query Statistics counters and progress. No TUI/DB deps
+│   ├── dataload/            # a file's rows into a table by bulk copy, and an export's SELECT; shared by the CLI's data commands and the TUI's Import Data / Export Data. file.go: .csv/.tsv over export.RecordReader (one set per file); jsonl.go: gossms's .jsonl and whether it is whole; options.go: another program's delimiter, encoding, no header (never guessed but for a BOM); plan.go: file columns onto the table's (computed/rowversion/generated skipped), query.NewCellParser per column, so a bad cell names its file line; sample.go: the first rows; load.go: the TUI's load (the CLI drives its own); select.go: WHERE/ORDER BY fragments and the one-read check
 │   ├── scripting/           # Script As without a screen: per object family (Family), the verbs it offers in SSMS order and each one's generator over gosmo's Scripter/ServerScripter (USE prefix except on a database, DefaultScriptOptions), the system-object and Azure refusals (Offered, AzureRefuses), Collect (a gosmo write under WithScript). Shared by Object Explorer's Script as and the command line's script commands, so both script an object alike. gosmo + stdlib only (TestNoTUIImports)
 │   ├── xevent/              # Extended Events viewer's event store: bounded ring, column registry, ring_buffer dedupe, the client-side filter expression, grouping and aggregation. No TUI/DB deps
-│   ├── format/              # Edit > Format Document's engine: Language (what a query panel's text is written in; picks its highlighter, and by extension only, never content), the per-language Style registry, the SQL Standard style (sql*.go: a layout pass over sqltext's tokens with a block/paren frame stack, not a parser; statements it has no rules for keep their line breaks), the JSON formatter (json.Indent, never Marshal), the XML raw-text re-indenter (tags, CDATA, comments emitted verbatim; never encoding/xml's Encoder) and the token-equivalence guard every result passes. Pure text, stdlib + internal/sqltext only
-│   ├── textenc/             # the one text-file decoder: Decode (encoding from a byte-order mark only — UTF-8, UTF-8 BOM, UTF-16LE/BE — and lossy: bytes it could not decode exactly), Encode (its inverse), SkipUTF8BOM for a stream. Behind File > Open/Save, the command line's --file (refuses lossy), data import and showplan's .sqlplan reader. Stdlib only
-│   ├── textutil/            # small string helpers several packages share: OneLine (each line break/tab → one space; the CLI text renderer) vs Collapse (whitespace runs → one space, trimmed; plan statement text, log grid cells), Breaks, AllDigits, Nullable (JSON null for ""). Stdlib only
-│   ├── fileutil/            # WriteAtomic: temp file + Sync + rename + syncDir, behind config.json, gossms.key, saved .sql scripts and the log export; WithLock: the lock file around config.json's and tracked_queries.json's read-merge-write
-│   │                        #   keeps an existing file's narrower mode (perm is a ceiling) and writes through a symlink, dangling or not
-│   ├── version/             # gossms's own version metadata (mirrors gosmo/version); overridable via -ldflags -X; Fields is the one ordered list `gossms --version`, `gossms version` and Help > About print
+│   ├── deadlock/            # system_health's xml_deadlock_report events: the read (event_file, else ring_buffer), decode, database names, one-row summary; shared by the CLI's `monitor deadlocks` and the TUI's Deadlocks viewer. gosmo + stdlib only
+│   ├── format/              # Edit > Format Document's engine: Language (what a query panel's text is written in; picks its highlighter, and by extension only, never content), the per-language Style registry, the SQL Standard style (sql*.go: a layout pass over sqltext's tokens with a block/paren frame stack, not a parser; statements it has no rules for keep their line breaks), JSON and XML delegated to gokit/format (whose Options, SyntaxError and ErrGuard it re-exports), and the SQL token-equivalence guard every SQL result passes. Pure text, stdlib + gokit + internal/sqltext only
+│   ├── version/             # gossms's own version metadata (mirrors gosmo/version); overridable via -ldflags -X; Fields is the one ordered list `gossms --version`, `gossms version` and Help > About print; channel.go tells a Homebrew, APT or Store install from a release archive by the executable's path
 │   ├── cli/                 # the command line (`gossms <command> …`; contract: docs/cli.md): Main parses, dispatches, renders and maps the outcome to an exit code; tree.go is the command tree, help.go the generated help and the `agent guide` (its `-p` environment section runs `agent context`'s handler)/`agent schema`/`help -o json` dispatch. Never imports tui, tcell or a tuikit package — see § Why split this way
 │   │   ├── spec/                # the command tree as data: Command, Arg, Option, Class, Handler, Invocation. Parser, help, agent guide and agent schema read it — one source
 │   │   ├── agent/               # self-description for AI agents: schema.go builds `agent schema`'s catalog (also `help -o json`) from spec + output.ExitCodes + output.Formats; guide.go builds `agent guide` — rules and prose hand-written in guide/*.md (go:embed), command index, exit codes and group topics generated — and plain.go strips its markdown for `-o text`; Environment renders `agent context`'s answer as the guide's last section; Main prints both outside the envelope
 │   │   ├── args/                # the parser over spec: options, response files, did-you-mean; no I/O (ReadFile/Getenv injected)
 │   │   ├── connect/             # a command line → a connection: the connection options, profile + overrides + password sources (Resolve; drops a saved password an override would redirect), the dial as db.RoleCLI and its failure → exit code (Open, Classify)
 │   │   ├── audit/               # the audit log: one JSON line per call above read or refused (Logged), args rebuilt from the parse with spec.Option.Audit's hash/omit marks applied (Args), Check before a change, Append under fileutil.WithLock; audit.jsonl beside config.json, 0600
-│   │   ├── safety/              # the T-SQL statement classifier (Classify: read|write|ddl|admin per statement, fails closed) over internal/sqltext, its flags, and Check: the refusals of a run (class vs --allow and the ceiling — Policy.Refuse, which a writing command's gate shares —, mode options, what a transaction or --max-rows-affected cannot hold)
+│   │   ├── safety/              # the T-SQL statement classifier (Classify: read|write|ddl|admin per statement, fails closed) over internal/sqltext, its flags, and Check: the refusals of a run (class vs --allow and the ceiling — Policy.Refuse, which a writing command's gate shares —, mode options, what a transaction or --max-rows-affected cannot hold); destructive.go is Destructive, the whole-table UPDATE/DELETE, TRUNCATE and DROP the query window asks about (the TUI's only import from cli), apart from the classes
 │   │   ├── clitest/             # test support only: gosmo's catalog reads as positional gosmotest rows (DatabaseRow, ObjectInfoRow, TableRow, ViewRow, ColumnRow, IndexRow, ParameterRow, StatisticRow, and the security reads' LoginRow, RoleRow, UserRow, PermissionRow, …, and maint's DatabaseOf, BackupHeaderSet, BackupInfoRows, DatabaseFragmentationRow, …), and the storage, size, access, error-log and capability reads' DatabaseFileRow, MasterFileRow, FileVolumeRow, SpaceReportRow, LogSpaceRow, TableSizeRow, DatabaseAccessRow, ErrorLogEntryRow, ServerCapabilityRows, …), shared by the cli and cmd test packages' gosmotest servers; and CheckNoEqualFold, the cmd and safety packages' strings.EqualFold guard
 │   │   ├── cmd/                 # the command handlers, one file per group; Deps injects the config load, the dial and the query session; every handler reads and writes through the connection's gosmo Server
 │   │   │   ├── common.go            # what the discovery commands share: the connection options, connectServer and connectDatabase (the connection, and its database read from the catalog), resolveObject (one-part names across schemas, NOT_FOUND's did-you-mean), readError (a read's failure → exit code and hint)
@@ -248,7 +261,7 @@ gossms/
 │   │   │   ├── db_space.go          # db space / db log-usage: SpaceReport and LogSpace per database (one or --all), log usage denied → exit 9
 │   │   │   ├── db_settings.go       # db scoped-config list/get (read) / set (admin): gosmo DatabaseScopedConfigs inside a readable database (db table-sizes' rules), the name check (exit 8), the value checked by the option's sql_variant type (1/0 sent as ON/OFF), SetDatabaseScopedConfig through the write layer, before/after from a second read; db set (admin): D8's key table → SetDatabaseOption / SetRecoveryModel / SetCompatibilityLevel / SetReadOnly / QueryStore SetOptions, one statement per key in order, --rollback-immediate behind --confirm, before/after from sys.databases read twice
 │   │   │   ├── db_create.go         # db create / db drop (admin, D9): gosmo CreateDatabase (name taken → exit 2; --compat checked against the server; the dry run's record from model and the server collation) and Database.Drop through the write layer; drop behind --confirm (before connecting), refused before sending for a system or distribution database, the connection's own (exit 2), an availability-group member (AvailabilityGroups → Databases, HADR only) and a database with snapshots (SnapshotsOf); the record (size, last full backup from LastBackups) read first; Msg 3702/3709/3752 → BLOCKED with the way past
-│   │   │   ├── db_table_sizes.go    # db table-sizes: gosmo TableSizes (sp_spaceused's per-object arithmetic, one round trip), --schema/--sort-by/--top applied in Go, a memory-optimized table's sizes NULL
+│   │   │   ├── db_table_sizes.go    # db table-sizes: gosmo TableSizes (sp_spaceused's per-object arithmetic, two round trips), --schema/--sort-by/--top applied in Go, a memory-optimized table's sizes NULL
 │   │   │   ├── server_info.go       # server info (ServerInfo + StartTime + ProcessorInfo; the DMV fields null with one warning without VIEW SERVER STATE; serverFields, the facts agent context shares) / server memory (MemoryStats, counters, top clerks, min/max; exit 9 without VIEW SERVER STATE)
 │   │   │   ├── server_config.go     # server config list/get/set/reset: one Configurations read, the alias table and name resolution (alias, then exact name, ignoring case; exit 8 with substring matches), --name/--advanced/--non-default (configured vs gosmo's Default), the missing-default warning, get's CPU/memory context record; set/reset (admin): value parsing with unit suffixes, the range check, D10's risk blocks, one ApplyConfiguration batch through the write layer, a second read for the change set
 │   │   │   ├── server_traceflag.go  # server traceflag list (read) / on / off (admin): gosmo TraceFlags before and after, SetTraceFlag per flag (always global) through the write layer; the not-taken warning (a startup-only flag is skipped with no error) and the restart note
@@ -262,6 +275,8 @@ gossms/
 │   │   │   ├── security_permissions.go # security grant/deny/revoke (all admin, no --confirm; the security write commands' list): --on parsed before connecting (SERVER, DATABASE[::name], SCHEMA::, OBJECT:: or bare name, TYPE::, CERTIFICATE::), the object's class from its sys.objects type, the permission checked against the class's gosmo allowlist (exit 2), the principal resolved as permissions does (hints in the command's own scope words), one gosmo ApplyPermission (the database's, or the Server's for SERVER) per permission; the principal's entries on the securable read back, a change they do not show a warning (SQL Server ignores a grant to sa, dbo, the owner or oneself); Msg 15151/15247/4613 → exit 9, 4611 hints --cascade
 │   │   │   ├── security_role_members.go # security role add-member/remove-member: role and member read first (missing → exit 8, hint naming the other scope), wasMember/isMember warnings, one gosmo AddMember/RemoveMember, read back
 │   │   │   ├── job.go               # job list/show/history (read): gosmo Jobs/JobByName/Steps/Schedules/SearchJobHistory; msdb's zoneless times kept as the server's wall clock, a zoned --since/--failed-since converted through CurrentTime's zone; --failed-since from the run history, not LastRunOutcome
+│   │   │   ├── job_change.go        # job set (enable/disable/rename in one Job.Alter, change set read back) and job delete (admin, --confirm; lists the schedules sp_delete_job takes with the job)
+│   │   │   ├── job_create.go        # job create (admin): one step (T-SQL in the connection's database, CmdExec or PowerShell) and at most one schedule, three gosmo writes (CreateJob, AddStep, AddSchedule); the job read back, after a failure too, with a warning saying what was created
 │   │   │   ├── job_start.go         # job start/stop (admin, no --confirm): the job read first (missing 8, already running 7, Agent stopped 11), --step by id or name, --wait polls JobByName every 2 s for a newer recorded run (TIMEOUT at the bound, Ctrl+C leaves the job running); a stop of an idle job is ok, stopped false
 │   │   │   ├── maint_backup.go      # maint group; maint backup (admin, --confirm with --init only): gosmo Server.Backup through the write layer, STATS = 10 to log.Printf (stderr under --verbose), the default file in DefaultBackupPath (JoinServerPath, named by backupNow), refused before sending for tempdb/snapshots/log on SIMPLE/--compression without the edition/Azure SQL Database, the new set read back with BackupHeaders; backupError hints the server refusals (writeError reports the cause before Msg 3013); maint backup-history (read): BackupHistory per database, or LastBackups for --last (one row per database × type, warnings for no full / no log backup)
 │   │   │   ├── maint_restore.go     # maint restore (admin): the media read first (BackupHeaders; a failed read reports its cause, mediaReadError), one set (--file-number, required on media holding several), --verify-only = Server.VerifyBackup only; else BackupFileList, the files placed by --with-move / --move-to-default (gosmo RestoreRelocation + FromHeader) / the existing target's own paths / the recorded ones, a path another database holds (InstanceFiles) BLOCKED; --confirm over an existing database (not a log/diff onto RESTORING), system databases, AG members refused; Server.Restore, state read back; restoreError hints the server refusals
@@ -270,32 +285,32 @@ gossms/
 │   │   │   ├── agent.go             # agent context: server, login, ceiling, databases (HAS_DBACCESS), the permissions the login lacks mapped to the commands they break (permissionNeeds), profiles; agent guide -p runs the same handler
 │   │   │   ├── write.go             # the shared write layer: --allow/--dry-run (writeOptions, the writing commands' own), gate (the command's Class vs --allow and the ceiling, BLOCKED before any dial), connectGated (gate + dial; the command then writes through gosmo directly), applyWrite (--dry-run under gosmo.WithScript → dryRun + verbatim tsql fields), writeError
 │   │   │   ├── query.go             # query classify/run/parse: readScriptInput (script, --param wrap, classification), the offline check, the mode-option refusal (refuseModeWords), the run (runScript, shared with plan actual), transactions, SQL errors → envelope
-│   │   │   ├── query_input.go       # the SQL input options every query command takes (--sql, --file, --sql-base64) and readSQL: exactly one source, a file or stdin bounded, UTF-8 or UTF-16 by its byte-order mark (internal/textenc; a lossy decode refused), the audit hash
+│   │   │   ├── query_input.go       # the SQL input options every query command takes (--sql, --file, --sql-base64) and readSQL: exactly one source, a file or stdin bounded, UTF-8 or UTF-16 by its byte-order mark (gokit/textenc; a lossy decode refused), the audit hash
 │   │   │   ├── plan.go              # plan estimated: query parse's shape under SHOWPLAN_XML (no --allow, mode options refused, no --param); plan actual: query run's runScript under STATISTICS XML with a counting sink (result_sets), STATISTICS XML in the script refused; the plan parsed by internal/showplan into summary sets (statements, operators ranked by Plan.Rank, missing_indexes, warnings), a preorder tree set or the verbatim XML; --plan-file as the TUI's Save Execution Plan As writes it
 │   │   │   ├── script.go            # script object / script db: a sys.objects type → internal/scripting family, --as checked against the family's verbs, the text as a verbatim field (internal/scripting over the resolved database's gosmo Server, its tests over gosmotest), --script-file as the TUI's Script As ▸ File... writes it; gosmo's ErrDefinitionHidden → exit 9, an encrypted module → 11
 │   │   │   ├── data.go              # data top / sample / count: the table or view resolved as object describe does, one SELECT composed (* or --columns matched to the catalog's columns, --where/--order-by spliced each ending at a line break) and checked as one read SELECT (safety.Classify, no ';', one batch; BLOCKED before connecting), run on a query session to the sink (top; sample = top ORDER BY NEWID()) or into a record (count); --approximate = the table's gosmo RowCount
 │   │   │   ├── data_profile.go      # data profile: the aggregates each column's type admits (profileAggFor, an alias type by its base type; bit via tinyint, LEN for strings, DATALENGTH for binary, none for xml/text/CLR/encrypted), one aggregate SELECT per 100 columns pivoted into set columns, --top-values one GROUP BY per column into set top_values
 │   │   │   ├── data_export.go       # data export: --out-file required; an object's SELECT * (data.go's selectRows, no TOP) or a T-SQL script run as query run's runScript held at read, every row to the sink's --out-file
-│   │   │   ├── data_import.go       # data import: the gate (write; ddl and --confirm with --truncate-first), the file's columns mapped onto the table's (computed/rowversion/generated skipped), query.NewCellParser per column over a gosmo.BulkColumn (code pages via gosmo's CollationCodePage), so a bad cell names its file line before BulkInsert checks it again, dry run, Database.BulkInsert with KEEPNULLS, refusals mapped (1088 / 5304 → exit 9)
-│   │   │   ├── data_import_file.go  # data import's readers: .csv/.tsv over export.RecordReader (header row, one set; a UTF-8 BOM dropped from the stream by textenc.SkipUTF8BOM before any reader) and gossms's .jsonl (_resultSet keys, typed cells back to grid text)
+│   │   │   ├── data_import.go       # data import: the gate (write; ddl and --confirm with --truncate-first), --in-file and stdin, the answers over internal/dataload's plan and rows, dry run, Database.BulkInsert with KEEPNULLS, refusals mapped (1088 / 5304 → exit 9)
 │   │   │   └── param.go             # query run --param: name/type checked against closed forms, the script wrapped in sp_executesql
 │   │   └── output/              # the result envelope (Result), the error model and exit-code table (ExitCodes), the Sink (rows kept, streamed or sent to --out-file) and one renderer per --output format (text, json, jsonl, csv, tsv, markdown); the --max-output-bytes cap
 │   │
-│   ├── sqltext/             # The one T-SQL lexer (Next) and the rules built on it, shared by the editor (tui/sqledit), internal/query and sqlparse: the "GO" separator line rule, SplitBatches, StatementAt (Ctrl+Enter's statement select) and its leader rule for a caller's own tokens (StatementCutter, Format Document's SQL layout), the statement-verb sets; standard library only
+│   ├── sqltext/             # The one T-SQL lexer (Next) and the rules built on it, shared by the editor (tui/sqledit), internal/query and sqlparse: the "GO" separator line rule, SplitBatches, StatementAt (Ctrl+Enter's statement select) and its leader rule for a caller's own tokens (StatementCutter, Format Document's SQL layout), the statement-verb sets; kind.go's ExportKind, a SQL Server type's gokit export.Kind (Export Results, the command line's json/jsonl/csv/tsv); standard library + gokit only
 │   │
 │   └── tui/                  # goSSMS application layer (built on tuikit)
-│       ├── dashboard/            # Activity Monitor dashboard layout: draws a HistoryView/SampleView/TempDBView/InstanceView with tuikit/charts; no App, no connection
-│       ├── fabricdw/             # Fabric monitor UI: view/state, pool and refresh controls, source-bucket pin resolution, peak-preserving fitting and visibility-bound load animation; imports internal/fabricdw and dashboard, never App or internal/db
+│       ├── dashboard/            # Activity Monitor metric views; History/Sample/TempDB/Waits declare native ChartSections, Instance retains its specialized arrangement; no App, no connection
+│       ├── fabricdw/             # Fabric monitor UI: view/state, blocking-chain result rows, pool and refresh controls, source-bucket pin resolution, peak-preserving fitting and visibility-bound load animation; imports internal/fabricdw and dashboard, never App or internal/db
 │       ├── gate/                 # the permission gate: gate.RightsAllow — the right(s) each action needs (server-, database-, schema- or object-scoped), the object/column/schema DENY asked first, and the fail-open rule that withholds a menu/toolbar/context item only on a measured "no". The banner's check and the menus' gate are this one function
-│       ├── planview/             # reusable control rendering a parsed plan: Plan (graph)/Tree/XML tabs
-│       ├── sqlparse/             # T-SQL token stream (over sqltext.Next) + statement-scope scanner behind IntelliSense: flat FROM/clause scan, ScopeAt's Query tree (CTEs, derived tables, sub-SELECTs, PIVOT, rowset functions' WITH lists) and ScanBindings' batch-wide temp-table/table-variable declarations, with CarryTempBindings handing temp tables on across GO. Functions over runes; no App, no connection — pure but for its two caches, PrefixCache (prefix_cache.go: the completion prefix scan) and BatchCache (batch_cache.go: the batch-wide binding scan and the temp tables carried into it), each making a per-keystroke scan incremental and owned by the QueryPanel that calls it
-│       ├── sqledit/              # what makes a tuikit editor.Editor a T-SQL editor, through its generic hooks: Highlighter and LineState (one line-state cache per Document, editor.LineStateAt), SelectStatementAtCursor (Ctrl+Enter, over sqltext.StatementAt), IndentRule (SetIndentRule), Configure (completion word rules: SetWordStart/SetCompletionTrigger)
+│       ├── planview/             # parsed-plan UI: native TabGroup hosts shared Plan/Tree operators, XML editor and Summary grid
+│       ├── sqlparse/             # T-SQL token stream (over sqltext.Next) + statement-scope scanner behind IntelliSense: flat FROM/clause scan, ScopeAt's Query tree (CTEs, derived tables, sub-SELECTs, PIVOT, rowset functions' WITH lists) and ScanBindings' batch-wide temp-table/table-variable declarations, ScanVariables' variables and routine parameters above the cursor, ProcedureCallAt's EXEC argument list and CallPlaceAt's argument value and WITH options, InsertColumnsAt's INSERT column list, OutputAt's OUTPUT clause and the names it can qualify with, DDLAt's place in a CREATE, ALTER or DROP (ddl.go), SettingAt's place in a SET or ALTER DATABASE ... SET (setting.go), OptionListAt's place inside a DDL option list's parentheses (option_list.go), TableHintsAt's inside a table's hints (table_hint.go), TriggerEventsAt's in a trigger's events (trigger_events.go), ReturnValueAt's scalar-function RETURN value, StarAt and NamesCertain's check of a select list against its text, TableNames' whole-script list of the tables it needs, with CarryTempBindings handing temp tables on across GO. Functions over runes; no App, no connection — pure but for its two caches, PrefixCache (prefix_cache.go: the completion prefix scan) and BatchCache (batch_cache.go: the batch-wide binding scan and the temp tables carried into it), each making a per-keystroke scan incremental and owned by the QueryPanel that calls it
+│       ├── sqledit/              # what makes a tuikit editor.Editor a T-SQL editor, through its generic hooks: Highlighter and LineState (one line-state cache per Document, editor.LineStateAt), SelectStatementAtCursor (Ctrl+Enter, over sqltext.StatementAt), IndentRule (SetIndentRule), PairAt (SetPairFinder: the parenthesis or BEGIN/CASE/END at the caret and its partner), Configure (completion word rules: SetWordStart/SetCompletionTrigger; TabData, the literals whose tabs are kept: SetTabExpansion)
 │       │
 │       │  ── App core ──
 │       ├── app.go                # root App orchestrator, event loop, SQL Server object tree fetch
 │       ├── app_dialogs.go        # every dialog App owns, built and registered in App.modals on first use: dialogOf (one slot per type), builtDialog, one accessor per dialog
 │       ├── app_events.go         # key/mouse dispatch, resize/redraw, top-level event loop plumbing
-│       ├── app_focus.go          # which half has the keyboard (appFocus): Explorer/panels focus, Ctrl+Tab cycle, next/prev/jump panel with focus-visual resync
+│       ├── status_menu.go        # contextual numbered footer actions, live gates and typed Details targets
+│       ├── app_focus.go          # which half has the keyboard (PanelManager.Focused()): Explorer/panels focus, Ctrl+Tab cycle, next/prev/jump panel with focus-visual resync
 │       ├── app_connections.go    # connect/disconnect lifecycle, saved-connection bookkeeping, activeServerConn/selectedServerConn helpers
 │       ├── app_peer_creds.go     # App's db.PeerCredentials answer: which saved connection to reach a given instance with
 │       ├── app_explorer_data.go  # background fetch orchestration, context-menu assembly (nodeMenuItems + insertBeforeRefresh), Script object, View Dependencies, Take Offline/Bring Online/Restore With Recovery task consumer
@@ -303,6 +318,7 @@ gossms/
 │       ├── app_panel_close.go    # closing a panel and quitting: Disposable release, the open-transaction commit prompt, the unsaved-query prompts quit walks, activeQueryPanel/withQueryPanel
 │       ├── app_saves.go          # config.json and tracked_queries.json saves off the UI goroutine: saveConfig (Config.BeginSave → SaveJob.Run on safegoRepair → EndSave, one job at a time, later asks queued behind it), saveTracked, and FlushSaves, which cmd/gossms calls after Run returns so a save still out at quit is not lost
 │       ├── emergency_save.go     # App.EmergencySave / SaveOnSignal: after a UI-goroutine panic or on SIGHUP/SIGTERM, writes every dirty query panel to <config dir>/recovered/
+│       ├── file_stamp.go         # fileStamp: a query file's size and mtime as last read or written, for Save's changed-on-disk question
 │       ├── app_query_actions.go  # what the toolbar and Query menu do to the active query panel: execute/cancel, estimated + actual plan, reconnect, results mode, save its text
 │       ├── app_show_panels.go    # opens the non-query panels: Object Explorer Details, query list, Activity Monitor, Log Viewer, Query Store — reusing one already open for the same target
 │       ├── app_show_properties.go # one entry point per Properties and per New dialog, taking the connection and the names its page needs
@@ -315,13 +331,23 @@ gossms/
 │       ├── tree_node_icons.go    # style-aware icon lookup (Emoji/Symbols/Portable/None): nodeIcon and its state substitutions (stopped session, publication kind) and dimmed
 │       ├── object_explorer.go    # explorerNode (SQL Server data + loaders) over controls.TreeModel, which drives controls.TreeView
 │       ├── explorer_loaders.go   # childLoader and nodeMenus registries (NodeType → fetch func, NodeType → menu builder) + shared loader helpers
+│       ├── explorer_listings.go  # shared listing source/leases, tree gateway and write-refresh batching; completed data stays with Details owners
+│       ├── explorer_listings_tables.go # verified Tables-family records, full folder shape and independent rich aggregate projection
+│       ├── explorer_listings_modules.go # typed View/Procedure/Function records, dates, function types and fixed system folders
+│       ├── explorer_listings_details.go # shared Details consumer lifetime and typed folder projections; Tables retain independent aggregates
+│       ├── explorer_listings_databases.go # Databases folder records: subfolders, user databases (AG labels added to tree children only, within a budget); Details projections per engine (one sys.master_files size read, Fabric DW catalog columns)
+│       ├── explorer_listings_users.go # Users folder records: one Database.Users read, projected as tree children and Details rows
 │       ├── explorer_features.go  # local engine-support flags for Object Explorer folders, Details and menus; cached server metadata, separate from permissions and SQL syntax
 │       ├── explorer_databases.go # loaders: server root, Databases/System Databases, one database's folders
+│       ├── explorer_query_insights.go # Fabric-only Query Insights schema views and read-only TOP (100) previews through the query executor
 │       ├── explorer_database_security.go # loaders and menus: a database's Security folder — Users, Roles (Database/Application), Schemas, Audit Specifications, Scoped Credentials, keys and certificates, Security Policies, Always Encrypted Keys
 │       ├── explorer_objects.go   # loaders: Tables/Views/Procs/Functions/Triggers/Sequences/Synonyms + System Views/Procedures/Functions folders + table columns
+│       ├── explorer_dependencies.go # Shared Used by folders for tables/views/procedures/functions, gosmo Dependents and read-only reference identities
 │       ├── explorer_security.go  # loaders: server Security folder — Logins, Server Roles, Credentials, Audits, Server Audit Specifications
 │       ├── explorer_storage.go   # loaders: a database's Storage folder — Partition Functions, Partition Schemes
 │       ├── explorer_management.go # loaders: Server Objects folder (Backup Devices, Endpoints, Linked Servers, Server Triggers), Management folder, SQL Server Logs / Agent Error Logs file lists
+│       ├── explorer_policy_management.go # Management > Policy Management (state in the label): Policies and Conditions with their System folders, Facets from gosmo's catalogue; Enable/Disable of a policy and of the whole feature; hidden on Azure
+│       ├── explorer_ssis.go          # Integration Services Catalogs: SSISDB > folder > Projects > packages, and Environments; menus, delete/rename/move; ssisItem withholds changes from a SQL Server login
 │       ├── explorer_resource_governor.go # loaders: Management > Resource Governor (state in the label), Resource Pools > pool > Workload Groups, External Resource Pools; the unsupported-edition and not-visible rows
 │       ├── explorer_database_mail.go # Management > Database Mail: the leaf (state in the label, re-read in place on Refresh), its menu and Start/Stop; hidden on Azure SQL Database
 │       ├── explorer_fulltext.go  # database > Storage: Full Text Catalogs, Full Text Stoplists, Search Property Lists (one "not installed" row in their place without the component); read-only menus, and the table menu's Full-Text index cascade
@@ -330,6 +356,7 @@ gossms/
 │       ├── explorer_alwayson.go # loaders: Always On High Availability — Availability Groups, Replicas, Databases, Listeners; follows the primary via db.ServerConn.Peer
 │       ├── explorer_programmability.go # loaders: Programmability > Types (five sub-folders), Assemblies, Rules, Defaults, Plan Guides
 │       ├── explorer_external.go  # loaders: External Resources — External Data Sources, File Formats, Libraries (Libraries omitted before 2017)
+│       ├── onelake_files.go      # Fabric DW: the Files node under External Data Sources (a SQL analytics endpoint's Lakehouse's own OneLake Files) — workspace name via Fabric REST, item type by probing OneLake, OPENROWSET path; hides Fabric's own data source
 │       ├── explorer_service_broker.go # loaders: a database's Service Broker folder — Message Types, Contracts, Queues, Services, Routes, Remote Service Bindings, Broker Priorities (listed whether or not the broker is enabled)
 │       ├── explorer_drag.go      # drag a tree node into a query editor as a quoted T-SQL identifier
 │       ├── explorer_group_schema.go # Group by Schema: a groupedFolderTypes folder's loaded children regrouped under one NodeSchemaGroup per schema, locally (no query), losslessly on toggle (explorerNode.flat)
@@ -342,7 +369,11 @@ gossms/
 │       ├── explorer_object_actions.go # the flows themselves: confirmation (incl. the cascade checkbox), script-instead-of-run, the prompt, and the parent-folder refresh
 │       ├── scripting.go          # Object Explorer's "Script <Noun> as ▸" cascade over internal/scripting: NodeType → family + noun, the verb labels, the read-right gate, and the three destinations
 │       ├── database_security_script.go # database node's "Script Database Security": gosmo's ScriptDatabaseSecurity (owner, roles, users, schemas, memberships, permissions), read in the background and opened unexecuted
-│       ├── generate_scripts_dialog.go   # database node's "Generate Scripts...": script-only sheet (permissions, query window or file) over scripting.DatabaseObjects — every user object in dependency order, run as a Background Task (progress, Cancel, no timeout), opened or saved, never executed
+│       ├── generate_scripts_dialog.go   # database node's "Generate Scripts...": script-only sheet — General (schema, data or both; permissions; query window or file) and Objects (a checklist read when opened, everything ticked)
+│       ├── generate_scripts_run.go # its run and a table's "Script Data as INSERT": a Background Task (progress, Cancel, no timeout) over scripting.WriteDatabase/WriteTableData, streamed to an atomic temp file or a size-capped query window; never executed
+│       ├── export_data.go        # a table's or view's "Export Data" cascade: a Background Task streaming SELECT * to a file on its own session, in Export Results' formats or the command line's .jsonl; also the table menu's Import Data item
+│       ├── export_data_dialog.go # its "Choose Rows and Columns...": WHERE, ORDER BY, the columns ticked, the format
+│       ├── import_data_dialog.go # a table's "Import Data...": the file first, then General (delimiter, encoding, truncate, bulk options), Columns (what each file column loads into) and Preview; OK runs one dataload.Load
 │       ├── system_principals.go  # which of the principals SQL Server creates for itself count as built-in (no Delete, no Rename)
 │       ├── db_scan.go            # eachDatabase / onlineDatabases: the shared per-database fetch a page runs over every database it can query
 │       ├── tasks.go              # background tasks: Task = loop.Task, wireTasks (App.tasks = tuikit loop.Tasks), the status/Tasks-dialog wording
@@ -353,40 +384,63 @@ gossms/
 │       ├── permission_display.go # capabilitySet + knownDenied: what a page renders when a value could not be read (N/A, never 0)
 │       ├── permission_error.go   # names the right a refusal (classified by gosmo.ClassifyRefusal) wants, instead of the wrapped driver error
 │       ├── dialog_common.go      # the goSSMS-specific part of the hand-rolled dialogs: the Backup/Restore progress button and keyboard, the discard-changes confirmation (the generic focus-ring helpers are tuikit's dialogs/focus_ring.go)
-│       ├── text_encoding.go      # decodeTextFile/encodeTextFile — internal/textenc's BOM-detected encoding plus the file's own line endings, so File > Save writes back what File > Open read
+│       ├── text_encoding.go      # decodeTextFile/encodeTextFile — gokit/textenc's BOM-detected encoding plus the file's own line endings, so File > Save writes back what File > Open read
 │       ├── database_list.go      # the one rule for which databases a dropdown offers: all of them when the name is resolved later, only backup-able ones when acted on now
 │       ├── clipboard.go          # copy/cut/paste plumbing shared by editor and dialog text fields: target resolution (activeClipboardTarget) and the right-click menu; the traffic (newest-copy-wins, OSC 52 fallback, paste aimed once, bracketed paste) is tuikit's clipboard.Dispatcher, built by App.clip
 │       │
 │       │  ── Query panel & IntelliSense ──
 │       ├── query_panel.go        # QueryPanel state/layout, implements layout.Panel
 │       ├── format_document.go    # Edit > Format Document (Alt+Shift+F): the active query panel's text, or its selection's whole lines, through internal/format in the panel's language, as one undo step; failures leave the text and say why
-│       ├── query_panel_draw.go   # QueryPanel rendering: editor/results split, tab strip, results status line
+│       ├── query_panel_draw.go   # editor/results composition and status data; TabGroup draws its actual child/footer
 │       ├── query_panel_input.go  # QueryPanel HandleKey/HandleMouse, incl. the results-side drag zones
 │       ├── query_panel_exec.go   # Execute/Execute Selection/Cancel, plan-capture wiring
-│       ├── query_panel_database.go # Use Database for the active query session, matching its Object Explorer connection identity
-│       ├── query_panel_tabs.go   # result-set tabs + Messages tab
+│       ├── query_panel_destructive.go # confirmDestructive: the question before a run (option, off by default) over safety.Destructive
+│       ├── query_panel_names.go  # unknown table names underlined (option, off by default): sqlparse.TableNames read after a pause in typing, checked on Draw against the inventories already loaded
+│       ├── query_panel_database.go # Use Database for the active query session: Object Explorer's action (matching its connection identity) and the header picker (the shared database directory)
+│       ├── query_panel_tabs.go   # persistent TabGroup bindings for shared Grid/Text results, Messages and PlanView
 │       ├── query_panel_plan.go   # Estimated/Actual Execution Plan tabs, backed by planview.PlanView
 │       ├── query_panel_live.go   # Live Query Statistics: the toggle's run, DMV poller, live tab → actual plan
 │       ├── query_panel_export.go # Results To File (Text/Grid/File modes); Export Results (CSV/TSV/JSON/XML of the active set, grid menus and File menu)
-│       ├── query_panel_sort.go   # header-click column sort of a result set's grid, by declared type, display order only
+│       ├── query_panel_copy_as.go # Copy As on the results grid's cell menu: the selected rows as INSERT statements, an IN list or a Markdown table (literals: gosmo.ValueLiteral)
+│       ├── query_panel_sort.go   # native DataGrid sort binding, SQL-typed comparison and per-result async order cache
 │       ├── column_meta.go        # the Output Column Metadata block folded into a result's Messages
-│       ├── cell_value.go         # classifies a grid cell as plain/XML/JSON/picture and routes all but plain to their own panel
+│       ├── cell_value.go         # classifies a grid cell as plain/XML/JSON/picture: XML/JSON to the value tree, a picture to its panel, plain to the grid's popup
+│       ├── value_tree_dialog.go  # Show Value's tree for a hierarchical cell (tuikit TreeDialog + ShowValueTree; JSON/XML decoders picked in cell_value.go); over 100 KB or invalid opens as text
 │       ├── picture_panel.go      # PicturePanel: a binary cell's picture (sniffed by magic bytes) decoded once off the UI goroutine, rendered by gotuipic; fit/zoom/pan state
 │       ├── picture_panel_draw.go # PicturePanel rendering: title bar, toolbar + picture facts, the art centred or scrolled with scrollbars
 │       ├── picture_panel_input.go # PicturePanel toolbar, keys, mouse (drag-pan, scrollbars, wheel) and File > Save of the original bytes
 │       ├── plan_panel.go         # pops an Execution Plan tab out into its own closable panel
 │       ├── live_plan_panel.go    # Activity Monitor's Show Live Execution Plan: another session's live plan, read-only
 │       ├── completion_provider.go   # SQL completion.Provider: cursor-context resolution (FROM-scope, qualifiers) against the cached inventory
-│       ├── completion_inventory.go  # per-database + per-server(sys schema) catalog cache for IntelliSense, async load
+│       ├── completion_inventory.go  # per-database + per-server(sys schema) catalog cache and scalar UDF metadata for IntelliSense, async load
 │       ├── completion_load.go       # the one lazy-load lifecycle every IntelliSense cache shares: latest + timeout, panic eviction, closed-connection eviction, popup refresh
-│       ├── completion_candidates.go # schema/table/column candidate lookup against the cached inventory
+│       ├── completion_candidates.go # schema/table/column and scalar-function candidate lookup against the cached inventory
+│       ├── completion_variables.go  # @name completion: the batch's variables and parameters (sqlparse.ScanVariables, VariableUseAt) and the common @@ functions, no inventory
+│       ├── completion_parameters.go # "@name = " for a procedure call's next argument (sqlparse.ProcedureCallAt), each procedure's parameters read on first use and cached with its inventory
+│       ├── completion_call_options.go # a call's named-argument value (variables, DEFAULT, NULL, literals) and its WITH options (sqlparse.CallPlaceAt)
+│       ├── completion_system_parameters.go # common sys procedures' parameters by name (sp_help, sp_executesql, ...), grouped by the platforms that run them, no catalog read
+│       ├── completion_column_lists.go # whole column lists: a select list's "*"/"q.*" expanded, an INSERT's columns; exact or not offered (resolveCtx.doubt)
+│       ├── completion_return.go     # operands of a scalar function's RETURN (sqlparse.ReturnValueAt): built-ins, schemas, scalar UDFs
+│       ├── completion_joins.go      # whole conditions after a join's ON, from the foreign keys between its two sides (sqlparse.Query.Joins)
 │       ├── completion_keywords.go   # contextual SQL keywords, aggregates and multiword clauses/windows, connection-scoped Fabric syntax
 │       ├── completion_security.go   # GRANT/DENY/REVOKE grammar: permission lists, securables, columns, principals and options
 │       ├── completion_security_load.go # lazy permission vocabulary and typed security catalogs, shared async cache lifecycle
+│       ├── completion_authorization.go # ALTER AUTHORIZATION ON class::name: the securables whose owner can be changed
+│       ├── completion_control.go    # statement keywords where a control-of-flow body starts: after BEGIN, TRY/CATCH, ELSE, an IF/WHILE condition
+│       ├── completion_follow.go     # fixed words after a leading keyword or set operator (COMMIT TRAN, MERGE INTO, UNION ALL) and clause templates
+│       ├── completion_pivot.go      # inside a half-typed PIVOT/UNPIVOT clause: aggregates, the source's columns, FOR and IN
 │       ├── completion_ddl.go        # CREATE/ALTER/DROP headers: table column types, routine signatures and their first body keywords
+│       ├── completion_ddl_names.go # the names only DDL takes: indexes, triggers, sequences, synonyms; statistics, schemas, principals, filegroups, server triggers (read when first asked for)
+│       ├── completion_ddl_positions.go # past the name: a CREATE/ALTER/DROP's table, columns, constraints, CHECK/DEFAULT/filter expressions (sqlparse.DDLAt)
+│       ├── completion_settings.go   # SET, ALTER DATABASE ... SET and SCOPED CONFIGURATION: the option tables (values, version, platform) and what goes at each place (sqlparse.SettingAt)
+│       ├── completion_option_lists.go # options inside parentheses: WITH (...) and SET (...) of an index or table, ALTER DATABASE options' own groups (sqlparse.OptionListAt)
+│       ├── completion_option_names.go # the catalog names an option takes: HISTORY_TABLE =, STOPLIST =, MOVE TO
+│       ├── completion_table_hints.go # a table reference's WITH (...) hints by its role, conflicts left out, and the indexes INDEX and FORCESEEK name (sqlparse.TableHintsAt)
+│       ├── completion_trigger_events.go # a trigger's FOR/AFTER/INSTEAD OF events, the DDL event groups included (sqlparse.TriggerEventsAt)
 │       ├── completion_datatypes.go  # data-type positions elsewhere: DECLARE, CAST/CONVERT, ALTER TABLE columns, CREATE TYPE … FROM
 │       ├── completion_builtins.go   # the built-in function table (kind, call shape, version, Fabric) and the keyword lists indexed from it
 │       ├── completion_expressions.go # lightweight shared expression context: clause/frame analysis, CASE, DATEPART, scalar positions
+│       ├── completion_star_modifiers.go # Fabric DW star modifiers: EXCLUDE/REPLACE/RENAME/LIKE/NOT LIKE after * and their arguments
 │       ├── completion_calls.go      # suffix-preserving call edits and function templates for completed built-ins
 │       ├── completion_function_options.go # contextual AI/JSON argument clauses and function-option completion
 │       ├── completion_bulk.go       # OPENROWSET(BULK) options and values, gated by engine, format and parser version
@@ -398,16 +452,22 @@ gossms/
 │       │
 │       │  ── Activity Monitor ──
 │       ├── activity_monitor.go        # ActivityMonitor state: tabs, toolbar, per-tab scroll, teardown; implements layout.Panel
-│       ├── activity_monitor_draw.go   # tab/toolbar rows, dashboard canvas blit, both scrollbars
-│       ├── activity_monitor_input.go  # HandleKey/HandleMouse: tab switching, scrolling, gesture zones, scrollbar drags
+│       ├── activity_monitor_draw.go   # persistent TabGroup pages, header/toolbar data binding and domain dashboard render adapters
+│       ├── activity_monitor_canvas.go # per-tab native ChartCanvas bindings: render inputs, domain pin policy and Fabric extra-row controls
+│       ├── activity_monitor_input.go  # TabGroup event delegation and collector/option shortcuts
 │       ├── activity_monitor_history.go # activity.Store → HistoryView: one charts.Series per metric, colour roles
 │       ├── activity_monitor_sample.go  # activity.Store.Latest() → SampleView: bars, KPIs, memory composition
 │       ├── activity_monitor_tempdb.go # TempDB tab: space stack, per-file bars, top-session usage grid, configuration advisory
-│       ├── activity_monitor_instance.go # Instance tab (Azure editions only): the server's own pre-aggregated resource history, governor limits, job object
+│       ├── activity_monitor_instance.go # Instance tab (Managed Instance only): the server's own pre-aggregated resource history, governor limits, job object
 │       ├── activity_monitor_sources.go # App/warehouse binding and Fabric integration with the common feed lifecycle; feature state, controls, rendering and pin resolution live in fabricdw/
+│       ├── activity_monitor_waits.go # Waits tab: charts and ranking from the activity store
+│       ├── activity_monitor_waits_pane.go # Waits tab: chart canvas over the wait-type grid over the waiting-tasks grid it filters (ReportRegions)
 │       ├── activity_monitor_tooltip.go # click-pinned chart readout: each tab's bucket times for tuikit charts.Pin, which owns the pin (identity, drift, drop) and draws charts.DrawReadout (shared with the Detail Browser strip) and charts.DrawAxisCallout
 │       ├── activity_monitor_toolbar.go # toolbar cells per tab (rate, Pause/Continue, Refresh), overflow menu, and the collection-state summary and dashboard header
-│       ├── activity_monitor_proctab.go # Block and Sessions tabs: own connection, procedure lookup/install, Refresh + Install in master, the procedure's option switches (activity.ProcOption: Sessions' Sleeping Sessions / Additional Info), result grid, Kill Process
+│       ├── activity_monitor_kill.go # Kill Process and Show Live Execution Plan for the tabs that list sessions (Waits, Block, Sessions): fresh lookup, confirm, identity recheck, KILL
+│       ├── activity_monitor_proctab.go # Block and Sessions result grids: own connection, native procedure lookup/install, Refresh + Install in master, procedure options; Fabric Block bypasses procedures and native row actions
+│       ├── activity_monitor_filter.go # the / filter of Sessions and Block: terms and column:term over the read on screen, Block keeping each found session's chain, and its field over the status bar; Sessions' header sort
+│       ├── activity_monitor_block.go # Block-only logical SPIDs with display-only branches and documented lock-wait hints
 │       │
 │       │  ── Log File Viewer ──
 │       ├── log_viewer.go              # LogViewer state, construction and layout: the selectors, the filter field and the grid; implements layout.Panel
@@ -417,7 +477,13 @@ gossms/
 │       ├── log_viewer_files.go        # choosing files: the family menu, the file menu, the multi-file checklist, Export, and the App-level recycle/refresh entry points
 │       ├── log_viewer_draw.go         # toolbar row, entry grid, splitter, selected-entry details pane
 │       ├── log_viewer_input.go        # HandleKey/HandleMouse: filter/grid focus, details scroll, gesture zones
-│       ├── viewer_panel.go            # viewerPanel, the shell LogViewer and XEventViewer embed: toolbar row over grid + splitter + details pane, its layout, toolbar-cell paint, details scroll clamp
+│       ├── policy_history.go          # PolicyHistoryPanel (Policy Management ▸ View History): the policy and result selectors, the read, filter, export; one panel per server, re-pointed at another policy
+│       ├── policy_history_rows.go     # its rows, no widgets: a row per target joined with its evaluation, and the details pane's clauses with their values
+│       ├── policy_evaluate.go         # PolicyEvaluationPanel (Policy Management ▸ Evaluate): the policy checklist, the run (one policy after another, rows as they come, Stop), filter, export; one panel per server. The evaluator is gosmo's Policy.Evaluate
+│       ├── policy_evaluate_rows.go    # its rows, no widgets: a row per target, or one saying why a policy has none, and the details pane's text
+│       ├── ssis_operations_panel.go  # SSISOperationsPanel: active operations, executions, validations, all operations; one opened to its messages, executables or parameters, re-read while it runs; Stop; one panel per server
+│       ├── ssis_operations_rows.go   # its reads and rows, no widgets
+│       ├── viewer_panel.go            # viewerPanel, the shell LogViewer, PolicyHistoryPanel, PolicyEvaluationPanel and XEventViewer embed: toolbar row over grid + splitter + details pane; the F5/Escape keys and Export all but the last share
 │       ├── xevent_session_dialog.go   # New Session / Session Properties: what the four pages share (catalog, edited events and targets, async column reads, alterXESession), the page set, New Session's create
 │       ├── xevent_session_general.go  # their General page: name, New Session's template (gosmo.XESessionTemplates), startup, start/watch after create, causality
 │       ├── xevent_session_events.go   # their Events page: event library (search, category, channel), selected events, Configure — global fields, filter text + clause builder, event fields
@@ -434,18 +500,20 @@ gossms/
 │       ├── xevent_viewer_find.go      # Find (Ctrl+F, F3, Shift+F3 via the Edit menu's routing) and bookmarks (Ctrl+F2, F2, Shift+F2), over events in grid order, opening collapsed groups
 │       ├── xevent_viewer_export.go    # Export menu: CSV, tab-separated, a CREATE TABLE + INSERT script to a file or a new query window
 │       ├── xevent_viewer_settings.go  # Settings menu: the display (hidden columns, filter, grouping, aggregates) saved by name in config.XEventViewSettings, applied or deleted
+│       ├── xevent_deadlocks.go        # Deadlocks (Extended Events folder, Tools menu): the viewer on system_health's deadlocks, its read over internal/deadlock and its summary columns; the details pane's Deadlock section on any xml_deadlock_report event
 │       ├── xevent_merge.go            # Merge Extended Event Files: the prompt (Extended Events folder, File menu), the session-less viewer, the reader merging server .xel files by timestamp
-│       ├── log_search_dialog.go       # Log File Viewer search: a query the server runs across the archives, not a filter over what was read
+│       ├── log_search_dialog.go       # Form/FieldRow Log Viewer search: server-side texts/date range, validation and Search/Clear/Cancel
 │       │
 │       │  ── Query Store ──
 │       ├── query_store_reports.go     # the seven SSMS views: one table of title/description/default statistic/loader, and the typed rows (qsResult) both surfaces render — the Detail Browser's grid and the panel's chart
 │       ├── query_store_report_loaders.go # each view's loader (gosmo report → qsResult), the Query-Store-off rows, and the metric/statistic value formatting they share
-│       ├── query_store_panel.go       # QueryStorePanel state, construction and layout: the selectors' current values, the grids and the two splitters; implements layout.Panel
+│       ├── query_store_panel.go       # QueryStorePanel state and native ReportRegions tree: selectors, chart, grids and two retained splitters; implements layout.Panel
 │       ├── query_store_panel_toolbar.go # the two tool rows: each cell's label, its disabled reason, and the menu each selector pops
+│       ├── query_store_panel_choices.go # typed native choice bindings; Query Store values, eligibility and accepted-change handlers
 │       ├── query_store_panel_load.go  # the report read: the options the selections come to, the tracked-query set, the load, the plan pane's own read and the summary line
 │       ├── query_store_panel_plans.go # what the plan pane's selection can do: Force/Unforce, Show Plan, Compare Plans, Script the force
-│       ├── query_store_panel_draw.go  # the two toolbar rows, the bar chart, and the two grids either side of the splitters
-│       ├── query_store_panel_input.go # HandleKey/HandleMouse: grid focus, splitter keys, gesture zones
+│       ├── query_store_panel_draw.go  # domain toolbar/chart bindings; ReportRegions draws actual children
+│       ├── query_store_panel_input.go # native event delegation and report refresh/drill commands
 │       ├── query_store_series.go      # the panel's second chart mode: the cursor's query plotted per plan, interval by interval — a mode of the chart, not an eighth report
 │       ├── plan_compare_panel.go     # Compare Showplan: two plans of one query as two grids (operators, statement properties); implements layout.Panel
 │       ├── plan_compare_open.go      # Compare Showplan's entry points: the open plans, Compare Showplan... (a .sqlplan), Compare with ▸, the plan right-click menu
@@ -454,32 +522,44 @@ gossms/
 │       ├── panel_title.go               # shared title labels and padded, theme-highlighted Refresh button for Detail Browser and Activity Monitor
 │       ├── detail_browser.go            # Detail Browser, implements layout.Panel
 │       ├── detail_browser_runs.go       # the fetch lifecycle (detailRuns over latest, per-node pending tokens), the per-node-type dispatch and fetchNodeDetails
-│       ├── detail_browser_backfill.go   # bounded per-row backfill fan-out shared by the folder loaders below
+│       ├── detail_browser_backfill.go   # bounded per-row backfill fan-out, used by the dependencies list
 │       ├── detail_browser_server.go     # Server node: version/edition/paths/CPU/memory, then NUMA + disk volumes
-│       ├── detail_browser_databases.go  # Databases folder: name/state/recovery, then per-database size backfill
+│       ├── detail_browser_databases.go  # Databases folder: name/state/recovery, then one sys.master_files size read; Fabric DW catalog columns
 │       ├── detail_browser_logins.go     # Logins folder
+│       ├── detail_browser_login.go      # Login Details data/captions: identity, direct server roles, SID-based mappings, explicit server permissions and SQL-login status
 │       ├── detail_browser_tables.go     # Tables folder count/space backfill; Columns, Keys, Constraints, Indexes and Triggers metadata
-│       ├── detail_browser_object_pane.go # Configurable object selector, summary or read-only SQL editor, and embedded Details
+│       ├── detail_browser_object_pane.go # Object summary/definition and splitter; source tabs host the persistent Details child through TabGroup
+│       ├── detail_browser_user.go       # Read-only user identity, direct roles/permissions and schema/role ownership from existing gosmo APIs
+│       ├── detail_browser_user_pane.go  # User Details tab scope explanations for the shared read-only tab host
+│       ├── detail_browser_schema.go     # Schema Details: existing object-pane layout, schema-scoped object lists and explicit permissions, without tree drill-down
+│       ├── detail_browser_tabs.go      # Shared source TabGroup binding and SQL/results splitter policy; principals use GridTabs
+│       ├── detail_browser_roles.go     # Database Role Details data/captions: identity, direct members and parent roles, explicit permissions, owned schemas and roles
+│       ├── detail_browser_server_roles.go # Server Role Details data/captions: identity, direct members and parent roles, explicit SERVER permissions and owned server roles
+│       ├── detail_browser_dependencies.go # Shared Used by metadata backfill and read-only reference definitions; uses the existing object pane and input routing
 │       ├── detail_browser_table_summary.go # Table metrics and Fabric health summary
 │       ├── detail_browser_view_summary.go # View definition adapter for the shared SQL editor
-│       ├── detail_browser_module_definition.go # Procedure, function and DML/database/server trigger definitions for full-panel read-only Details
+│       ├── detail_browser_module_definition.go # Procedure/function SQL and Fabric external-function parameters for the shared object pane; full-panel trigger definitions
 │       ├── detail_browser_statistics.go # catalog-only statistics folders (Fabric creation flags; SQL Server counts) and a Fabric statistic's DBCC header
 │       ├── detail_browser_group_schema.go # Group by Schema in Details: a grouped folder's schemas with object counts, a schema group's objects (the folder's query narrowed)
 │       ├── detail_browser_storage.go    # Storage folders: partition functions and schemes
 │       ├── detail_browser_security.go   # server Security families that are not logins: Credentials, Audits, Server Audit Specifications
 │       ├── detail_browser_programmability.go # Programmability families: the Types folders and members, Assemblies, Rules, Defaults, Plan Guides
 │       ├── detail_browser_external.go   # External Resources: external data sources, file formats, libraries
+│       ├── detail_browser_azure_storage.go # an External Data Source's Azure Storage (ADLS/OneLake) folder listing, as the connection's Entra user or anonymously, and the Fabric DW OPENROWSET for a listed file
 │       ├── detail_browser_snapshots.go  # Database Snapshots folder and one snapshot
 │       ├── detail_browser_fulltext.go # full-text catalogs (population status), one catalog's indexed tables, stoplists and one stoplist's words, search property lists and one list's properties
 │       ├── detail_browser_replication.go # Replication folder (distributor config), Local Publications/Subscriptions, one publication (articles + subscriptions), one subscription
 │       ├── detail_browser_service_broker.go # the seven Service Broker families: each folder and its leaves, each leaf reusing its Properties page's finder
 │       ├── detail_browser_resource_governor.go # Resource Governor: stored vs in-force configuration, pool and group grids with live DMV counters (blank without VIEW SERVER STATE), one pool / group / external pool
 │       ├── detail_browser_database_mail.go # Database Mail: status, queues, profiles, accounts, latest failed items — each section "not visible" alone when its right is missing
+│       ├── detail_browser_policy_management.go # Policy Management: the Policies, Conditions (and System) and Facets grids, one facet with its dependent conditions and policies
+│       ├── detail_browser_ssis.go     # Integration Services: the dashboard (the catalog node), projects, packages with their last executions, environments and variables
 │       ├── detail_browser_xevents.go    # Extended Events: the Sessions folder (state, startup, events, targets, dropped), one session's events + targets, one target's settings + runtime counters
 │       ├── detail_browser_charts.go     # composition bars under the grid (a database's disk usage) and their pinned readout (charts.DrawReadout)
 │       ├── detail_browser_ops.go        # the pane's write path: Delete over the grid's block/Ctrl+click selection (SelectedRows, never SelectionBounds)
 │       ├── detail_browser_drill.go      # double-click navigation: a row selects the tree child it stands for (by row object key, else label), waiting for the folder's first load; Show Value otherwise; the server and database records' leading folder rows (childFolderRows)
-│       ├── detail_browser_sort.go       # header-click column sort of list views: the pane reorders rows and row objects together, numbers by value, placeholders last
+│       ├── detail_browser_sort.go       # native DataGrid data/key binding, typed SQL row identities and display decoration, per-node sort keys; no host permutation or reload snapshots
+│       ├── detail_browser_principal.go  # User/Login/Database Role/Server Role: shared GridTabs descriptors, flat-loader dispatch and domain-only guarded loading/cache/invalidation
 │       │
 │       │  ── SQL Server Agent ──
 │       ├── agent_common.go              # shared Job/Alert/Notify enum formatters, generic async enable/disable/delete plumbing for every Agent entity
@@ -488,8 +568,13 @@ gossms/
 │       ├── agent_detail.go              # Object Explorer Details grids for every Agent node type (server/job/schedule/alert/operator/activity/history/categories)
 │       ├── agent_reports.go             # the "SQL-only administration" folder's canned reports, plus the View History query behind a job's History action
 │       ├── agent_job_props.go           # Job Properties dialog: page-set wiring + General/Targets page definitions
-│       ├── agent_job_props_steps.go     # Job Properties Steps page: step grid, Start at Step, ordered update/delete/add/reorder apply
-│       ├── agent_job_step_panel.go       # the "Selected step" edit panel shared by Job Properties > Steps and New Job > Steps — the one mapping to and from a jobStepEdit
+│       ├── agent_job_props_steps.go     # Job Properties Steps page: agent_job_step_list.go's list plus Start at Step, ordered update/delete/reorder/insert apply
+│       ├── agent_job_step_list.go       # the job step list (grid, New/Insert/Edit/Delete/Move) shared by Job Properties > Steps and New Job > Steps; opens JobStepDialog and takes its result
+│       ├── agent_job_step_dialog.go     # Job Step Properties dialog (General, Advanced; Previous/Next through the list), opened over either job dialog; writes to the list, never to the server
+│       ├── agent_job_step_flow.go       # what a step does on success and failure: "go to step" kept as a reference to the step, numbered when shown or written
+│       ├── agent_job_step_type.go       # a job step's types: which JobStepDialog edits, their names, the proxies each can run as
+│       ├── agent_job_step_panel.go      # JobStepDialog's fields: the one mapping to and from a jobStepEdit
+│       ├── ssis_job_step.go            # the command of a job step that runs a catalog package: dtexec arguments as SSMS writes them
 │       ├── agent_job_props_schedules.go # Job Properties Schedules page: attach/detach toggle grid against every shared schedule on the server
 │       ├── agent_job_props_alerts.go    # Job Properties Alerts (job-response link toggle) and Notifications (e-mail operator/auto-delete condition) pages
 │       ├── agent_job_props_history.go   # Job Properties read-only History page: recent run-level outcomes + selected-run message detail
@@ -505,26 +590,35 @@ gossms/
 │       ├── new_operator_dialog.go       # New Operator, a single General page
 │       │
 │       │  ── Standalone dialogs ──
-│       ├── connect_dialog.go     # Connect dialog — state, focus ring, options/prefill, connect lifecycle
+│       ├── connect_dialog.go     # Connect dialog — TabGroup/Form composition, outer focus, options/prefill, show/hide
+│       ├── connect_dialog_buttons.go # Native split action group, live gates and connection-form validation
+│       ├── connect_dialog_connecting.go # Connect dialog — the attempt: connecting state, spinner, cancel
 │       ├── connect_dialog_history.go # Connect dialog — History pane: pre-fill, highlight sync, Delete/Profile, reload, row labels
-│       ├── connect_dialog_draw.go  # Connect dialog — two-pane/one-pane layout, tab bar, History pane and section rules
-│       ├── connect_dialog_input.go # Connect dialog — keys, buttons and the mouse ordering (overlays, tabs, then panes)
-│       ├── profile_dialog.go     # Connection Profile dialog (Connect dialog's Profile... button): the name the command line addresses a saved connection by, and its operation ceiling
+│       ├── connect_dialog_draw.go  # Connect dialog — responsive outer layout, hosted pages, History pane and shared sections
+│       ├── connect_dialog_input.go # Connect dialog — modal keys/buttons and scope capture; children route their own input
+│       ├── profile_dialog.go     # Connection Profile: native FormDialog over retained fields; profile name, operation ceiling and acceptance policy stay here
 │       ├── device_code_dialog.go # Microsoft Entra Device Code sign-in: the code + URL, open for exactly as long as the sign-in
 │       ├── find_replace_dialog.go # Edit > Find/Replace — tuikit's dialogs.FindReplaceDialog aimed at the active query editor; F3/Shift+F3/Ctrl+F3 and the XEvent viewer redirect
-│       ├── filter_dialog.go      # Object Explorer > Filter Settings — one operator/value row per filterable property
-│       ├── options_dialog.go     # Tools > Options — icon style, max cell length, IntelliSense on/off, saved to config.json
+│       ├── go_to_line.go         # Edit > Go to Line (Ctrl+G): the shared line prompt over the active query editor
+│       ├── filter_dialog.go      # Object Explorer > Filter Settings (a propsheet.FormDialog) — one propsheet.FieldsRow operator/value row per filterable property
+│       ├── styled_lines_row.go   # styledLinesRow: an unfocusable propsheet.Row of fixed styled text lines, Filter Settings' header
+│       ├── options_dialog.go     # Tools > Options — a propsheet.PropertySheet, one page per settings group, saved to config.json
 │       ├── query_list_dialog.go  # Tools > Query List — switch between open query panels (a dialogs.ListDialog)
+│       ├── object_search_dialog.go # View > Search Objects (Ctrl+P): names, columns or definitions in one database or all, debounced or on Enter; script, select from or open the Properties of a result, a definition's at the text found
+│       ├── object_search_goto.go # Search Objects' Go To: the folders leading to each kind of object, and the walk that loads them, re-reads a stale one and offers to clear a filter in the way
 │       ├── tasks_dialog.go       # Tools > Background Tasks — live task list + Cancel (a dialogs.ListDialog)
 │       ├── help_dialog.go        # F1 help modal — helpLines in a dialogs.TextDialog
 │       ├── status_history_dialog.go  # running, timestamped, capped log of status-bar messages
-│       ├── update_check.go       # Help > Check for Updates — GitHub releases API + semver compare
+│       ├── update_check.go       # Help > Check for Updates — GitHub releases API + semver compare; what it offers follows version.InstallChannel
 │       ├── update_dialog.go      # UpdateDialog — shows installed vs. latest release
 │       ├── properties_dialog.go  # About + Object Dependencies (wraps dialogs.PropertiesDialog, the flat viewer)
 │       │
 │       │  ── Properties dialogs (propsheet-based) ──
 │       ├── prop_dialog.go        # PropDialog — app orchestration for propsheet.PropertySheet on an existing object (show, lazy per-page loads and their runs, page actions, read-only gating)
 │       ├── prop_apply.go         # PropDialog's write path: dirty-diff Apply and Script Changes, the commit-tracking step runner, commitRename, and applyPlan for a dialog whose pages' writes are ordered across pages
+│       ├── server_warnings.go    # Which of the server's informational messages an Apply or New dialog adds to its success line (serverWarnings), fed by gosmo.WithMessages
+│       ├── prop_detail_edit.go   # onDetailEdit/previewEdit: a list's grid row follows the detail fields below it as they are edited
+│       ├── rights_written.go     # after an Apply that changed a grant, an owner or a role membership: which cached rights to forget, and the re-probe the menus and banners wait on
 │       ├── new_object_dialog.go  # newObjectDialog — the shell behind the New <object> dialogs (one prefetch, all pages built at once, ordered create pipeline, Script Changes)
 │       ├── name_set.go           # nameSet/nameMap: name sets and maps keyed by gosmo.NameKey under the scope's collation (server, database or msdb), so they agree with gosmo.SameName
 │       ├── pending_edits.go      # newPendingEdits: the master-detail pages' pending-edit list (tuikit's propsheet.PendingEdits) comparing names under the scope's collation; pendingNamesRefusal (pendingRefusal over a list): their pre-Apply check of renames and of names a removal frees only on Apply
@@ -534,6 +628,7 @@ gossms/
 │       ├── perm_state.go        # the Grant/Grant With Grant/Deny/(none) cell state, the orig→current transition each one needs, and the per-scope gosmo adapters — shared by every permissions grid below
 │       ├── securables_matrix.go  # generic database-securable Grant/Deny/Revoke grid + the shared Securables page for a user or database role
 │       ├── membership_page.go    # shared Members page (add/remove principals) for Database Role and Server Role Properties
+│       ├── role_row_locks.go     # locks the role-grid rows the connected login may not change (Login > Server Roles, User > Membership)
 │       ├── owner_transfer_page.go # shared owner-transfer page behind Schema Ownership and Owned Roles
 │       ├── server_permissions_matrix.go # server-scope securables grid, used by Server/Login/Server Role Properties
 │       ├── effective_perms_page.go # read-only Effective Permissions page for a database principal (database/schema/object scope) and for a login
@@ -556,10 +651,11 @@ gossms/
 │       ├── ag_dashboard.go                  # Always On dashboard panel: refresh loop, estimated data loss / recovery time, replica issues
 │       ├── ag_dashboard_draw.go             # Always On dashboard: layout and drawing
 │       ├── ag_dashboard_all.go              # Always On dashboard's all-groups view (the Always On root's Show Dashboard): per-group rollup and its issues column
+│       ├── ag_delete.go                     # Delete Availability Group: the whole group through its primary, or only this instance's stale entry
 │       ├── ag_props.go                      # Availability Group Properties: page set, General page, agOnPrimary (every page reads and writes through the primary)
 │       ├── ag_props_backup.go               # Availability Group Properties > Backup Preferences page
 │       ├── ag_props_routing.go              # Availability Group Properties > Read-Only Routing page; routing-list text parser and the three-phase apply order
-│       ├── alwayson_menu.go                 # Always On context menus and operations: add/remove database, suspend/resume, listener, remove replica, delete group, failover (with the cluster-type refusal)
+│       ├── alwayson_menu.go                 # Always On context menus and operations: add/remove database, suspend/resume, listener, remove replica, failover (with the cluster-type refusal)
 │       ├── ag_add_database_dialog.go        # Add Database to Availability Group: eligibility split and the reason each database was left out
 │       ├── ag_add_replica_dialog.go         # Add Replica: the endpoint URL read through Connect (the instance's own @@SERVERNAME), then made editable
 │       ├── ag_add_listener_dialog.go        # New Availability Group Listener: DNS name, port, DHCP or one address per subnet
@@ -599,6 +695,19 @@ gossms/
 │       ├── key_props.go          # Primary/Unique Key Properties, reusing most of Index Properties' pages
 │       ├── fk_props.go           # Foreign Key Properties: single read-only General page
 │       ├── partition_props.go    # read-only Properties for a partition function and a partition scheme
+│       ├── policy_management_props.go  # Policy Management Properties — Enabled (sysadmin only, not on Express), history retention, log on success
+│       ├── policy_category_props.go    # Manage Policy Categories — add, rename, remove, mandate for every database; one transaction, read-only without the right
+│       ├── policy_props.go             # Policy Properties — General and Description; read-only for a system policy
+│       ├── policy_export.go            # Export Policy — a policy as the XML file SSMS writes (the format is gosmo's)
+│       ├── policy_editor.go            # the General page and texts New Policy and Policy Properties share: check condition, targets grid, evaluation mode, schedule, server restriction, and what each rules out
+│       ├── policy_targets.go           # its targets model, no widgets: target sets with a condition per level, as grid lines and as a write takes them
+│       ├── policy_condition_props.go   # Condition Properties — expression, description, dependent policies; read-only for a system condition
+│       ├── policy_facet_props.go       # Facet Properties, read-only — the facet and its properties from gosmo's catalogue, dependent policies and conditions from the server
+│       ├── ssis_catalog_props.go      # Catalog Properties (SSISDB) — encryption, cleanup, logging level; also ssisRefusal and the Permissions page its contents share
+│       ├── ssis_environment_props.go  # Folder Properties and Environment Properties — description, variables with sensitive values masked, permissions
+│       ├── ssis_project_props.go      # Project Properties, which Configure opens at Parameters — parameters, connection managers, environment references, permissions
+│       ├── policy_condition_editor.go  # the Expression editor New Condition and Condition Properties share: clause grid, Add/Insert/Remove/Group/Ungroup, the selected clause's fields
+│       ├── policy_condition_clauses.go # its model, no widgets: an expression tree as clauses and groups and back, typed values by property type
 │       ├── security_policy_props.go # read-only Properties for a row-level security policy (state is the context menu's Enable/Disable)
 │       ├── column_key_props.go   # Properties for the two Always Encrypted keys — the master key read-only, the column encryption key rotating its master key via ADD/DROP VALUE
 │       ├── credential_props.go   # Credential Properties: identity and the secret (write-only)
@@ -667,6 +776,13 @@ gossms/
 │       ├── new_database_audit_specification_dialog.go # New Database Audit Specification — the audit to bind to, its action groups and its per-securable actions
 │       ├── new_database_scoped_credential_dialog.go   # New Database Scoped Credential
 │       ├── new_fulltext_catalog_dialog.go       # New Full-Text Catalog — owner, default, accent sensitivity
+│       ├── new_policy_dialog.go                 # New Policy (Policy Management) — name, the shared policy editor and texts; one write creates it with its targets
+│       ├── import_policy_dialog.go              # Import Policy (Policy Management ▸ Policies) — reads a policy file, shows what each object in it meets on the server, asks before replacing; one transaction
+│       ├── create_ssis_catalog_dialog.go       # Create Catalog — what the server lacks, CLR consent, startup clean-up, master key password, the steps; offers the key's backup after
+│       ├── deploy_ssis_project_dialog.go       # Deploy Project — an .ispac on this machine or a catalog project, reviewed, into a folder; a failure shows what its operation logged
+│       ├── execute_ssis_dialog.go              # Execute Package (environment, parameters for the run, logging, 32-bit), Create Job from the same choices, and Validate
+│       ├── ssis_object_dialogs.go              # New Folder, New Environment, Project Versions, Export Project
+│       ├── new_policy_condition_dialog.go       # New Condition (Policy Management) — name, facet, the shared expression editor, description; one statement
 │       ├── new_fulltext_stoplist_dialog.go      # New Full-Text Stoplist — empty, from the system stoplist or a copy of one (this database or another)
 │       ├── new_fulltext_property_list_dialog.go # New Search Property List — empty or a copy of one, in this database or another
 │       ├── new_fulltext_copy_source.go          # the two dialogs' "Copy from database" picker: another database's lists read once when chosen, latest-only, CONNECT asked first
@@ -677,12 +793,13 @@ gossms/
 │       ├── backup_common.go      # helpers shared by the Backup and Restore dialogs
 │       ├── server_filesystem.go  # dialogs.FileSystem over gosmo — what Browse lists is the SQL Server host's disks, not this machine's
 │       ├── backup_dialog.go      # Back Up Database dialog — options form + in-place progress
-│       ├── backup_dialog_draw.go # Back Up Database rendering
 │       ├── backup_dialog_input.go # Back Up Database HandleKey/HandleMouse
 │       ├── backup_dialog_actions.go # Back Up Database actions: browse destination, Validate, Script, Start Backup (destination check, run, verify), button dispatch
+│       ├── backup_dialog_buttons.go # Declarative native form actions; SQL handlers stay in the dialog
 │       ├── restore_dialog.go     # Restore Database dialog — options form, backup-set inspection
 │       ├── restore_dialog_draw.go  # Restore Database rendering
 │       ├── restore_dialog_input.go # Restore Database HandleKey/HandleMouse
+│       ├── restore_dialog_buttons.go # Native form, inspection, file-location and progress action groups
 │       ├── restore_dialog_ops.go # Restore Database's background-task execution + history/file-list lookups
 │       ├── restore_dialog_plan.go # Restore's plan from history: the plan entry, its preview, the optional tail-log backup, and running or scripting the full → differential → log sequence
 │       └── restore_dialog_files.go # Restore's File Locations view: the three relocation choices, the per-file preview and the MOVE clauses behind it
@@ -706,6 +823,14 @@ cannot reach `App`, so the fail-open rule cannot acquire a dependency on app
 state.
 
 ## Common tasks
+
+### Splitting a large file
+
+Over ~900 non-test lines is a prompt to split a file (not a defect) when a
+change lands there anyway, along its own section comments: extract by exact
+line range, diff byte-for-byte against the original, then delete the source.
+A new `internal/tui` file needs a § Package map row in the same commit
+(`TestPackageMapListsEveryTUIFile`).
 
 ### Adding a new dialog
 
@@ -760,12 +885,36 @@ This section is how goSSMS's routers follow it.
 `App.handleMouse` keeps a gesture-wide `core.PressLatch` (`App.buttonPress`,
 set and cleared from the raw event before positional branching) to tell a fresh press
 from a continuation, and records the claiming region in `App.gestureOwner`
-(`app_events.go`). Every other router holds its own `core.Gesture[Z]` as
+(`app_events.go`). Other application routers hold `core.Gesture[Z]` as
 `dragZone`: `propsheet.PropertySheet` (inside tuikit), and `QueryPanel`,
-`LogViewer`, `XEventViewer`, `QueryStorePanel`, `ReplicationMonitorPanel`,
-`PlanComparePanel`, `ActivityMonitor`, `DetailBrowser` and `AGDashboard`.
-`ActivityMonitor`, `DetailBrowser` and `AGDashboard` read `Owner()` instead of
-`Route`, because their grids take the wheel mid-gesture.
+`LogViewer`, `XEventViewer` and `DetailBrowser`.
+`DetailBrowser` reads `Owner()` instead of `Route`, because its grid takes
+the wheel mid-gesture.
+Query Store, Replication Monitor, PlanCompare and Always On declare persistent
+native `containers.ReportRegions` trees. The composition owns real child
+placement, clipping, splitters, focus, overlays, release and capture. Always On
+retains content-sized sections, data-space focus eligibility and local
+held-wheel forwarding; the outer App wheel policy is unchanged. SQL, collection,
+commands and borrowed-resource lifetime remain in the application.
+Activity Monitor delegates chrome/page capture, cancellation and overlay routing
+to its persistent tuikit `TabGroup`. Each dashboard hosts a persistent native
+`charts.ChartCanvas`, which owns the buffer/cache, viewport, scrollbar/input
+mechanics and render-hit-readout ordering. The leaf supplies existing domain
+renderers, pin policy and Fabric's extra controls, forwarding its fresh/held
+verdict to the native canvas; procedure leaves host the existing `DataGrid`.
+History declares its four sections through native `ChartSections`; tuikit owns
+stacking, clipping, panel fallback and hit aggregation. The Waits section binds
+`NarrowPanel: 1` so its wait chart, not CPU, survives the single-panel layout.
+Metric groups, fixed scales, sample time and SQL/collector policy remain here.
+Sample also declares its four groups: native `ChartSidePanel` bounds Load Factor
+beside Waits using the vertical chart's preferred width, and native
+`StackedBar.Panel` sizes the memory snapshot from its clipped allocation.
+Section placement, plot insets and hit aggregation are not host callbacks.
+QueryPanel's outer gesture distinguishes editor, splitter and results group;
+the persistent `TabGroup` owns all capture and routing within the lower region.
+It hosts one shared Grid/Text control plus the actual Messages editor and
+PlanView, and owns the strip/content/footer partition. Query retains data
+binding, SQL-aware sorting and the editor/results focus ring.
 
 `App` also snapshots the modal layer per gesture (`gestureOverlay`, a
 `core.OverlayGuard` over `overlaySnapshot`) and drops held `Button1` across a
@@ -796,11 +945,12 @@ takes any `core.MouseHandler`, but every `Claim` here is a text field).
 A background goroutine reports with `App.postAndWake(fn)` — never
 `a.wake.Queue` then `wakeEventLoop` by hand. The mechanism is tuikit's
 `loop.Poster` (`App.wake`): `postAndWake`, `drainPending`, `wakeEventLoop`
-and `quit` are one-line forwards to its `Post`, `Drain`, `Wake` and `Close`,
+are forwards to its `Post`, `Drain` and `Wake`; `quit` first cancels listing
+registries and closes Details, then calls `Close`,
 which hold the coalesced non-blocking wakeup and the gate ordering
 `screen.Fini()` against a wake in flight. The wakeup must be sent *outside* the posted
-closure, from the background goroutine: `Run()` drains callbacks only when it
-wakes for an `EventQ()` event, so a wakeup nested in the closure waiting to be
+closure, from the background goroutine: `Run()`'s `loop.EventLoop` (wired by
+`App.eventLoop`) drains callbacks only when it wakes for an `EventQ()` event, so a wakeup nested in the closure waiting to be
 drained never fires, and the result sits until an unrelated keypress. Shipped
 bug: Object Explorer nodes stuck on "Loading...", in every async path at the
 time.
@@ -865,6 +1015,10 @@ selects on — is released by `defer` *inside* `fn`, not by `repair`.
 on entry, else the elapsed-time redraw (`App.animateUntil`) wakes the loop
 every second forever.
 
+The live DMV poller checks completion again after its wait, before starting
+another read. A sample already in flight when the query finishes remains
+eligible for reporting.
+
 When the latch is a plain busy flag guarding a single-flight button, let
 tuikit's **`loop.Runner.GoOnce`** own it instead (`a.runner().GoOnce`): it
 sets the flag, and releases it in the posted result callback or, on a panic,
@@ -907,15 +1061,23 @@ cancelled fetches it moved past.
   run's context — cancelled, not dropped, or it stays registered on its parent
   (timer armed, for `BeginTimeout`) for every run ever started.
 - **`Cancel`** stops the run **without** superseding it — a result already in
-  flight still lands (a panel's `Close`; `Begin` does it before starting the
-  replacement). **`Abandon`** supersedes too — for a result with nowhere to go
-  (node left the tree, selection cleared). Using `Cancel` for `Abandon` is the
+  flight still lands (a stopped feed's final batch; `Begin` does it before
+  starting the replacement). **`Abandon`** supersedes too — for a result with nowhere to go
+  (panel closed, node left the tree, selection cleared). Using `Cancel` for `Abandon` is the
   easy mistake: the run stops but its `Done` still reports current.
 - **`seq` is never reset.** A per-showing counter restarting at 0 lets the
   previous showing's first result pass the next showing's guard (the R5 bug).
   The zero value is usable; clear with `Abandon`, never re-zero.
 
 All methods run on the UI goroutine; no locking.
+
+For a single-result read, `loop.RunLatest` composes Begin, Runner.GoRepair,
+Post and Done. Dependencies, Attach file-list reads and Query Store reports
+use it. The caller supplies a request snapshot, timeout, optional eligibility
+and panic repair, and result presentation. The helper releases the current
+context before eligibility and rejects obsolete completions and repairs.
+Cancel still permits a queued result; close or a superseding no-read request
+uses Abandon. Progressive reads and writes keep their existing orchestration.
 
 `PropDialog` is the one site keeping the halves apart: `propsheet.PropertySheet`
 already numbers page loads with its own `seq`, so a `latest` per page would
@@ -929,15 +1091,46 @@ loading, since the host was never told the first load was superseded.
 `pending` map; its `stop`/`supersede` shadow `Cancel`/`Abandon` so a caller
 can't stop a run and leave its pending entry behind.
 
-## Developing against local gosmo and tuikit checkouts
+Tables and its four family folders, Views, Procedures and Functions (including
+their system folders and External Functions), a database's Users and the server's Databases folder share immutable typed records and
+one connection-bounded producer between tree and Details (`explorer_listings.go`).
+Consumers share a live read, or raw records Details retains; a tree-only load
+that already finished keeps none for a later Details selection.
+The tree keeps its original latest token/deadline and materializes fresh nodes
+in a worker; an unsuccessful primary uses the original loader at most once on
+the remaining budget. Other child loaders retain their legacy route.
+Completed raw data is an optional Details result/current sidecar, not a second
+cache. Refresh and catalog writes retire sources before the outer batch starts
+replacement tree/Details reads; grouping only replaces projections and keeps
+loaded object identities. A schema group's data refresh marks its canonical
+listing owner stale. Its drill transfers fresh raw before retiring synthetic
+groups; same-group reselection preserves only an unchanged row/revision request.
+Worker outcomes close independently of UI delivery, and shutdown synchronously
+cancels registrations before closing the poster.
+Tree-token and Details-run ownership are separate from listing eligibility:
+a closed peer with a still-visible folder ends its current load with an
+uncached error, never stale data.
+Provider panics end Details without caching an error, so reselect can retry.
+Table-child writes refresh the Tables aggregates as projections, while their
+changed child catalogs still receive data invalidation. Actual table changes
+retire raw; mixed writes batch both paths before refetch, with data taking priority.
+Table Properties explicitly marks listing-neutral pages. Snapshot all dirty-page
+capabilities before Apply resets forms; Permissions and mixed saves remain data
+invalidations because they can change catalog visibility.
+Module folders preserve Created/Modified fields and function types without
+aggregate reads; flat and schema projections share the same source. Object
+Properties include the canonical listing owner even when the object's direct
+parent is an uncached schema group.
+
+## Developing against local gosmo, tuikit and gokit checkouts
 
 The `dev-with-local-gosmo` skill and `CLAUDE.md` own this. In short: `go.mod`'s
-`replace github.com/radix29/gosmo => ../gosmo` and
-`replace github.com/radix29/tuikit => ../tuikit` are **active** in development
-and `require` is only a floor (tuikit's is a `v0.0.0-…` placeholder until its
-first tag), so a clone without the siblings does not build, and odd behaviour
+`replace github.com/radix29/gosmo => ../gosmo`,
+`replace github.com/radix29/tuikit => ../tuikit` and
+`replace github.com/radix29/gokit => ../gokit` are **active** in development
+and `require` is only a floor, so a clone without the siblings does not build, and odd behaviour
 may come from uncommitted or untagged library code (`git -C ../gosmo
-status`/`log`, likewise `../tuikit`). At release: tag and push each library,
+status`/`log`, likewise `../tuikit` and `../gokit`). At release: tag and push each library,
 bump its `require`, comment out its `replace`, build and test clean, then tag
 gossms.
 
@@ -950,6 +1143,7 @@ Direct requires in `go.mod`:
 | [github.com/gdamore/tcell/v3](https://github.com/gdamore/tcell) | Terminal rendering, keyboard & mouse events |
 | [github.com/radix29/gosmo](https://github.com/radix29/gosmo) | SQL Server management objects |
 | [github.com/radix29/tuikit](https://github.com/radix29/tuikit) | Widgets, dialogs, layout, charts — the TUI library under `internal/tui`; sibling checkout via `replace`, as gosmo |
+| [github.com/radix29/gokit](https://github.com/radix29/gokit) | Standard-library-only helpers, sibling checkout via `replace`: `fileutil` (WriteAtomic, WithLock — config.json, gossms.key, tracked queries, saved scripts, the audit log; OpenLog — gossms.log's startup rotation and owner-only mode), `secret` (gossms.key and AES-GCM Seal/Open — saved passwords; the per-connection AAD and its v2–v4 prefixes stay in `config/secret.go`), `textenc` (the one BOM-driven text decoder: File > Open/Save, `--file`, data import, .sqlplan), `textutil` (OneLine/Collapse/Visible, Nullable, AllDigits), `slicex` (Map, IndexOr: the slice helpers the standard library's `slices` leaves out), `export` (CSV/TSV RecordWriter and its inverse RecordReader, JSON/XML result writers; gossms maps SQL Server types to its Kinds with `sqltext.ExportKind`), `format` (the JSON and XML formatters behind `internal/format`) |
 | [github.com/microsoft/go-mssqldb](https://github.com/microsoft/go-mssqldb) | The SQL Server driver, which gosmo connects through; `internal/query` imports it only for `NullUniqueIdentifier` (a GUID's grid text). `GO` splitting is `sqltext.SplitBatches` |
 | [github.com/golang-sql/sqlexp](https://github.com/golang-sql/sqlexp) | Interleaved result-set/message stream, so PRINT and errors arrive in order — `internal/query` |
 | [github.com/clipperhouse/displaywidth](https://github.com/clipperhouse/displaywidth) | Terminal column width: `core.DisplayWidth` wraps it, and `internal/cli` calls it directly (no tcell there) |

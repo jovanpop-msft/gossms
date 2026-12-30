@@ -7,7 +7,6 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/xevent"
 	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/theme"
 )
 
 // xevent_viewer_draw.go renders the Extended Events viewer: the toolbar row,
@@ -27,69 +26,33 @@ const (
 
 // Draw renders the panel (Panel interface).
 func (v *XEventViewer) Draw(s tcell.Screen) {
+	v.DrawContent(s)
+	v.DrawOverlay(s)
+}
+
+func (v *XEventViewer) DrawContent(s tcell.Screen) {
 	// The labels carry state (Stop/Start, Pause/Resume), so the cells are
 	// relaid out every frame: a rect sized for the old label would leave the
 	// next cell overpainting this one's tail.
 	v.refreshToolLabels()
-	v.layoutTools()
 	if v.profiler {
-		drawPanelTitle(s, v.rect, connectionHeader(v.app, v.host), v.active, false, false)
+		v.frame.SetHeader(panelHeader(connectionHeader(v.app, v.host), v.Focused(), false, false))
 	}
-	v.drawToolbar(s)
-	v.grid.Draw(s)
-	v.splitter.Draw(s)
-	v.drawDetails(s)
-	// Last: the grid's cell menu and value popup draw outside its rect.
-	v.grid.DrawOverlay(s)
+	v.frame.DrawContent(s, "")
 }
 
-// drawToolbar paints the toolbar row.
-func (v *XEventViewer) drawToolbar(s tcell.Screen) {
-	v.tools.Draw(s, v.toolRect, nil, false)
-}
+func (v *XEventViewer) DrawOverlay(s tcell.Screen) { v.frame.DrawOverlay(s) }
 
-// drawDetails paints the selected event below the splitter.
-func (v *XEventViewer) drawDetails(s tcell.Screen) {
-	r := v.detailRect
-	style := theme.StyleDefault()
-	e, ok := v.selectedEvent()
-	if !ok {
-		v.detail.DrawEmpty(s, r, style, "No event selected")
-		return
-	}
-	lines := v.detailLines(e, r.W-2)
-	dim := style.Foreground(theme.Active().TextDim)
-	v.detail.Draw(s, r, style, lines, func(i int) tcell.Style {
-		// Section headings ("Fields", "Actions") stand out from the rows.
-		if lines[i] == xeFieldsHeading || lines[i] == xeActionsHeading {
-			return dim
-		}
-		return style
-	})
-}
-
-// detailLines is the details pane's text for e at width w, cached per
-// (event, width) — the wrap of a big value is the pane's only real cost, and
-// the draw and every scroll step ask for it.
+// detailLines supplies domain text; InfoPane caches it by event and width.
 func (v *XEventViewer) detailLines(e *xevent.Event, w int) []string {
 	if w < 12 {
 		return nil
 	}
-	if e == v.detailCacheEvent && w == v.detailCacheWidth {
-		return v.detailCache
-	}
-	lines := v.eventLines(e, w)
-	v.detailCacheEvent, v.detailCacheWidth, v.detailCache = e, w, lines
-	return lines
+	return v.eventLines(e, w)
 }
 
-// invalidateDetailCache forces the next detailLines to rebuild.
-func (v *XEventViewer) invalidateDetailCache() {
-	v.detailCacheEvent, v.detailCache = nil, nil
-}
-
-// eventLines renders e as the details pane shows it — the event, then its
-// fields and its actions as name/value rows, each value wrapped under its
+// eventLines renders e as the details pane shows it — the event, a deadlock's
+// account of itself (xevent_deadlocks.go), then its fields and its actions as name/value rows, each value wrapped under its
 // name. w <= 0 renders unwrapped and uncut, for Copy Event Details.
 func (v *XEventViewer) eventLines(e *xevent.Event, w int) []string {
 	lines := []string{
@@ -110,6 +73,7 @@ func (v *XEventViewer) eventLines(e *xevent.Event, w int) []string {
 			lines = append(lines, xeValueLines(val, nameW, w)...)
 		}
 	}
+	lines = append(lines, deadlockLines(e, v.databaseNames, w)...)
 	section(xeFieldsHeading, e.Fields)
 	section(xeActionsHeading, e.Actions)
 	return lines

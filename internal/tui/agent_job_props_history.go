@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
@@ -38,10 +39,7 @@ func pageJobHistory(d *PropDialog, sc *db.ServerConn, jobName *string) propPage 
 			}
 
 			cols := []string{"Date/Time", "Outcome", "Duration"}
-			rows := make([][]string, len(runs))
-			for i, r := range runs {
-				rows[i] = []string{r.date, r.outcome, r.duration}
-			}
+			rows := slicex.Map(runs, func(r *jobHistoryRun) []string { return []string{r.date, r.outcome, r.duration} })
 			grid := controls.NewDataGrid()
 			grid.SetData(cols, rows)
 
@@ -49,24 +47,11 @@ func pageJobHistory(d *PropDialog, sc *db.ServerConn, jobName *string) propPage 
 			outcomeStatic := propsheet.Static("Outcome", "")
 			durationStatic := propsheet.Static("Duration", "")
 			messageStatic := propsheet.Static("Message", "")
-			syncFromSelection := func(row int) {
-				if row < 0 || row >= len(runs) {
-					dateStatic.SetValue("")
-					outcomeStatic.SetValue("")
-					durationStatic.SetValue("")
-					messageStatic.SetValue("")
-					return
-				}
+			detail := propsheet.NewStaticBlock(dateStatic, outcomeStatic, durationStatic, messageStatic)
+			detail.BindGrid(grid, func(row int) []string {
 				r := runs[row]
-				dateStatic.SetValue(r.date)
-				outcomeStatic.SetValue(r.outcome)
-				durationStatic.SetValue(r.duration)
-				messageStatic.SetValue(r.message)
-			}
-			grid.OnSelectRow = syncFromSelection
-			if len(runs) > 0 {
-				syncFromSelection(0)
-			}
+				return []string{r.date, r.outcome, r.duration, r.message}
+			})
 
 			viewFullBtn := widgets.NewButton("View Full History", func() {
 				d.app.showAgentJobHistory(sc, *jobName)

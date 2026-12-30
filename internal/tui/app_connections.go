@@ -13,6 +13,7 @@ import (
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/query"
+	"github.com/radix29/tuikit/loop"
 )
 
 // ---- Connection management ----
@@ -65,10 +66,13 @@ func (a *App) connectServer(ctx context.Context, opts config.Connection, phase f
 			// Expanded immediately, as SSMS opens a new connection.
 			a.explorer.ExpandNode(a.addServerRoot(sc))
 			info := sc.Server.Info()
-			a.setStatus(fmt.Sprintf("Connected to %s  |  %s %s", opts.Server, info.Edition, info.ProductVersion))
+			a.setStatus(fmt.Sprintf("Opened Object Explorer connection to %s  |  %s %s", opts.Server, info.Edition, info.ProductVersion))
 			a.warnIfUnsupported(info)
 			a.ensureSysCompletionInventory(sc)
 			a.ensureCompletionDirectory(sc)
+			if sc.IsFabricDW() {
+				a.safego("looking up the Fabric workspace", func() { warmOneLakeWorkspace(context.Background(), sc) })
+			}
 			a.rememberConnection(opts)
 			a.connectStartupPanel(sc)
 		})
@@ -178,6 +182,9 @@ func (a *App) signInPhase(ctx context.Context, opts config.Connection, phase fun
 	}
 	report := func(status, label string) {
 		a.postAndWake(func() {
+			if ctx.Err() != nil {
+				return
+			}
 			a.setStatus(status)
 			if phase != nil {
 				phase(label)
@@ -234,6 +241,13 @@ func tidyErrorText(msg string) string {
 // reads never queue behind a query. The panel starts in the session's
 // DB_NAME(), the login default if none was asked.
 func (a *App) connectForQueryPanel(qp *QueryPanel, sc *db.ServerConn, database string, onConnected func()) {
+	a.connectForQueryPanelUsing(qp, sc, database, nil, onConnected, db.Connect)
+}
+
+// connectForQueryPanelUsing is connectForQueryPanel with dialQueryPanel's done
+// (QueryPanel.reconnectLost reports the outcome in Messages) and the dial.
+func (a *App) connectForQueryPanelUsing(qp *QueryPanel, sc *db.ServerConn, database string, done func(err error) bool,
+	onConnected func(), dial func(context.Context, config.Connection, db.Role) (*db.ServerConn, error)) {
 	opts := sc.CloneOpts()
 	if database != "" {
 		opts.Database = database
@@ -252,7 +266,7 @@ func (a *App) connectForQueryPanel(qp *QueryPanel, sc *db.ServerConn, database s
 	if parent.Err() != nil {
 		parent = context.Background()
 	}
-	a.dialQueryPanel(parent, qp, opts, a.queryPanelProfile(qp, sc), nil, nil, onConnected)
+	a.dialQueryPanelUsing(parent, qp, opts, a.queryPanelProfile(qp, sc), nil, done, onConnected, dial)
 }
 
 // queryPanelProfile is the profile name a query panel connecting from sc shows,
@@ -276,12 +290,20 @@ func (a *App) queryPanelProfile(qp *QueryPanel, sc *db.ServerConn) string {
 // the saved profile opts came from ("" for none), which the connection bar
 // shows in place of the server.
 //
-// phase and done are the dialog's, as for connectServer: phase (nil from
+// phase and done are the dialog's, as for connectServer, or done is
+// QueryPanel.reconnectLost's (through connectForQueryPanelUsing): phase (nil from
 // connectForQueryPanel) also runs the sign-in phase first; done reports whether
 // the caller still wants the attempt, and a failure it still wants gets an
 // alert as well as the status bar.
 func (a *App) dialQueryPanel(ctx context.Context, qp *QueryPanel, opts config.Connection, profile string,
 	phase func(label string), done func(err error) bool, onConnected func()) {
+	a.dialQueryPanelUsing(ctx, qp, opts, profile, phase, done, onConnected, db.Connect)
+}
+
+func (a *App) dialQueryPanelUsing(ctx context.Context, qp *QueryPanel, opts config.Connection, profile string,
+	phase func(label string), done func(err error) bool, onConnected func(),
+	dial func(context.Context, config.Connection, db.Role) (*db.ServerConn, error)) {
+	ctx, seq := qp.connectRun.Begin(ctx)
 	// qp.database is left alone until the dial succeeds: a failed or cancelled
 	// attempt keeps the previous connection, and pairing it with the attempt's
 	// database would send Reconnect, IntelliSense and the next Connect prompt
@@ -289,19 +311,28 @@ func (a *App) dialQueryPanel(ctx context.Context, qp *QueryPanel, opts config.Co
 	qp.connectingTo, qp.connectingDB = cmp.Or(profile, opts.Server), opts.Database
 	a.setStatus(fmt.Sprintf("Connecting to %s...", opts.Server))
 
-	a.safego("connecting the query panel", func() {
+	a.safegoRepair("connecting the query panel", func() {
+		if !qp.connectRun.Done(seq) {
+			return
+		}
+		qp.connectingTo, qp.connectingDB = "", ""
+		if done != nil {
+			done(loop.ErrTaskPanicked)
+		}
+	}, func() {
 		var err error
 		if phase != nil {
 			err = a.signInPhase(ctx, opts, phase)
 		}
 		var newConn *db.ServerConn
 		if err == nil {
-			newConn, err = db.Connect(ctx, opts, db.RoleQuery)
+			newConn, err = dial(ctx, opts, db.RoleQuery)
 		}
 		var sess *query.Session
 		var state query.SessionState
 		if err == nil {
-			ctx, cancel := context.WithTimeout(newConn.Server.Context(), childFetchTimeout)
+			ctx, cancel := context.WithTimeout(ctx, childFetchTimeout)
+			defer cancel()
 			sess, state, err = query.Open(ctx, newConn.Server.DB(), opts.Database)
 			cancel()
 			if err != nil {
@@ -310,7 +341,23 @@ func (a *App) dialQueryPanel(ctx context.Context, qp *QueryPanel, opts config.Co
 			}
 		}
 		a.postAndWake(func() {
+			// Done cancels ctx itself; preserve cancellation that preceded delivery.
+			ctxErr := ctx.Err()
+			if !qp.connectRun.Done(seq) {
+				if sess != nil {
+					sess.Close()
+				}
+				if newConn != nil {
+					newConn.Close()
+				}
+				return
+			}
 			qp.connectingTo, qp.connectingDB = "", ""
+			if err == nil && ctxErr != nil {
+				sess.Close()
+				newConn.Close()
+				err = ctxErr
+			}
 			wanted := true
 			if done != nil {
 				wanted = done(err)
@@ -340,9 +387,9 @@ func (a *App) dialQueryPanel(ctx context.Context, qp *QueryPanel, opts config.Co
 			qp.conn = newConn
 			qp.profile = profile
 			qp.session = sess
-			qp.tranCount = state.TranCount
+			qp.tranCount, qp.tranUnknown = state.TranCount, false
 			qp.database = state.Database
-			a.setStatus(fmt.Sprintf("Connected to %s (SPID %d)", opts.Server, sess.SPID()))
+			a.setStatus(fmt.Sprintf("Opened query session %d on %s", sess.SPID(), opts.Server))
 			a.ensureSysCompletionInventory(newConn)
 			a.ensureCompletionDirectory(newConn)
 			if onConnected != nil {
@@ -456,6 +503,7 @@ func (a *App) selectedServerConn() *db.ServerConn {
 // nodes it's keyed by) and the autocomplete inventories (keyed by
 // server/database name).
 func (a *App) disconnect(sc *db.ServerConn) {
+	a.closeListings(sc)
 	sc.Close()
 	if i := slices.Index(a.connections, sc); i >= 0 {
 		a.connections = slices.Delete(a.connections, i, i+1)

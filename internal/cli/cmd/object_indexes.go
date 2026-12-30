@@ -7,12 +7,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/textutil"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
 )
 
-// object indexes' --fragmentation, off unless given (D5): the read scans.
+// object indexes' --fragmentation, off unless given: the read scans.
 const optFragmentation = "fragmentation"
 
 // tableOrViewArg is the object argument of the commands that read a table's
@@ -28,7 +29,9 @@ func (d Deps) objectIndexesCommand() *spec.Command {
 			"included columns, filter, and the user seeks, scans, lookups and updates the server has counted since " +
 			"it started (sys.dm_db_index_usage_stats) with the last time of each. Reading the usage needs VIEW " +
 			"SERVER STATE (VIEW SERVER PERFORMANCE STATE on SQL Server 2022 and later); without it the usage " +
-			"columns are NULL with a warning. --fragmentation adds each index's fragmentation, page and fragment " +
+			"columns are NULL with a warning. A spatial index and a memory-optimized table's indexes are not " +
+			"tracked by that view at all: their usage columns are NULL with a warning naming them. " +
+			"--fragmentation adds each index's fragmentation, page and fragment " +
 			"counts from sys.dm_db_index_physical_stats in that mode — it reads the index, so it is off by default: " +
 			"limited reads the pages above the leaf and has no page fullness; sampled and detailed read the leaf.",
 		Args: []spec.Arg{tableOrViewArg},
@@ -144,13 +147,29 @@ func (d Deps) objectIndexes(ctx context.Context, inv *spec.Invocation) (*output.
 
 	usageByID := map[int]*gosmo.IndexUsage{}
 	visible := true
+	untracked := map[int]bool{}
 	for _, u := range usage {
 		usageByID[u.IndexID] = u
+		if u.Untracked {
+			// No permission shows it: the DMV does not track the index.
+			untracked[u.IndexID] = true
+			continue
+		}
 		visible = visible && u.UsageVisible
 	}
 	if !visible {
 		res.Warnings = append(res.Warnings, "The login may not read index usage (it needs VIEW SERVER STATE, or VIEW "+
 			"SERVER PERFORMANCE STATE on SQL Server 2022 and later): the usage columns are NULL.")
+	}
+	var untrackedNames []string
+	for _, i := range idx {
+		if untracked[i.IndexID] {
+			untrackedNames = append(untrackedNames, i.Name)
+		}
+	}
+	if len(untrackedNames) > 0 {
+		res.Warnings = append(res.Warnings, "SQL Server does not track the usage of a spatial index or of a "+
+			"memory-optimized table's index: the usage columns of "+strings.Join(untrackedNames, ", ")+" are NULL.")
 	}
 	fragByID := map[int]*gosmo.IndexFragmentation{}
 	for _, f := range frag {
@@ -205,8 +224,8 @@ func (d Deps) objectIndexes(ctx context.Context, inv *spec.Invocation) (*output.
 	}
 	for _, i := range idx {
 		set.Rows = append(set.Rows, row([]*string{ptr(i.Name), ptr(strconv.Itoa(i.IndexID)), ptr(string(i.Type)),
-			bitCell(i.IsUnique), bitCell(i.IsPrimaryKey), nonEmpty(indexColumns(i.KeyColumns)),
-			nonEmpty(indexColumns(i.IncludedColumns)), nonEmpty(i.FilterDefinition), bitCell(i.IsDisabled),
+			bitCell(i.IsUnique), bitCell(i.IsPrimaryKey), textutil.Nullable(indexColumns(i.KeyColumns)),
+			textutil.Nullable(indexColumns(i.IncludedColumns)), textutil.Nullable(i.FilterDefinition), bitCell(i.IsDisabled),
 			bitCell(i.IsHypothetical)}, i.IndexID))
 	}
 	set.TotalRowCount = len(set.Rows)

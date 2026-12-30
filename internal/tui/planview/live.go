@@ -5,11 +5,13 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/showplan"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // ============================================================
@@ -34,21 +36,28 @@ func (v *PlanView) SetLive(p *showplan.Plan, counters map[int]showplan.LiveCount
 	wasLive := v.liveOn
 	v.liveOn = true
 	v.live = counters
+	v.liveAcceptedAt = time.Time{}
+	if len(counters) > 0 {
+		v.liveAcceptedAt = time.Now()
+	}
 	switch {
 	case p == nil:
-		v.plan, v.err = nil, nil
-		v.layout()
+		v.clearPlan()
 	case p != v.plan:
-		tab := v.activeTab
+		tab := v.activeTab()
 		v.installPlan(p)
-		v.activeTab = tab
-		v.syncFocus()
+		v.tabs.SetActiveIndex(int(tab))
+		v.layout()
 	case !wasLive:
 		// Same plan entering live mode: tiles grow a line, the progress row
 		// needs its place.
+		v.retireInput()
+		v.generation++
 		v.rebuildGraphLayout()
+		v.rebuildSummaryRows()
 		v.layout()
 	}
+	v.refreshDetails()
 }
 
 // Live reports whether the view is in live mode (see SetLive).
@@ -65,6 +74,7 @@ func (v *PlanView) clearLive() {
 	v.liveOn = false
 	v.live = nil
 	v.liveNote = ""
+	v.liveAcceptedAt = time.Time{}
 }
 
 // graphTileHeight is the tile height the current mode lays out with.
@@ -217,12 +227,12 @@ func summarizeLive(m map[int]showplan.LiveCounters) liveSummary {
 	return s
 }
 
-// liveBarW is the progress bar's width in cells.
+// liveBarW is the progress bar's width in cells, without its percentage.
 const liveBarW = 20
 
 // drawLiveRow renders live mode's progress row:
 //
-//	Live  ████████░░░░░░░░░░░░  42%   3.166s   2 running · 3 done · 2 not started
+//	Live  ████████░░░░░░░░░░░░ 42%   3.166s   2 running · 3 done · 2 not started
 //
 // or a waiting note before the first counters arrive.
 func (v *PlanView) drawLiveRow(s tcell.Screen) {
@@ -241,6 +251,10 @@ func (v *PlanView) drawLiveRow(s tcell.Screen) {
 		}
 	}
 	put(st.Foreground(pal.TextHighlight).Bold(true), "Live  ")
+	if v.liveNote != "" {
+		put(st.Foreground(pal.TextDim), v.liveNote)
+		return
+	}
 	if len(v.live) == 0 {
 		note := "waiting for operator counters…"
 		switch {
@@ -253,10 +267,12 @@ func (v *PlanView) drawLiveRow(s tcell.Screen) {
 		return
 	}
 	sum := summarizeLive(v.live)
-	filled := int(sum.progress * liveBarW)
-	put(st.Foreground(pal.Success), strings.Repeat("█", filled))
-	put(st.Foreground(pal.Border), strings.Repeat("░", liveBarW-filled))
-	put(st, fmt.Sprintf("  %d%%   ", floorPct(sum.progress)))
+	if w := min(liveBarW+widgets.ProgressBarLabelWidth, right-x); w > 0 {
+		widgets.DrawProgressBarStyled(s, x, r.Y, w, floorPct(sum.progress),
+			st.Foreground(pal.Success), st.Foreground(pal.Border), st)
+		x += w
+	}
+	put(st, "  ")
 	if sum.timed {
 		put(st, liveElapsedText(sum.elapsedMS)+"   ")
 	}
@@ -265,25 +281,6 @@ func (v *PlanView) drawLiveRow(s tcell.Screen) {
 	put(st.Foreground(pal.Success), fmt.Sprintf("%d done", sum.done))
 	put(st, " · ")
 	put(st.Foreground(pal.TextDim), fmt.Sprintf("%d not started", sum.notStarted))
-}
-
-// Tree tab's live column: "rows of est (pct)" then elapsed, right-aligned.
-// Below liveTreeMinW the column is left out and operator text kept whole (the
-// details pane has the figures).
-const (
-	liveTreeRowsW = 18
-	liveTreeTimeW = 8
-	liveTreeColW  = liveTreeRowsW + 1 + liveTreeTimeW
-	liveTreeMinW  = 50
-)
-
-// liveTreeColumn is one tree row's live column text, liveTreeColW wide.
-func liveTreeColumn(c showplan.LiveCounters, ok bool) string {
-	if !ok {
-		return core.PadRight("—", liveTreeColW)
-	}
-	return core.PadRight(liveRowsText(c, liveTreeRowsW), liveTreeRowsW) + " " +
-		fmt.Sprintf("%*s", liveTreeTimeW, liveTimeText(c, c.ElapsedMS))
 }
 
 // liveKVs is the details panes' live block for one operator.
@@ -301,17 +298,28 @@ func liveKVs(c showplan.LiveCounters) []showplan.KV {
 // object: cost and elapsed (plus the parallel mark), then rows of estimate.
 // An operator the DMV has not reported shows its cost alone and a dash.
 func (v *PlanView) drawLiveTileLines(s tcell.Screen, inner core.Rect, style tcell.Style, n *showplan.Node, costPct float64, c showplan.LiveCounters, ok bool) {
-	metrics := fmt.Sprintf("%.0f%%", costPct*100)
+	state := "n/a"
+	if ok {
+		switch c.State {
+		case showplan.LiveNotStarted:
+			state = "wait"
+		case showplan.LiveRunning:
+			state = "run"
+		case showplan.LiveDone:
+			state = "done"
+		}
+	}
+	metrics := fmt.Sprintf("%.0f%% %s", costPct*100, state)
 	if ok && c.State != showplan.LiveNotStarted && c.Timed {
 		metrics += "  " + liveElapsedText(c.ElapsedMS)
 	}
 	if n.Parallel {
 		metrics += "  ⇄"
 	}
-	core.DrawTextClipped(s, inner.X, inner.Y+2, inner.W, style, metrics)
+	core.DrawTextClipped(s, inner.X, inner.Y+3, inner.W, style, metrics)
 	rows := "—"
 	if ok {
 		rows = liveRowsText(c, inner.W)
 	}
-	core.DrawTextClipped(s, inner.X, inner.Y+3, inner.W, style, rows)
+	core.DrawTextClipped(s, inner.X, inner.Y+4, inner.W, style, rows)
 }

@@ -76,7 +76,7 @@ func TestExplorerRootSupportUsesEditionNotConnectionHostname(t *testing.T) {
 	sql.Opts.Server = "not-azure.database.windows.net"
 	mi.Opts.Server = "managed.database.windows.net"
 
-	full := []string{"Databases", "Security", "Server Objects", "Replication", "Management", alwaysOnRootLabel, agentRootLabel}
+	full := []string{"Databases", "Security", "Server Objects", "Replication", alwaysOnRootLabel, "Management", ssisRootLabel, agentRootLabel}
 	reduced := []string{"Databases", "Security"}
 	for _, tc := range []struct {
 		name string
@@ -87,7 +87,7 @@ func TestExplorerRootSupportUsesEditionNotConnectionHostname(t *testing.T) {
 		{"sql-azure-hostname", sql, full},
 		{"fabric", fabric, reduced},
 		{"managed-instance", mi, full},
-		{"fabric-sql-database", fabricSQL, []string{"Databases", "Security", "Server Objects", "Management", alwaysOnRootLabel, agentRootLabel}},
+		{"fabric-sql-database", fabricSQL, []string{"Databases", "Security", "Server Objects", alwaysOnRootLabel, "Management", agentRootLabel}},
 		{"unknown", &db.ServerConn{}, full},
 		{"nil", nil, full},
 		{"azure-again", azure, reduced},
@@ -122,6 +122,35 @@ func TestExplorerRootSupportUsesEditionNotConnectionHostname(t *testing.T) {
 	}
 }
 
+// Policy Management lives in an instance's msdb, and Managed Instance does not
+// support it although it keeps the rest of Management.
+func TestPolicyManagementIsOfferedOnlyOnSQLServer(t *testing.T) {
+	azure, _ := newGConnOnAzure(t, int(gosmo.EngineAzureSQLDatabase))
+	fabricSQL, _ := newGConnOnAzure(t, int(gosmo.EngineFabricSQLDatabase))
+	mi, _ := newGConnOnAzureMI(t)
+	sql, _ := newGConn(t)
+	for _, tc := range []struct {
+		name         string
+		sc           *db.ServerConn
+		policy, logs bool
+	}{
+		{"SQL Server", sql, true, true},
+		{"Managed Instance", mi, false, true},
+		{"Azure SQL Database", azure, false, false},
+		{"SQL database in Fabric", fabricSQL, false, true},
+		{"Fabric Warehouse", fabricConn(t), false, false},
+		{"no connection", nil, true, true},
+	} {
+		f := explorerSupport(tc.sc)
+		if got := f.has(oePolicyManagement); got != tc.policy {
+			t.Errorf("%s: Policy Management offered %v, want %v", tc.name, got, tc.policy)
+		}
+		if got := f.has(oeServerLogs); got != tc.logs {
+			t.Errorf("%s: SQL Server Logs offered %v, want %v", tc.name, got, tc.logs)
+		}
+	}
+}
+
 func TestAzureSQLExplorerFoldersAndDetailsKeepDatabaseFeatures(t *testing.T) {
 	sc, inst := newGConnOnAzure(t, int(gosmo.EngineAzureSQLDatabase),
 		capabilityResponses(true, nil, nil, nil, nil)...)
@@ -133,7 +162,7 @@ func TestAzureSQLExplorerFoldersAndDetailsKeepDatabaseFeatures(t *testing.T) {
 		{"server objects", NodeServerObjects, nil},
 		{"management", NodeManagement, nil},
 		{"server security", NodeSecurity, []string{"Logins", "Server Roles"}},
-		{"database", NodeDatabase, []string{"Tables", "Views", "External Resources", "Programmability",
+		{"database", NodeDatabase, []string{"Tables", "Views", "Programmability", "External Resources",
 			"Query Store", "Security", "Storage", "Extended Events"}},
 		{"programmability", NodeProgrammability, []string{"Stored Procedures", "Functions", "Database Triggers",
 			"Types", "Rules", "Defaults", "Plan Guides", "Sequences", "Synonyms"}},
@@ -141,8 +170,8 @@ func TestAzureSQLExplorerFoldersAndDetailsKeepDatabaseFeatures(t *testing.T) {
 		{"external resources", NodeExternalResources, []string{"External Data Sources", "External File Formats"}},
 		{"database security", NodeDatabaseSecurity, []string{"Users", "Roles", "Schemas", "Asymmetric Keys",
 			"Certificates", "Symmetric Keys", "Database Scoped Credentials", "Security Policies", "Always Encrypted Keys"}},
-		{"table", NodeTable, []string{"Columns", "Keys", "Constraints", "Triggers", "Indexes", "Statistics"}},
-		{"view", NodeView, []string{"Columns", "Triggers", "Indexes", "Statistics"}},
+		{"table", NodeTable, []string{"Columns", "Keys", "Constraints", "Triggers", "Indexes", "Statistics", "Used by"}},
+		{"view", NodeView, []string{"Columns", "Triggers", "Indexes", "Statistics", "Used by"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := &explorerNode{data: nodeData{Type: tc.typ, DBName: "appdb", conn: sc}}

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/slicex"
+	"github.com/radix29/gokit/textutil"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
@@ -94,7 +96,7 @@ func dbScopedConfigCommands(d Deps) []*spec.Command {
 }
 
 // scopedConfigs is the database name names and its scoped configurations,
-// by name. The database must be readable: the db table-sizes rules (P5-9).
+// by name. The database must be readable: the db table-sizes rules.
 func scopedConfigs(ctx context.Context, srv *gosmo.Server, name string, res *output.Result) (*gosmo.Database, []*gosmo.DatabaseScopedConfig, error) {
 	t, err := storageDatabase(ctx, srv, name, res)
 	if err == nil && t.Unreadable != "" {
@@ -181,7 +183,7 @@ func scopedConfigSet(rows []*gosmo.DatabaseScopedConfig, defaultKnown bool) outp
 		if defaultKnown {
 			isDefault = bitCell(c.IsValueDefault)
 		}
-		set.Rows = append(set.Rows, []*string{ptr(c.Name), ptr(c.Value), nonEmpty(c.ValueForSecondary), isDefault, nonEmpty(c.ValueType)})
+		set.Rows = append(set.Rows, []*string{ptr(c.Name), ptr(c.Value), textutil.Nullable(c.ValueForSecondary), isDefault, textutil.Nullable(c.ValueType)})
 	}
 	set.TotalRowCount = len(set.Rows)
 	return set
@@ -453,7 +455,7 @@ func dbSetCommand(d Deps) *spec.Command {
 	}
 }
 
-// dbSetKind is which gosmo call a db set key goes through (D8).
+// dbSetKind is which gosmo call a db set key goes through.
 type dbSetKind int
 
 const (
@@ -494,7 +496,7 @@ func switchKey(f func(*gosmo.DatabaseOptions) bool) dbSetKey {
 	return dbSetKey{values: onOff, current: func(s dbSetState) string { return onOffOf(f(s.opts)) }}
 }
 
-// dbSetKeys is D8's table: SetDatabaseOption's 21 options, and the four
+// dbSetKeys is the key table: SetDatabaseOption's 21 options, and the four
 // keys with a call of their own.
 var dbSetKeys = map[string]dbSetKey{
 	string(gosmo.DBOptAutoClose):                 switchKey(func(o *gosmo.DatabaseOptions) bool { return o.AutoClose }),
@@ -734,10 +736,7 @@ func (d Deps) dbSet(ctx context.Context, inv *spec.Invocation) (*output.Result, 
 	}
 	// The values before, spelled now: a gosmo setter updates db's own
 	// fields as it succeeds.
-	was := make([]string, len(changes))
-	for i, c := range changes {
-		was[i] = dbSetKeys[c.key].current(before)
-	}
+	was := slicex.Map(changes, func(c dbSetChange) string { return dbSetKeys[c.key].current(before) })
 
 	done := 0 // changes applied
 	apply := func(ctx context.Context) error {

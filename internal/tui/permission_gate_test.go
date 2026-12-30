@@ -312,7 +312,8 @@ func TestRequiresTextFitsTheReadOnlyBanner(t *testing.T) {
 	for _, rights := range [][]gate.Right{
 		gate.DatabaseWriteRights(),
 		{gate.ControlServer},
-		{gate.AlterAnyLogin, gate.AlterAnyServerRole},
+		{gate.AlterAnyLogin},
+		{gate.AlterAnyServerRole},
 	} {
 		if n := len(readOnlyBannerPrefix + gate.RequiresText(rights...)); n > 120 {
 			t.Errorf("banner for %v is %d columns, want <= 120", rights, n)
@@ -708,7 +709,7 @@ func TestTheSQLAgentMenusFollowTheGate(t *testing.T) {
 		{NodeAgentSchedules, "New Schedule..."},
 		{NodeAgentEventAlerts, "New Alert..."},
 		{NodeAgentOperators, "New Operator..."},
-		// The leaves' writes (R6). A node's IsEnabled is false here, so the
+		// The leaves' writes. A node's IsEnabled is false here, so the
 		// toggle reads "Enable …".
 		{NodeAgentJob, "Start Job"},
 		{NodeAgentJob, "Stop Job"},
@@ -889,7 +890,8 @@ func TestObjectOpsOnASchemaNodeIgnoreItsOwnObjectName(t *testing.T) {
 // The grant here is ALTER on the object, so Move to Schema is left out for the
 // third time: ALTER on the object was refused the transfer live (Msg 15151,
 // win10cli 2026-09-17) and the item is correctly withheld from this principal.
-// See TestTheClassOneTransferGateMatchesWhatTheServerAllowed.
+// See TestTheClassOneTransferGateMatchesWhatTheServerAllowed. Delete is withheld
+// too: ALTER on the object is refused the drop (Msg 3701, 13 and 17).
 func TestTheObjectOpMenuItemsFollowTheObjectGrant(t *testing.T) {
 	sc := objectProbedConn(t, "appdb", []string{"Sales.Orders"}, nil)
 	app := &App{}
@@ -908,7 +910,10 @@ func TestTheObjectOpMenuItemsFollowTheObjectGrant(t *testing.T) {
 		t.Fatal("the object-ops menu is empty; the test is addressing the wrong node type")
 	}
 	for label, ok := range granted {
-		if label == "Move to Schema..." {
+		if label != "Rename..." {
+			if ok {
+				t.Errorf("%s was offered under ALTER on the object, which the server refuses it to", label)
+			}
 			continue // asks CONTROL on the object; see the comment above
 		}
 		if !ok {
@@ -1162,6 +1167,12 @@ func msdbRoleNames() []string {
 	return names
 }
 
+// catalogCheckedOpTypes are the objects of the Integration Services catalog. Its
+// permissions are rows of its own tables, held per object, so no gate.Right
+// answers for them: ssisItem withholds what a SQL Server login is refused, and
+// the server checks the rest.
+var catalogCheckedOpTypes = []NodeType{NodeSSISFolder, NodeSSISProject, NodeSSISEnvironment}
+
 // databaseScopedOpTypes is every objectOps node type that lives inside a
 // database, and so carries a DBName the gate can measure. It exists only to be
 // the other half of a total classification: a new objectOps entry in neither
@@ -1196,6 +1207,9 @@ func TestServerScopedOpsAreGated(t *testing.T) {
 	for nodeType := range objectOps {
 		_, server := serverScopedOpRights[nodeType]
 		database := slices.Contains(databaseScopedOpTypes, nodeType)
+		if slices.Contains(catalogCheckedOpTypes, nodeType) {
+			continue
+		}
 		switch {
 		case server && database:
 			t.Errorf("objectOps[%v] is classified both server- and database-scoped", nodeType)
@@ -1746,7 +1760,7 @@ func TestATableSharingAUsersNameIsNotDenied(t *testing.T) {
 // while the right asked about is the database-wide ALTER ANY USER.
 //
 // "principal", not "user": class 4 records database roles as well, and the
-// membership pages ask this same question about a role (see
+// Members page asks this same question about a role (see
 // gate.AlterAnyDBRoleMembers). The gate is handed a name and cannot tell which
 // it is, so the sentence must be true of both.
 func TestTheMenuNoteNamesTheDeniedPrincipal(t *testing.T) {
@@ -1791,48 +1805,27 @@ func TestARoleDenialWithholdsMembershipButNotTheRename(t *testing.T) {
 	}
 }
 
-// TestAUserDenialWithholdsBeingAddedToARole. Membership checks ALTER on the
-// member as well as on the role — ALTER ROLE db_datareader ADD MEMBER u is
-// refused under DENY ALTER ON USER::u alone (live, 2026-09-04) — which is why
-// User Properties' Membership page is gated on the user it is about rather
-// than on the roles it lists.
-func TestAUserDenialWithholdsBeingAddedToARole(t *testing.T) {
+// TestUserMembershipDeclaresNoUserDenialArm pins a deliberate absence. With
+// ALTER ANY ROLE, ALTER ROLE <user-defined> ADD/DROP MEMBER u succeeds under DENY
+// ALTER or DENY CONTROL ON USER::u (probed on majors 13, 14 and 17, 2026-12-22).
+// An earlier probe read a refusal off db_datareader, which only db_owner may
+// change, DENY or no DENY.
+func TestUserMembershipDeclaresNoUserDenialArm(t *testing.T) {
 	sc := principalDeniedConn(t, "bob")
-	if gate.AllowsOn(sc, "appdb", "", "bob", gate.AlterAnyDBRoleMembers) {
-		t.Error("Membership offered for a user carrying a class-4 DENY")
-	}
-}
-
-// TestMembershipPagesAreGatedOnThePrincipalTheyEdit pins the wiring the two
-// tests above cannot see. They ask gate.AllowsOn directly; what actually
-// reaches it on a Properties dialog is the page's own requires/requiresObject,
-// and a page left on withRequires — no object — asks the class-4 question about
-// nothing and withholds nothing, silently.
-func TestMembershipPagesAreGatedOnThePrincipalTheyEdit(t *testing.T) {
-	sc, _ := newGConn(t)
-
-	for _, tc := range []struct {
-		what   string
-		pages  []propPage
-		title  string
-		object string
-	}{
-		{"Database Role Properties", rolePropPages(nil, sc, "appdb", "sales_role"), "Members", "sales_role"},
-		{"Database User Properties", userPropPages(nil, sc, "appdb", "bob"), "Membership", "bob"},
-	} {
-		i := slices.IndexFunc(tc.pages, func(p propPage) bool { return p.title == tc.title })
+	pages := userPropPages(nil, sc, "appdb", "bob")
+	page := func(title string) propPage {
+		i := slices.IndexFunc(pages, func(p propPage) bool { return p.title == title })
 		if i < 0 {
-			t.Fatalf("%s has no %q page", tc.what, tc.title)
+			t.Fatalf("Database User Properties has no %q page", title)
 		}
-		p := tc.pages[i]
-		if p.requiresObject != tc.object {
-			t.Errorf("%s > %s asks about object %q, want %q — the class-4 arm is never reached",
-				tc.what, tc.title, p.requiresObject, tc.object)
-		}
-		if !slices.ContainsFunc(p.requires, func(r gate.Right) bool { return r.DeniedOnPrincipal != "" }) {
-			t.Errorf("%s > %s declares no right carrying deniedOnPrincipal, so a DENY on %s is invisible to it",
-				tc.what, tc.title, tc.object)
-		}
+		return pages[i]
+	}
+	if got := pageReadOnlyReason(t.Context(), sc, page("Membership")); got != "" {
+		t.Errorf("Membership is read-only for a user carrying a class-4 DENY: %q", got)
+	}
+	// The same DENY does withhold the rename: the fixture's denial is live.
+	if pageReadOnlyReason(t.Context(), sc, page("General")) == "" {
+		t.Error("General is editable for a user carrying a class-4 DENY")
 	}
 }
 
@@ -1999,8 +1992,7 @@ func TestTheMenuNoteNamesTheDeniedServerSecurable(t *testing.T) {
 }
 
 // TestServerScopedPagesAreGatedOnTheSecurableTheyEdit pins the wiring the tests
-// above cannot see — TestMembershipPagesAreGatedOnThePrincipalTheyEdit at
-// server scope. They ask gate.AllowsOn directly; what actually reaches it on a
+// above cannot see. They ask gate.AllowsOn directly; what actually reaches it on a
 // Properties dialog is the page's own requires/requiresObject, and a page left
 // on withRequires — no object — asks the server-class question about nothing
 // and withholds nothing, silently.
@@ -2015,7 +2007,6 @@ func TestServerScopedPagesAreGatedOnTheSecurableTheyEdit(t *testing.T) {
 	}{
 		{"Login Properties", loginPropPages(nil, sc, "gate_login"), "General", "gate_login"},
 		{"Login Properties", loginPropPages(nil, sc, "gate_login"), "Status", "gate_login"},
-		{"Server Role Properties", serverRolePropPages(sc, "gate_role"), "Members", "gate_role"},
 	} {
 		i := slices.IndexFunc(tc.pages, func(p propPage) bool { return p.title == tc.title })
 		if i < 0 {
@@ -2030,25 +2021,6 @@ func TestServerScopedPagesAreGatedOnTheSecurableTheyEdit(t *testing.T) {
 			t.Errorf("%s > %s declares no right carrying deniedOnServer, so a DENY on %s is invisible to it",
 				tc.what, tc.title, tc.object)
 		}
-	}
-}
-
-// TestLoginServerRolesDeclaresNoServerDenialArm pins a deliberate absence, the
-// way TestARoleDenialWithholdsNoRenameOrDrop does one scope down. Login
-// Properties > Server Roles writes ALTER SERVER ROLE r ADD/DROP MEMBER, and at
-// server scope — unlike at database scope — a DENY on the *login* being added
-// does not refuse it: measured on majors 13 and 17, 2026-09-05. A login-kind
-// arm here would grey a page the server writes.
-func TestLoginServerRolesDeclaresNoServerDenialArm(t *testing.T) {
-	sc, _ := newGConn(t)
-	pages := loginPropPages(nil, sc, "gate_login")
-	i := slices.IndexFunc(pages, func(p propPage) bool { return p.title == "Server Roles" })
-	if i < 0 {
-		t.Fatal("Login Properties has no Server Roles page")
-	}
-	if slices.ContainsFunc(pages[i].requires, func(r gate.Right) bool { return r.DeniedOnServer != "" }) {
-		t.Error("Login Properties > Server Roles declares a server-class DENY arm; " +
-			"the server permits a denied login to be added to an undenied role")
 	}
 }
 

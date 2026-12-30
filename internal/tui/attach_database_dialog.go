@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
+	"github.com/radix29/tuikit/loop"
 	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/widgets"
 )
@@ -98,11 +100,7 @@ func (d *AttachDatabaseDialog) buildPages(pf *attachPrefetch) {
 
 	headers := []string{"File", "Type", "Path on the server"}
 	fileRows := func() [][]string {
-		rows := make([][]string, len(d.files))
-		for i, f := range d.files {
-			rows[i] = []string{f.Name, attachFileType(f), f.PhysicalName}
-		}
-		return rows
+		return slicex.Map(d.files, func(f *gosmo.DetachedFile) []string { return []string{f.Name, attachFileType(f), f.PhysicalName} })
 	}
 	grid := controls.NewDataGrid()
 	grid.SetData(headers, fileRows())
@@ -130,6 +128,10 @@ func (d *AttachDatabaseDialog) buildPages(pf *attachPrefetch) {
 		pathRow.SetValue(current.PhysicalName)
 	}
 	reloadGrid := propsheet.BindGridDetail(grid, headers, fileRows, commitCurrent, syncFromSelection)
+	onDetailEdit([]propsheet.Row{pathRow}, func() {
+		commitCurrent()
+		redrawGrid(grid, headers, fileRows())
+	})
 
 	// readFiles is both Browse's continuation and the Read File List button:
 	// a path can be typed as well as picked, and either way the file list has
@@ -137,18 +139,16 @@ func (d *AttachDatabaseDialog) buildPages(pf *attachPrefetch) {
 	readFiles := func() {
 		path := strings.TrimSpace(mdfRow.Value())
 		if path == "" {
+			d.fileRead.Abandon()
 			hint.SetError("Type or browse to the database's primary data file first.")
 			return
 		}
 		hint.Set("Reading the file list from " + gosmo.ServerPathBase(path) + "...")
 		// From d.ctx, so a disconnect stops it too.
-		ctx, seq := d.fileRead.BeginTimeout(d.ctx, propFetchTimeout)
-		d.app.safego("reading a detached database's file list", func() {
-			info, err := sc.Server.DetachedDatabaseInfo(ctx, path)
-			d.app.postAndWake(func() {
-				if !d.fileRead.Done(seq) {
-					return
-				}
+		loop.RunLatest(d.app.runner(), &d.fileRead, d.ctx, "reading a detached database's file list",
+			loop.LatestRunOptions{Timeout: propFetchTimeout}, func(ctx context.Context) (*gosmo.DetachedDatabase, error) {
+				return sc.Server.DetachedDatabaseInfo(ctx, path)
+			}, func(info *gosmo.DetachedDatabase, err error) {
 				if err != nil {
 					// Not fatal: CREATE DATABASE ... FOR ATTACH still works
 					// from the primary file alone as long as the other files
@@ -166,7 +166,6 @@ func (d *AttachDatabaseDialog) buildPages(pf *attachPrefetch) {
 				current = nil
 				reloadGrid()
 			})
-		})
 	}
 
 	browseBtn := widgets.NewButton("Browse...", func() {

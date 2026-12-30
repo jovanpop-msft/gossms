@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -25,7 +26,7 @@ import (
 const (
 	// xePollFast is the interval while events are arriving, xePollIdle the
 	// one it backs off to over successive empty reads. With the session's
-	// dispatch latency (the Profiler sessions use 3 s — D2) that bounds the
+	// dispatch latency (the Profiler sessions use 3 s) that bounds the
 	// lag at a few seconds.
 	xePollFast = time.Second
 	xePollIdle = 5 * time.Second
@@ -186,12 +187,15 @@ func (v *XEventViewer) startFeed() {
 	}
 	if v.feed.reader == nil {
 		v.feed.reader = &xeReader{sc: v.conn, scope: v.scope, session: v.session, target: v.target, live: v.live,
-			files: v.files, capacity: v.store.Capacity()}
+			files: v.files, deadlocks: v.deadlocks, capacity: v.store.Capacity()}
 	}
 	label := "Watch Live Data — " + v.session
 	switch {
 	case v.files != "":
 		label = "Merge Extended Event Files — " + v.files
+	case v.deadlocks:
+		label = "Deadlocks — " + v.session
+		v.feed.progress = "the server searches every system_health event, which can take a minute or more"
 	case !v.live:
 		label = "View Target Data — " + v.session + " " + v.target
 	}
@@ -251,6 +255,8 @@ type xeBatch struct {
 	skipped     int    // older event_files the newest-first read left unread
 	rolledOver  bool   // a live event_file's cursor file was gone; reading resumed at the oldest left
 	discarded   int    // merged events dropped as the oldest before reaching the store
+	// databaseNames is the Deadlocks read's: databases reports give only by id.
+	databaseNames map[int]string
 }
 
 // xeReader reads one session's target. It is not safe for concurrent use:
@@ -265,6 +271,8 @@ type xeReader struct {
 	// mergeFiles how many files it listed. See xevent_merge.go.
 	files      string
 	mergeFiles int
+	// deadlocks reads system_health's deadlock events alone, in one read.
+	deadlocks bool
 	// capacity is the viewer's store capacity: the newest-first read stops
 	// going back once it holds that many events.
 	capacity int
@@ -335,6 +343,9 @@ var errXENoTarget = errors.New("the session has no event_file or ring_buffer tar
 // read does one read, and reports whether more is waiting right now (a full
 // event_file chunk).
 func (r *xeReader) read(ctx context.Context) (xeBatch, bool, error) {
+	if r.deadlocks {
+		return r.readDeadlocks(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, xeReadTimeout)
 	defer cancel()
 	if r.files != "" {
@@ -561,26 +572,22 @@ func (r *xeReader) readRingBuffer(ctx context.Context) (xeBatch, bool, error) {
 
 // convertXEvents turns gosmo's events into the store's.
 func convertXEvents(evs []gosmo.XEvent) []xevent.Event {
-	out := make([]xevent.Event, len(evs))
-	for i, e := range evs {
-		out[i] = xevent.Event{
+	return slicex.Map(evs, func(e gosmo.XEvent) xevent.Event {
+		return xevent.Event{
 			Name: e.Name, Package: e.Package, Timestamp: e.Timestamp, Seq: e.Seq,
 			Fields: convertXEValues(e.Fields), Actions: convertXEValues(e.Actions),
 		}
-	}
-	return out
+	})
 }
 
 func convertXEValues(vs []gosmo.XEValue) []xevent.Value {
-	out := make([]xevent.Value, len(vs))
-	for i, v := range vs {
-		out[i] = xevent.Value{Name: v.Name, Value: v.Value, Text: v.Text, IsXML: v.IsXML}
-	}
-	return out
+	return slicex.Map(vs, func(v gosmo.XEValue) xevent.Value {
+		return xevent.Value{Name: v.Name, Value: v.Value, Text: v.Text, IsXML: v.IsXML}
+	})
 }
 
 // offerTarget is Watch Live Data on a session with no event_file or
-// ring_buffer target (D1): the offer to add one and start watching. An
+// ring_buffer target: the offer to add one and start watching. An
 // event_file named after the session, relative so it lands in the error-log
 // directory as SSMS's New Session puts one — the service account owns that
 // directory (Risk 4); a ring_buffer on a Managed Instance, which refuses a

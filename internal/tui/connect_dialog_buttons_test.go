@@ -66,8 +66,8 @@ func TestConnectNewClearsTheFormAndKeepsHistory(t *testing.T) {
 	d.cbTrust.SetChecked(true)
 	d.setEncryptMode(config.EncryptOptional)
 
-	d.btnFocus = connectBtnNew
-	d.doButton()
+	d.ButtonGroup().SetFocusedID(connectBtnNew)
+	d.ButtonGroup().RunFocused()
 
 	if v := d.fServer.Value(); v != "" {
 		t.Errorf("Server Name = %q after New, want empty", v)
@@ -97,16 +97,145 @@ func TestConnectNewClearsTheFormAndKeepsHistory(t *testing.T) {
 	if got := config.AllEncryptModes()[d.ddEncrypt.Selected()]; got != config.EncryptMandatory {
 		t.Errorf("Encrypt = %v after New, want Mandatory", got)
 	}
-	if len(d.historyConns) != 1 {
-		t.Errorf("New changed History: %d rows, want 1", len(d.historyConns))
+	if !d.newRow(0) || d.savedCount() != 1 || d.history.Selected() != 0 || d.historyItems[0] != "[NEW]" {
+		t.Errorf("after New: row 0 %q (new %v), %d saved, selected %d; want [NEW] selected over the 1 saved",
+			d.historyItems[0], d.newRow(0), d.savedCount(), d.history.Selected())
+	}
+	if d.ButtonGroup().Enabled(connectBtnProfile) {
+		t.Error("Profile... is enabled on an empty [NEW] form")
+	}
+	d.fServer.SetValue("typed")
+	d.fUser.SetValue("sa")
+	d.refreshConnStrPreview() // as leaving the field does
+	if !d.ButtonGroup().Enabled(connectBtnProfile) {
+		t.Error("Profile... stayed disabled once [NEW] had a server")
+	}
+	if d.historyItems[0] != "[NEW]" {
+		t.Errorf("[NEW] row reads %q while typing, want it unchanged until a Connect", d.historyItems[0])
+	}
+	d.newAttemptFailed(d.connectOptions()) // what a failed Connect reports
+	if d.historyItems[0] != "[NEW] typed,1433,,sa" {
+		t.Errorf("[NEW] row reads %q after a failed Connect", d.historyItems[0])
+	}
+	d.fServer.SetValue("")
+	d.fUser.SetValue("")
+	// A second New reuses the one [NEW] row, back to a clean slate.
+	d.newProfile = "half"
+	d.ButtonGroup().Run(connectBtnNew)
+	if !d.newRow(0) || d.savedCount() != 1 || len(d.historyConns) != 2 || d.historyItems[0] != "[NEW]" {
+		t.Errorf("second New: rows %q, %d saved", d.historyItems, d.savedCount())
+	}
+	if d.ButtonGroup().Enabled(connectBtnDelete) {
+		t.Error("Delete is enabled on the [NEW] row")
 	}
 	// An emptied Server field is what Show reads to pre-fill, so a reset
 	// dialog reopens on the most recent connection rather than staying blank.
 	d.Hide()
 	d.Show()
-	if d.fServer.Value() != "srv" {
-		t.Errorf("reopening after New left Server Name %q, want the most recent connection",
-			d.fServer.Value())
+	if d.fServer.Value() != "srv" || d.isNew || d.savedCount() != len(d.historyConns) {
+		t.Errorf("reopening after New: Server Name %q, isNew %v; want the most recent connection and no [NEW] row",
+			d.fServer.Value(), d.isNew)
+	}
+}
+
+// In New, choosing a saved row must not move the rows under it: dropping the
+// [NEW] row from OnSelect put the next connection under a double-click's
+// second press (which then only selected it), and made Down from [NEW] read
+// as unused, sending focus out of History.
+func TestConnectLeavingNewKeepsTheRowsInPlace(t *testing.T) {
+	d := twoPaneConnectDialog(t,
+		config.Connection{Server: "first", User: "sa"},
+		config.Connection{Server: "second", User: "sa"},
+	)
+	d.ButtonGroup().Run(connectBtnNew)
+	want := d.historyConns[1].Server
+	activated := ""
+	d.history.OnActivate = func(i int) { activated = d.historyConns[i].Server }
+	r := d.history.Bounds()
+	for range 2 {
+		d.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.Button1, 0))
+		d.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+1, tcell.ButtonNone, 0))
+	}
+	if activated != want || d.fServer.Value() != want || d.isNew {
+		t.Errorf("double-click on %s in New activated %q, form %q, isNew %v", want, activated, d.fServer.Value(), d.isNew)
+	}
+	if !d.newRow(0) || d.historyItems[0] != "[NEW]" || d.history.Selected() != 1 {
+		t.Errorf("after leaving New: rows %q, selected %d; want [NEW] kept and the chosen row highlighted",
+			d.historyItems, d.history.Selected())
+	}
+
+	d.ButtonGroup().Run(connectBtnNew)
+	d.setFocus(0)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
+	if d.focusedWidget() != d.history || d.fServer.Value() != want || d.history.Selected() != 1 {
+		t.Errorf("Down from [NEW]: focus %T, form %q, selected %d", d.focusedWidget(), d.fServer.Value(), d.history.Selected())
+	}
+	// Back up onto [NEW] is New again: an empty form, History keeping focus.
+	d.HandleKey(tcell.NewEventKey(tcell.KeyUp, "", tcell.ModNone))
+	if !d.isNew || d.fServer.Value() != "" || d.focusedWidget() != d.history {
+		t.Errorf("Up onto [NEW]: isNew %v, form %q, focus %T", d.isNew, d.fServer.Value(), d.focusedWidget())
+	}
+}
+
+// A New connection typed to match a saved profile's server, port, database
+// and login is that profile's key: connecting it under another Profile... name
+// would rename the saved profile, so Connect refuses it and dials nothing.
+func TestConnectNewNamedLikeASavedConnectionIsRefused(t *testing.T) {
+	d := twoPaneConnectDialog(t, config.Connection{Server: "srv", User: "sa", Profile: "Saved"})
+	d.ButtonGroup().Run(connectBtnNew)
+	d.fServer.SetValue("srv")
+	d.fUser.SetValue("sa")
+	d.newProfile = "Other"
+	d.connectFromForm()
+	if d.connecting || !d.app.alertDialog().Visible() {
+		t.Fatalf("connecting %v, alert shown %v; want refused with an alert", d.connecting, d.app.alertDialog().Visible())
+	}
+	if p := d.app.cfg.Connections[0].Profile; p != "Saved" {
+		t.Errorf("saved profile renamed to %q", p)
+	}
+	// Another database on the same server is another connection: allowed.
+	d.app.alertDialog().Hide()
+	d.fDatabase.SetValue("other")
+	if err := d.newProfileClash("Other", d.connectOptions().GeneratedName()); err != nil {
+		t.Errorf("a new profile for another database was refused: %v", err)
+	}
+}
+
+// A New left for a saved row leaves nothing behind: reopening drops the [NEW]
+// row (no orphan, nothing saved for it) and the highlight stays on the row the
+// form came from even once edited, not the next one up the shortened list.
+func TestConnectLeavingNewLeavesNoOrphan(t *testing.T) {
+	d := twoPaneConnectDialog(t,
+		config.Connection{Server: "first", User: "sa"},
+		config.Connection{Server: "second", User: "sa"},
+	)
+	saved := len(d.app.cfg.Connections)
+	d.ButtonGroup().Run(connectBtnNew)
+	d.fServer.SetValue("half-typed")
+	d.history.SetSelected(1)
+	d.applyHistory(1)
+	want := d.historyConns[1].Server
+	d.fDatabase.SetValue("edited")
+	d.Hide()
+	d.Show()
+	if d.newRowShown || len(d.historyConns) != saved || len(d.app.cfg.Connections) != saved {
+		t.Fatalf("reopened: [NEW] shown %v, %d rows, %d saved; want the %d saved alone", d.newRowShown, len(d.historyConns), len(d.app.cfg.Connections), saved)
+	}
+	if got := d.historyConns[d.history.Selected()].Server; got != want || d.fServer.Value() != want {
+		t.Errorf("reopened on %q highlighted, form %q; want %q", got, d.fServer.Value(), want)
+	}
+}
+
+// A profiled entry saved without a Name (legacy or hand-edited) is no key a
+// new connection's name can clash with before the form has one.
+func TestConnectNewProfileIgnoresUnnamedEntries(t *testing.T) {
+	d := twoPaneConnectDialog(t)
+	d.app.cfg.Connections = append(d.app.cfg.Connections, config.Connection{Server: "x", Profile: "Prod"})
+	if err := d.newProfileClash("MyProfile", ""); err != nil {
+		t.Errorf("naming a new connection beside an unnamed profiled entry: %v", err)
+	}
+	if err := d.newProfileClash("prod", ""); err == nil {
+		t.Error("the name the unnamed entry has was taken")
 	}
 }
 
@@ -117,8 +246,8 @@ func TestConnectDeleteAsksFirst(t *testing.T) {
 		config.Connection{Server: "keep", User: "sa"},
 		config.Connection{Server: "drop", User: "sa"},
 	)
-	d.btnFocus = connectBtnDelete
-	d.doButton()
+	d.ButtonGroup().SetFocusedID(connectBtnDelete)
+	d.ButtonGroup().RunFocused()
 	if !d.app.confirmDialog().Visible() {
 		t.Fatal("Delete removed the connection without asking")
 	}
@@ -128,9 +257,9 @@ func TestConnectDeleteAsksFirst(t *testing.T) {
 		t.Fatalf("answering No deleted anyway: %d connections left, want 2", len(d.app.cfg.Connections))
 	}
 
-	d.btnFocus = connectBtnDelete
-	d.doButton()
-	answerConfirm(t, d.app, false)
+	d.ButtonGroup().SetFocusedID(connectBtnDelete)
+	d.ButtonGroup().RunFocused()
+	answerDelete(t, d.app, false)
 
 	if len(d.app.cfg.Connections) != 1 || d.app.cfg.Connections[0].Server != "keep" {
 		t.Fatalf("after Yes the saved connections are %+v, want only \"keep\"", d.app.cfg.Connections)
@@ -149,9 +278,9 @@ func TestConnectDeleteAsksFirst(t *testing.T) {
 func TestConnectDeleteOfTheLastRowClearsTheForm(t *testing.T) {
 	scratchConfigHome(t)
 	d := twoPaneConnectDialog(t, config.Connection{Server: "only", User: "sa"})
-	d.btnFocus = connectBtnDelete
-	d.doButton()
-	answerConfirm(t, d.app, false)
+	d.ButtonGroup().SetFocusedID(connectBtnDelete)
+	d.ButtonGroup().RunFocused()
+	answerDelete(t, d.app, false)
 
 	if len(d.historyConns) != 0 {
 		t.Fatalf("History still holds %d rows", len(d.historyConns))
@@ -162,7 +291,7 @@ func TestConnectDeleteOfTheLastRowClearsTheForm(t *testing.T) {
 	if d.history.Selected() >= 0 {
 		t.Errorf("History selection = %d on an empty list, want -1", d.history.Selected())
 	}
-	if !d.buttonsDisabled()[connectBtnDelete] {
+	if d.ButtonGroup().Enabled(connectBtnDelete) {
 		t.Error("Delete is still live with nothing left to delete")
 	}
 }
@@ -171,16 +300,16 @@ func TestConnectDeleteOfTheLastRowClearsTheForm(t *testing.T) {
 // greyed button quietly works anyway, which is worse than a dead one.
 func TestConnectGatedButtonsDoNothing(t *testing.T) {
 	d := twoPaneConnectDialog(t)
-	if !d.buttonsDisabled()[connectBtnConnect] {
+	if d.ButtonGroup().Enabled(connectBtnConnect) {
 		t.Fatal("Connect is not gated on an empty Server Name")
 	}
-	d.btnFocus = connectBtnConnect
-	d.doButton()
+	d.ButtonGroup().SetFocusedID(connectBtnConnect)
+	d.ButtonGroup().RunFocused()
 	if d.connecting {
 		t.Error("Connect dialled with no server name")
 	}
-	d.btnFocus = connectBtnDelete
-	d.doButton()
+	d.ButtonGroup().SetFocusedID(connectBtnDelete)
+	d.ButtonGroup().RunFocused()
 	if d.app.confirmDialog().Visible() {
 		t.Error("Delete asked about a connection that isn't there")
 	}
@@ -198,8 +327,8 @@ func TestConnectTabReachesTheButtonRow(t *testing.T) {
 		t.Fatal("setup: the dialog did not open on History")
 	}
 	key(tcell.KeyBacktab)
-	if !d.onButtons() || d.btnFocus != connectBtnConnect {
-		t.Fatalf("Backtab from History: onButtons=%v btnFocus=%d, want the row on Connect", d.onButtons(), d.btnFocus)
+	if !d.onButtons() || d.ButtonGroup().FocusedID() != connectBtnConnect {
+		t.Fatalf("Backtab from History: onButtons=%v button=%s, want the row on Connect", d.onButtons(), d.ButtonGroup().FocusedID())
 	}
 	if d.FocusedClipboardTarget() != nil {
 		t.Error("a field still answers Copy/Paste while the buttons have focus")
@@ -210,33 +339,51 @@ func TestConnectTabReachesTheButtonRow(t *testing.T) {
 		t.Error("a letter typed on the button row edited a field")
 	}
 
-	seen := map[int]bool{d.btnFocus: true}
-	for range connectButtonCount {
+	seen := map[widgets.ButtonID]bool{d.ButtonGroup().FocusedID(): true}
+	for range d.ButtonGroup().Len() {
 		key(tcell.KeyLeft)
-		seen[d.btnFocus] = true
+		seen[d.ButtonGroup().FocusedID()] = true
 	}
-	if d.btnFocus != connectBtnDelete {
-		t.Errorf("Left stopped on button %d, want Delete at the left end", d.btnFocus)
+	if d.ButtonGroup().FocusedID() != connectBtnDelete {
+		t.Errorf("Left stopped on button %s, want Delete at the left end", d.ButtonGroup().FocusedID())
 	}
-	for range connectButtonCount {
+	for range d.ButtonGroup().Len() {
 		key(tcell.KeyRight)
-		seen[d.btnFocus] = true
+		seen[d.ButtonGroup().FocusedID()] = true
 	}
-	if d.btnFocus != connectBtnCancel || len(seen) != connectButtonCount {
-		t.Errorf("Right ended on %d having reached %d of %d buttons", d.btnFocus, len(seen), connectButtonCount)
+	if d.ButtonGroup().FocusedID() != connectBtnCancel || len(seen) != d.ButtonGroup().Len() {
+		t.Errorf("Right ended on %s having reached %d of %d buttons", d.ButtonGroup().FocusedID(), len(seen), d.ButtonGroup().Len())
 	}
 
 	// Tab off the row lands on the ring's first stop, with Connect — what Enter
 	// in a field fires — highlighted again.
 	key(tcell.KeyTab)
-	if d.onButtons() || d.focusedWidget() != d.history || d.btnFocus != connectBtnConnect {
-		t.Errorf("Tab off the row: onButtons=%v focused=%T btnFocus=%d", d.onButtons(), d.focusedWidget(), d.btnFocus)
+	if d.onButtons() || d.focusedWidget() != d.history || d.ButtonGroup().FocusedID() != connectBtnConnect {
+		t.Errorf("Tab off the row: onButtons=%v focused=%T button=%s", d.onButtons(), d.focusedWidget(), d.ButtonGroup().FocusedID())
 	}
 
 	// F1 no longer moves the highlight.
 	key(tcell.KeyF1)
-	if d.btnFocus != connectBtnConnect || d.onButtons() {
-		t.Errorf("F1 moved the button focus to %d", d.btnFocus)
+	if d.ButtonGroup().FocusedID() != connectBtnConnect || d.onButtons() {
+		t.Errorf("F1 moved the button focus to %s", d.ButtonGroup().FocusedID())
+	}
+}
+
+func TestConnectInnerFormNavigationRestoresDefaultButton(t *testing.T) {
+	d := twoPaneConnectDialog(t, config.Connection{Server: "saved", User: "fixture"})
+	d.setFocus(len(d.focusable))
+	for range d.ButtonGroup().Len() {
+		d.HandleKey(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+	}
+	if d.ButtonGroup().FocusedID() != connectBtnDelete {
+		t.Fatal("fixture did not select Delete on the button row")
+	}
+	x, y := d.fServer.InputX()+1, d.fServer.Bounds().Y
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+	d.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if d.focusedWidget() != d.ddAuth || d.ButtonGroup().FocusedID() != connectBtnConnect {
+		t.Fatal("inner field navigation retained a destructive default button")
 	}
 }
 
@@ -244,7 +391,7 @@ func TestConnectTabReachesTheButtonRow(t *testing.T) {
 // Enter would refuse.
 func TestConnectButtonRowSkipsGatedButtons(t *testing.T) {
 	d := twoPaneConnectDialog(t) // no history: Delete is gated
-	if !d.buttonsDisabled()[connectBtnDelete] {
+	if d.ButtonGroup().Enabled(connectBtnDelete) {
 		t.Fatal("setup: Delete is live with nothing to delete")
 	}
 	d.setFocus(0)
@@ -252,10 +399,10 @@ func TestConnectButtonRowSkipsGatedButtons(t *testing.T) {
 	if !d.onButtons() {
 		t.Fatal("Backtab from the first stop did not reach the button row")
 	}
-	d.btnFocus = connectBtnNew
+	d.ButtonGroup().SetFocusedID(connectBtnNew)
 	d.HandleKey(tcell.NewEventKey(tcell.KeyLeft, "", tcell.ModNone))
-	if d.btnFocus != connectBtnNew {
-		t.Errorf("Left from New moved to %d, onto gated Delete", d.btnFocus)
+	if d.ButtonGroup().FocusedID() != connectBtnNew {
+		t.Errorf("Left from New moved to %s, onto gated Delete", d.ButtonGroup().FocusedID())
 	}
 }
 

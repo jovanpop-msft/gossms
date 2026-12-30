@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/radix29/gossms/internal/xevent"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 )
 
@@ -50,11 +51,11 @@ func (v *XEventViewer) buildTools() {
 			xeToolFind, xeToolBookmarks, xeToolSettings, xeToolExport}
 	}
 	v.toolIDs = ids
-	v.tools.Cells = make([]controls.ToolCell, len(ids))
+	v.Tools.Cells = make([]controls.ToolCell, len(ids))
 	for i, id := range ids {
-		v.tools.Cells[i].Action = v.toolAction(id)
+		v.Tools.Cells[i].Action = v.toolAction(id)
 	}
-	v.tools.Disabled, v.tools.Reason, v.tools.Status = v.toolDisabled, v.toolReason, v.app.setStatus
+	v.Tools.Disabled, v.Tools.Reason, v.Tools.Status = v.toolDisabled, v.toolReason, v.app.setStatus
 	v.refreshToolLabels()
 }
 
@@ -92,19 +93,21 @@ func (v *XEventViewer) toolAction(id xeTool) func() {
 
 // refreshToolLabels writes each cell's label from the panel's state: the feed
 // cell says what pressing it will do, the auto-scroll cell whether it is on.
+// The feed and pause cells' IDs name that command too, so an open More item
+// for the other one is inert.
 func (v *XEventViewer) refreshToolLabels() {
 	for i, id := range v.toolIDs {
 		var label string
 		switch id {
 		case xeToolFeed:
-			label = "Stop Data Feed"
+			label, v.Tools.Cells[i].ID = "Stop Data Feed", "feed:stop"
 			if !v.feed.running {
-				label = "Start Data Feed"
+				label, v.Tools.Cells[i].ID = "Start Data Feed", "feed:start"
 			}
 		case xeToolPause:
-			label = "Pause"
+			label, v.Tools.Cells[i].ID = "Pause", "pause"
 			if v.feed.paused {
-				label = "Resume"
+				label, v.Tools.Cells[i].ID = "Resume", "resume"
 			}
 		case xeToolClear:
 			label = "Clear Data"
@@ -135,7 +138,7 @@ func (v *XEventViewer) refreshToolLabels() {
 		case xeToolExport:
 			label = "Export ▾"
 		}
-		v.tools.Cells[i].Label = label
+		v.Tools.Cells[i].Label = label
 	}
 }
 
@@ -188,19 +191,31 @@ func (v *XEventViewer) runToolByID(id xeTool) bool {
 	if i < 0 {
 		return false
 	}
-	v.tools.RunCell(i)
+	v.Tools.RunCell(i)
 	return true
 }
 
-// popMenu shows items under cell id, or at the panel's top-left when the cell
-// is folded into More or not on this row.
+// popMenu shows items as tool id's menu (ToolRow.ShowMenu).
 func (v *XEventViewer) popMenu(id xeTool, items []controls.MenuItem) {
-	i := v.toolIndex(id)
-	if i < 0 {
-		i = len(v.tools.Cells) // not on the row: the fallback, not More (-1)
+	v.Tools.ShowMenu(v.app.contextMenu, v.menuCell(id), v.Bounds(), items)
+}
+
+// menuCell is the cell a menu for id anchors at: a tool not on this row maps
+// to the fallback, not More (-1).
+func (v *XEventViewer) menuCell(id xeTool) int {
+	if i := v.toolIndex(id); i >= 0 {
+		return i
 	}
-	x, y := v.tools.MenuAnchor(i, v.rect)
-	v.app.contextMenu.Show(x, y, items)
+	return len(v.Tools.Cells)
+}
+
+func (v *XEventViewer) showChecklist(id xeTool, config containers.ChecklistConfig[xevent.Column]) {
+	var selector containers.ChecklistSelector[xevent.Column]
+	selector.SetConfig(config)
+	x, y := v.Tools.MenuAnchor(v.menuCell(id), v.Bounds())
+	if err := selector.Show(v.app.contextMenu, x, y); err != nil {
+		v.app.setStatus(err.Error())
+	}
 }
 
 // toggleAutoScroll turns following the newest event on or off.
@@ -208,8 +223,8 @@ func (v *XEventViewer) toggleAutoScroll() {
 	v.feed.autoScroll = !v.feed.autoScroll
 	// Grouped, the rows are not in arrival order: there is no tail to follow.
 	if v.feed.autoScroll && len(v.shown) > 0 && !v.grouped() {
-		_, col := v.grid.SelectedCell()
-		v.grid.SetSelectedCell(len(v.shown)-1, col)
+		_, col := v.Grid.SelectedCell()
+		v.Grid.SetSelectedCell(len(v.shown)-1, col)
 	}
 	v.refreshToolLabels()
 }
@@ -285,39 +300,46 @@ func (v *XEventViewer) filterByGroup(g *xevent.Group) {
 // events have carried, applied as it is ticked (hiding a column needs no
 // read), then Show All.
 func (v *XEventViewer) showColumnsMenu() {
-	v.popMenu(xeToolColumns, v.columnsItems())
-	v.app.contextMenu.SetRefresh(v.columnsItems)
-}
-
-// columnsItems builds showColumnsMenu's rows, rebuilt by each tick's refresh.
-func (v *XEventViewer) columnsItems() []controls.MenuItem {
-	all := v.allColumns()
-	items := controls.CheckItems(all,
-		func(c xevent.Column) bool { return !v.hiddenCols[xeColumnKey(c)] },
-		func(c xevent.Column) string { return xevent.Header(c, all) },
-		func(c xevent.Column) { v.toggleColumn(xeColumnKey(c)) })
-	return append(items,
-		controls.MenuItem{Divider: true},
-		controls.MenuItem{Label: "Show All", Enabled: func() bool { return len(v.hiddenCols) > 0 }, Note: "all shown",
-			Action: func() {
-				v.hiddenCols = map[string]bool{}
-				v.columnsChanged()
-			}})
+	var all, visible []xevent.Column
+	v.showChecklist(xeToolColumns, containers.ChecklistConfig[xevent.Column]{
+		Values: func() []xevent.Column {
+			all, visible = v.allColumns(), v.visibleColumns()
+			return all
+		},
+		Label:   func(c xevent.Column) string { return xevent.Header(c, all) },
+		Checked: func(c xevent.Column) bool { return slices.Contains(visible, c) },
+		Toggle: func(c xevent.Column) containers.ToggleResult {
+			accepted, reason := v.toggleColumn(xeColumnKey(c))
+			return containers.ToggleResult{Accepted: accepted, Reason: reason}
+		},
+		OnRefuse: func(_ xevent.Column, reason string) { v.app.setStatus(reason) },
+		Extra: func() []controls.MenuItem {
+			return []controls.MenuItem{
+				{Divider: true},
+				{Label: "Show All", Enabled: func() bool { return len(v.hiddenCols) > 0 }, Note: "all shown",
+					Action: func() {
+						v.hiddenCols = map[string]bool{}
+						v.columnsChanged()
+					}},
+			}
+		},
+	})
 }
 
 // toggleColumn hides or shows the column keyed key. The last visible column
 // can't be hidden: a grid of no columns shows nothing and offers no way back.
-func (v *XEventViewer) toggleColumn(key string) {
-	if v.hiddenCols[key] {
+func (v *XEventViewer) toggleColumn(key string) (bool, string) {
+	visible := v.visibleColumns()
+	if !slices.ContainsFunc(visible, func(c xevent.Column) bool { return xeColumnKey(c) == key }) {
 		delete(v.hiddenCols, key)
 	} else {
-		if len(v.columns) <= 1 {
-			v.app.setStatus("At least one column stays visible")
-			return
+		if len(visible) <= 1 {
+			return false, "At least one column stays visible"
 		}
 		v.hiddenCols[key] = true
 	}
 	v.columnsChanged()
+	return true, ""
 }
 
 // columnsChanged rebuilds the grid for the new column choice and saves it
@@ -350,15 +372,10 @@ func saveXEHiddenColumns(app *App, session string, hidden map[string]bool) {
 	}
 	next := make(map[string][]string, len(app.cfg.XEventHiddenColumns)+1)
 	maps.Copy(next, app.cfg.XEventHiddenColumns)
-	keys := make([]string, 0, len(hidden))
-	for k := range hidden {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	if len(keys) == 0 {
+	if len(hidden) == 0 {
 		delete(next, session)
 	} else {
-		next[session] = keys
+		next[session] = slices.Sorted(maps.Keys(hidden))
 	}
 	app.cfg.XEventHiddenColumns = next
 	app.saveConfig(func(err error) {

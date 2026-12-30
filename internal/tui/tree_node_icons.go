@@ -17,7 +17,7 @@ import (
 // expanded only affects container ("folder") node types, which show a
 // different glyph open vs. closed. style == config.IconStyleNone always
 // returns 0 (no icon), which TreeView's Draw treats as "don't draw one".
-// NodeAgentJobs (the "SQL Server Agent" node) gets a fixed stopwatch glyph
+// NodeAgentJobs (the "SQL Server Agent" node) gets a style-specific clock glyph
 // rather than the generic folder icon its container status would give it, and
 // a NodeSchemaGroup the schema glyph.
 // d.IsPrimaryKey overrides the normal NodeColumn glyph with the primary-key
@@ -26,13 +26,19 @@ func nodeIcon(d nodeData, style config.IconStyle, expanded bool) rune {
 	if style == config.IconStyleNone {
 		return 0
 	}
+	if d.Type == NodeUsedByObject {
+		d.Type, d.FuncType = dependencyObjectType(d.DependencyType)
+	}
 	if d.Type == NodeAgentJobs {
-		return '⏱'
+		if style == config.IconStyleEmoji {
+			return '⏱'
+		}
+		return '◷'
 	}
 	if d.Type == NodeSchemaGroup {
 		return objectIcon(NodeSchema, style)
 	}
-	if isContainerNode(d.Type) {
+	if isContainerNode(d.Type) || listsFolder(d) {
 		return folderIcon(style, expanded)
 	}
 	if d.Type == NodeColumn && d.IsPrimaryKey {
@@ -44,8 +50,16 @@ func nodeIcon(d nodeData, style config.IconStyle, expanded bool) rune {
 		}
 		return '⌂'
 	}
-	if d.Type == NodeFunction && d.FuncType == gosmo.FunctionTypeExternal && style != config.IconStyleEmoji {
-		return 'λ'
+	if d.Type == NodeFunction && d.FuncType == gosmo.FunctionTypeExternal && style == config.IconStyleEmoji {
+		return '🐍'
+	}
+	if d.Type == NodeFunction && style != config.IconStyleEmoji {
+		switch d.FuncType {
+		case gosmo.FunctionTypeExternal:
+			return 'λ'
+		case gosmo.FunctionTypeInlineTable, gosmo.FunctionTypeTable, gosmo.FunctionTypeCLRTable:
+			return 'F'
+		}
 	}
 	if d.Type == NodeEventSession && !d.IsEnabled {
 		return stoppedEventSessionIcon(style)
@@ -54,6 +68,13 @@ func nodeIcon(d nodeData, style config.IconStyle, expanded bool) rune {
 		return publicationIcon(d.ReplPubType, style)
 	}
 	return objectIcon(d.Type, style)
+}
+
+// listsFolder reports whether d's Details list a folder (an External Data
+// Source whose Location listingRoot lists: a host folder or Azure Storage; a
+// OneLake Files node): the tree draws it as a folder, though it is a leaf.
+func listsFolder(d nodeData) bool {
+	return (d.Type == NodeExternalDataSource || d.Type == NodeOneLakeFiles) && d.LocalFolder
 }
 
 // nodeIconText requests emoji presentation for text-default pictographs.
@@ -160,8 +181,7 @@ func objectIconSymbols(t NodeType) rune {
 }
 
 // objectIconPortable is the Symbols set with one substitution: a column (a
-// table's or a view's) uses the plain '•' bullet, since '⁞' isn't guaranteed
-// to render everywhere.
+// table's or a view's) keeps the plain '•' bullet instead of the Symbols diamond.
 func objectIconPortable(t NodeType) rune {
 	if t == NodeColumn || t == NodeViewColumn {
 		return '•'
@@ -186,7 +206,7 @@ func (d nodeData) dimmed() bool {
 		NodeDatabaseTrigger, NodeDatabaseAuditSpecification, NodeSecurityPolicy,
 		NodeIndex, NodeTrigger, NodeCryptographicProvider, NodeAudit,
 		NodeServerAuditSpecification, NodeAgentJob, NodeAgentSchedule,
-		NodeAgentAlert, NodeAgentOperator:
+		NodeAgentAlert, NodeAgentOperator, NodePolicy:
 		return !d.IsEnabled
 	}
 	return false

@@ -2,9 +2,6 @@ package tui
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,14 +9,15 @@ import (
 	"unicode"
 
 	"github.com/gdamore/tcell/v3"
-	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/query"
-	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/layout"
 	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // procRunTimeout bounds one procedure run. Both read sysprocesses or request
@@ -44,17 +42,38 @@ func whoIsActiveCredit() string {
 // Each tab has its own connection so a slow procedure doesn't delay the
 // 2-second sample tick.
 type amProcTab struct {
+	*sessionKiller
 	am   *ActivityMonitor
 	proc *activity.Proc
 
 	// credit is drawn on its own row above the grid; empty for goSSMS's own
-	// procedure.
-	credit string
+	// procedure. frame owns that row (creditBar) and the grid's body below it.
+	credit    string
+	creditBar controls.HeaderBar
+	frame     *layout.TitleFrame
 
-	conn   *db.ServerConn
-	grid   *controls.DataGrid
-	result *query.Result // kept only for the column types the XML handoff needs
-	loc    activity.ProcLocation
+	conn *db.ServerConn
+	grid *controls.DataGrid
+	// result's first set is the rows on screen; read is the whole read behind
+	// them, shown the rows of it the filter keeps (matched of them found, the
+	// rest their blockers), and depths and branches its tree on Block
+	// (activity_monitor_filter.go).
+	result   *query.Result
+	read     query.ResultSet
+	depths   []int
+	branches []string
+	shown    []int
+	matched  int
+	// sortCol is the column Sessions is sorted by, "" for the server's order.
+	sortCol  string
+	sortDesc bool
+	// filter is the field that edits filterText while filterEditing, and
+	// filterBefore what Esc brings back.
+	filter        *widgets.InputField
+	filterText    string
+	filterBefore  string
+	filterEditing bool
+	loc           activity.ProcLocation
 	// masterStale is set when loc is ProcMaster and master's copy is not this
 	// build's (activity.Proc.Current), which offers Update in master.
 	masterStale bool
@@ -64,17 +83,26 @@ type amProcTab struct {
 	status   string
 	busy     bool
 	sampleAt time.Time
+	// A read already in flight may predate a session termination.
+	refreshPending bool
 
 	// rect is the content area, gridRect the grid's part; they differ by the
 	// credit row.
 	rect     core.Rect
 	gridRect core.Rect
+	focused  bool
 }
 
 // newProcTab creates a tab over proc; nothing connects or runs until first
 // shown.
 func (am *ActivityMonitor) newProcTab(proc *activity.Proc, credit string) *amProcTab {
-	return &amProcTab{am: am, proc: proc, credit: credit, on: make([]bool, len(proc.Options))}
+	pt := &amProcTab{am: am, proc: proc, credit: credit, on: make([]bool, len(proc.Options))}
+	pt.sessionKiller = &sessionKiller{am: am, killConn: func() *db.ServerConn { return pt.conn },
+		killFabric: pt.fabricBlock, killed: pt.refreshAfterSessionChange}
+	pt.filter = pt.newFilter()
+	pt.frame = layout.NewTitleFrame(procTabGrid{pt})
+	pt.frame.SetHeader(&pt.creditBar)
+	return pt
 }
 
 // optionsOn is the procedure's switched-on options, in toolbar order.
@@ -107,19 +135,27 @@ func (pt *amProcTab) optionByKey(r rune) int {
 	})
 }
 
+// optionID names option i's toolbar cell (ToolCell.ID), for its letter.
+func (pt *amProcTab) optionID(i int) string {
+	return "option:" + pt.proc.Options[i].Param
+}
+
 // optionLabel is option i's toolbar label, its state as a check box.
 func (pt *amProcTab) optionLabel(i int) string {
 	return controls.CheckMark(pt.on[i]) + pt.proc.Options[i].Label
 }
 
-// procTab is the showing procedure tab, nil otherwise.
 // OverlayActive implements layout.OverlayPanel: the shown tab's grid has its
 // menu or popup open.
 func (am *ActivityMonitor) OverlayActive() bool {
-	pt := am.procTab()
-	return pt != nil && pt.grid != nil && pt.grid.OverlayActive()
+	return am.group.OverlayActive()
 }
 
+func (am *ActivityMonitor) FocusedClipboardTarget() core.ClipboardTarget {
+	return am.group.FocusedClipboardTarget()
+}
+
+// procTab is the showing procedure tab, nil otherwise.
 func (am *ActivityMonitor) procTab() *amProcTab {
 	switch am.tab {
 	case amTabBlock:
@@ -135,146 +171,64 @@ func (am *ActivityMonitor) procTab() *amProcTab {
 // panel.
 func (pt *amProcTab) newGrid() *controls.DataGrid {
 	g := controls.NewDataGrid()
+	g.Focus(pt.focused)
+	g.OnSourceChanging = func() {
+		tab := amTabBlock
+		if pt == pt.am.sess {
+			tab = amTabSessions
+		}
+		pt.am.group.CancelPageInput(slices.Index(pt.am.tabs, tab))
+	}
 	g.SetCellCursor(true)
 	g.SetRowNumbers(true)
+	g.SetCellTooltips(pt.proc == activity.BlockProc || pt.proc == activity.WhoIsActiveProc)
+	switch pt.proc {
+	case activity.WhoIsActiveProc:
+		g.CanShowCellTooltip = func(_, col int) bool {
+			return col == g.ColumnIndex("sql_text")
+		}
+	}
+	g.SetFrameEdges(true, true) // flush in the panel frame: docs/ui-rules.md § Panels
+	g.SetFrameBottom(true)      // above the frame's bottom border
 	g.SetStatusStyle(theme.StyleGridStatus)
 	g.OnCopyRequest = pt.am.app.copyWithStatus
 	g.SetMaxCellWidth(pt.am.app.cfg.MaxCellLength + 2)
 	g.OnShowValue = func(col int, column, value string) bool {
+		// Block's statement opens in its own SQL editor pane, connected to
+		// nothing: it is there to read or rework, not to run against the
+		// monitored server by accident.
+		if pt.proc == activity.BlockProc && column == "sql text" && strings.TrimSpace(value) != "" {
+			return pt.am.app.openValuePanel(column, format.LangSQL, value)
+		}
+		// Sessions' sql_text is sp_WhoIsActive's XML wrapper; the editor gets
+		// the statement inside it, as Block's does.
+		if pt.proc == activity.WhoIsActiveProc && column == "sql_text" {
+			if body, ok := blockSQLText(value); ok && strings.TrimSpace(body) != "" {
+				return pt.am.app.openValuePanel(column, format.LangSQL, body)
+			}
+		}
 		return pt.am.app.openCellValuePanel(pt.columnType(col), column, value)
 	}
 	g.OnMenuItems = pt.menuItems
+	g.OnSortRequest = pt.sortBy // Block's rows are a tree, never Sortable
 	return g
 }
 
-// menuItems is the grid's own part of its cell menu, for the selected row's
-// session: Show Live Execution Plan, and Kill Process. Both are disabled with a
-// note on a row that names none. The plan is offered whatever the session is
-// doing — whether its query is profiled is only known by asking, and the plan
-// panel says why it is empty.
+// Block puts Kill Process immediately after the grid's Copy and Show Value.
+// Live plans remain native-only; Fabric uses its warehouse-scoped session read.
 func (pt *amProcTab) menuItems() []controls.MenuItem {
-	spid, ok := pt.selectedSession()
-	plan := controls.MenuItem{Label: "Show Live Execution Plan"}
-	kill := controls.MenuItem{Label: "Kill Process..."}
-	sc := pt.am.conn
-	if !ok || sc == nil || sc.Server == nil {
-		for _, it := range []*controls.MenuItem{&plan, &kill} {
-			it.Enabled = func() bool { return false }
-			it.Note = "no session"
-		}
-		return []controls.MenuItem{plan, kill}
+	items := pt.sessionKiller.menuItems(pt.selectedSession())
+	plan, kill := items[0], items[1]
+	if pt.fabricBlock() {
+		return []controls.MenuItem{kill}
 	}
-	plan.Action = func() { pt.am.app.openLivePlanPanel(sc, spid) }
-	kill.Action = func() { pt.lookUpSessionToKill(spid) }
-	// Gated on the panel's connection, whose capabilities the app probed; the
-	// tab's own, which the KILL is sent on, is the same login.
-	return []controls.MenuItem{plan, gate.Item(kill, sc, "", gate.AlterAnyConnection)}
+	if pt.proc == activity.BlockProc {
+		return []controls.MenuItem{kill, plan}
+	}
+	return items
 }
 
-// lookUpSessionToKill reads the session afresh before asking: the grid may be
-// minutes old and a session id is reused once its session ends, so the
-// confirmation names the login, host and database the KILL will actually hit.
-// Block's grid has no login or database column anyway. It runs on the tab's
-// own connection, which is also the one the KILL is sent on.
-func (pt *amProcTab) lookUpSessionToKill(spid int) {
-	conn := pt.conn
-	if conn == nil || conn.Server == nil {
-		return
-	}
-	pt.am.app.setStatus(fmt.Sprintf("Reading session %d...", spid))
-	pt.am.app.safego("reading session "+strconv.Itoa(spid), func() {
-		ctx, cancel := context.WithTimeout(conn.Server.Context(), procRunTimeout)
-		defer cancel()
-		as, err := conn.Server.SessionByID(ctx, spid)
-		pt.am.app.postAndWake(func() { pt.confirmKill(spid, as, err) })
-	})
-}
-
-// confirmKill asks before the KILL, or says why there is none to ask about.
-func (pt *amProcTab) confirmKill(spid int, as *gosmo.ActiveSession, err error) {
-	if !pt.am.app.panelHosted(pt.am) || pt.conn == nil {
-		return
-	}
-	app := pt.am.app
-	app.setStatus("")
-	switch {
-	case errors.Is(err, gosmo.ErrNotFound):
-		app.alertDialog().ShowAlert("Kill Process", fmt.Sprintf("Session %d has ended.", spid))
-		pt.refresh()
-		return
-	case err != nil:
-		app.alertDialog().ShowAlert("Kill Process", fmt.Sprintf("Session %d could not be read: %v", spid, err))
-		return
-	case isOwnActivityMonitorSession(as):
-		// Every Activity Monitor connection of this process, not only the one
-		// the KILL would go out on: the server refuses that one (Msg 6104), and
-		// killing another leaves a tab or the dashboard failing on its next run.
-		app.alertDialog().ShowAlert("Kill Process", fmt.Sprintf(
-			"Session %d is this Activity Monitor's own connection and cannot be killed from here.", spid))
-		return
-	}
-	app.confirmDialog().ShowConfirmDefaultNo("Kill Process", killPrompt(as), func(confirmed bool) {
-		if confirmed {
-			pt.kill(spid)
-		}
-	})
-}
-
-// isOwnActivityMonitorSession reports whether as is one of this process's
-// Activity Monitor connections: the program name the role reports, from this
-// process id on the reading connection's own host (gosmo.BlockedRequests
-// identifies a client process the same way).
-func isOwnActivityMonitorSession(as *gosmo.ActiveSession) bool {
-	return as.ProgramName == db.RoleActivityMonitor.ApplicationName() &&
-		as.HostProcessID == os.Getpid() && as.FromCallerHost
-}
-
-// killPrompt names what is about to be killed. A system session (no login)
-// says so rather than showing blanks.
-func killPrompt(as *gosmo.ActiveSession) string {
-	orNone := func(s string) string {
-		if s == "" {
-			return "(none)"
-		}
-		return s
-	}
-	return fmt.Sprintf("Kill session %d?\n\nLogin: %s\nHost: %s\nProgram: %s\nDatabase: %s\n\n"+
-		"Any open transaction it has is rolled back, which can take as long as the work it undoes.",
-		as.SessionID, orNone(as.LoginName), orNone(as.HostName), orNone(as.ProgramName), orNone(as.DatabaseName))
-}
-
-// kill sends KILL on the tab's connection, then refreshes the tab.
-func (pt *amProcTab) kill(spid int) {
-	conn := pt.conn
-	if conn == nil || conn.Server == nil {
-		return
-	}
-	pt.am.app.runWithProgress(progressJob{
-		title:   "Kill Process",
-		message: fmt.Sprintf("Killing session %d...", spid),
-		what:    "killing session " + strconv.Itoa(spid),
-		sc:      conn,
-	}, func(ctx context.Context, _ progressReport) error {
-		return conn.Server.KillSession(ctx, spid)
-	}, func(err error, cancelled bool) {
-		if !pt.am.app.panelHosted(pt.am) {
-			return
-		}
-		switch {
-		case cancelled:
-			// The KILL may have reached the server before the cancel; the
-			// refresh shows which.
-			pt.am.app.setStatus(fmt.Sprintf("Kill of session %d cancelled", spid))
-		case err != nil:
-			pt.am.app.setStatus(fmt.Sprintf("Failed to kill session %d: %v", spid, err))
-		default:
-			pt.am.app.setStatus(fmt.Sprintf("Session %d killed", spid))
-		}
-		pt.refresh()
-	})
-}
-
-// selectedSession is the session id of the grid's selected row: Sessions'
+// selectedSession is the session id of the grid's sole selected row: Sessions'
 // session_id column, or the number that ends Block's blktree cell (the tree's
 // indent drawing comes first).
 func (pt *amProcTab) selectedSession() (int, bool) {
@@ -282,12 +236,20 @@ func (pt *amProcTab) selectedSession() (int, bool) {
 		return 0, false
 	}
 	set := pt.result.Sets[0]
-	row := pt.grid.SelectedRow()
+	rows := pt.grid.SelectedRows()
+	if len(rows) != 1 {
+		return 0, false
+	}
+	row := rows[0]
 	if row < 0 || row >= len(set.Rows) {
 		return 0, false
 	}
 	for i, c := range set.Columns {
 		if (c == "session_id" || c == "blktree") && i < len(set.Rows[row]) && !set.IsNull(row, i) {
+			if c == "blktree" {
+				id, err := strconv.Atoi(set.Rows[row][i])
+				return id, err == nil && id > 0
+			}
 			return sessionIDIn(set.Rows[row][i])
 		}
 	}
@@ -334,7 +296,7 @@ func (pt *amProcTab) setStatus(s string) {
 func (pt *amProcTab) activate() {
 	if pt.grid == nil {
 		pt.grid = pt.newGrid()
-		pt.layout()
+		pt.SetBounds(pt.rect.X, pt.rect.Y, pt.rect.W, pt.rect.H)
 	}
 	if pt.conn != nil || pt.busy {
 		return
@@ -349,6 +311,18 @@ func (pt *amProcTab) activate() {
 	pt.am.buildTools()
 
 	opts := pt.am.conn.CloneOpts()
+	if pt.fabricBlock() {
+		if pt.am.warehouse == "" {
+			pt.am.bindFabricWarehouse(pt.am.app.explorer.Selected())
+		}
+		if pt.am.warehouse == "" {
+			pt.busy = false
+			pt.setStatus("Select a warehouse for Fabric blocking, then Refresh")
+			pt.am.buildTools()
+			return
+		}
+		opts.Database = pt.am.warehouse
+	}
 	// The dial is scoped to the panel's connection, per ARCHITECTURE.md
 	// § Threading model: closing the Activity Monitor's connection aborts this
 	// clone's attempt rather than leaving it to the 15 s connect timeout. The
@@ -371,6 +345,9 @@ func (pt *amProcTab) panicRepair() {
 	pt.busy = false
 	pt.setStatus("Stopped unexpectedly — see the log for details")
 	pt.am.buildTools()
+	if pt.refreshPending {
+		pt.refresh()
+	}
 }
 
 // connected adopts the tab's connection and moves on to the procedure.
@@ -401,6 +378,11 @@ func (pt *amProcTab) connected(conn *db.ServerConn, err error) {
 // that is not this build's is replaced; master's may be hand-installed, so a
 // copy that differs is only flagged (masterStale) for Update in master.
 func (pt *amProcTab) resolveProc() {
+	if pt.fabricBlock() {
+		pt.busy = false
+		pt.refresh()
+		return
+	}
 	conn := pt.conn
 	pt.busy = true
 	pt.am.app.safegoRepair("preparing "+pt.proc.MasterName, pt.panicRepair, func() {
@@ -414,7 +396,7 @@ func (pt *amProcTab) resolveProc() {
 			}
 		} else if err == nil && loc == activity.ProcTempDB {
 			// The tempdb copy is gossms's own and lives until a restart, so an
-			// earlier gossms's body would outlive every fix to it (U1's Block
+			// earlier gossms's body would outlive every fix to it (the Block
 			// tab showed no parallel blocking). Replace it when it differs;
 			// if that fails (another login installed it), the old copy still
 			// runs, so the error is not the tab's.
@@ -450,6 +432,11 @@ func (pt *amProcTab) procResolved(loc activity.ProcLocation, stale bool, err err
 	pt.refresh()
 }
 
+func (pt *amProcTab) refreshAfterSessionChange() {
+	pt.refreshPending = true
+	pt.refresh()
+}
+
 // refresh runs the procedure into the grid.
 func (pt *amProcTab) refresh() {
 	if pt.conn == nil {
@@ -459,12 +446,19 @@ func (pt *amProcTab) refresh() {
 	if pt.busy {
 		return
 	}
+	pt.refreshPending = false
+	if pt.fabricBlock() {
+		pt.refreshFabricBlock()
+		return
+	}
 	if pt.loc == activity.ProcNone {
-		pt.setStatus(pt.proc.MasterName + " is not available")
+		pt.setStatus("Locating " + pt.proc.MasterName + "...")
+		pt.resolveProc()
+		pt.am.buildTools()
 		return
 	}
 	pt.busy = true
-	qualified := pt.proc.Qualified(pt.loc)
+	qualified := pt.runName()
 	pt.setStatus("Running " + qualified + "...")
 	pt.am.buildTools()
 
@@ -484,8 +478,13 @@ func (pt *amProcTab) applyResult(res *query.Result) {
 		return
 	}
 	pt.busy = false
-	defer pt.am.buildTools()
-	qualified := pt.proc.Qualified(pt.loc)
+	defer func() {
+		pt.am.buildTools()
+		if pt.refreshPending {
+			pt.refresh()
+		}
+	}()
+	qualified := pt.runName()
 	if res.HasErrors() {
 		for _, m := range res.Messages {
 			if m.IsError {
@@ -503,28 +502,69 @@ func (pt *amProcTab) applyResult(res *query.Result) {
 		pt.setStatus("No result returned")
 		return
 	}
-	set := res.Sets[0]
-	// Re-applied per result, like QueryPanel.renderActiveTab, so Options' max
-	// cell length reaches this grid.
-	pt.grid.SetMaxCellWidth(pt.am.app.cfg.MaxCellLength + 2)
-	// Preserving the view, not SetSource: keep dragged widths and the sort
-	// arrow; different sessions, so don't keep the cursor row. The set itself
-	// is the source, so its NULLs draw dimmed. An option can change the
-	// columns (Additional Info adds one mid-row); the grid keeps each
-	// column's state by name, so the others keep theirs.
-	pt.grid.SetSourcePreservingView(set.Columns, set)
-	// Re-derived each time: a changed column set (an option toggled) has its
-	// numeric columns elsewhere.
-	pt.grid.SetColumnAlignments(resultColumnAligns(set))
-	pt.grid.SetSelectedRow(0)
-	pt.setStatus(fmt.Sprintf("%d row(s)  %s  (%s)",
-		len(set.Rows), pt.sampleAt.Format("15:04:05"), qualified))
+	pt.setRead(res.Sets[0])
+	pt.showRows()
+	pt.grid.SetSelectedRow(0) // different sessions, so don't keep the cursor row
+	pt.setStatus(pt.summary())
+}
+
+func blockDisplaySet(set query.ResultSet) query.ResultSet {
+	wait := slices.IndexFunc(set.Columns, func(name string) bool {
+		return strings.EqualFold(name, "waittime") || strings.EqualFold(name, "waittime (ms)")
+	})
+	if wait < 0 {
+		return set
+	}
+	host := slices.IndexFunc(set.Columns, func(name string) bool {
+		return strings.EqualFold(name, "hostname")
+	})
+	order := make([]int, len(set.Columns))
+	for i := range order {
+		order[i] = i
+	}
+	if host >= 0 {
+		order[host], order[wait] = order[wait], order[host]
+	}
+	display := query.ResultSet{
+		Columns: make([]string, len(order)), ColumnTypes: make([]string, len(order)),
+		Rows: make([][]string, len(set.Rows)), Truncated: set.Truncated,
+	}
+	for col, source := range order {
+		display.Columns[col] = set.Columns[source]
+		if source < len(set.ColumnTypes) {
+			display.ColumnTypes[col] = set.ColumnTypes[source]
+		}
+		if source == wait {
+			display.Columns[col], display.ColumnTypes[col] = "wait time", "nvarchar"
+		}
+	}
+	for row, cells := range set.Rows {
+		display.Rows[row] = make([]string, len(order))
+		for col, source := range order {
+			if source >= len(cells) {
+				continue
+			}
+			value := cells[source]
+			if set.IsNull(row, source) {
+				display.MarkNull(row, col)
+			} else if source == wait {
+				if ms, err := strconv.ParseInt(value, 10, 64); err == nil && ms >= 0 {
+					value = core.FormatClockSeconds(ms / 1000)
+				}
+			}
+			display.Rows[row][col] = value
+		}
+	}
+	return display
 }
 
 // confirmInstallInMaster asks before writing to master, the one thing these
 // tabs do that outlives the session and touches a system database. Over a
 // stale master copy it is Update in master, which overwrites that copy.
 func (pt *amProcTab) confirmInstallInMaster() {
+	if pt.fabricBlock() {
+		return
+	}
 	title := "Install " + pt.proc.MasterName + " in master"
 	text := "Create " + pt.proc.Qualified(activity.ProcMaster) + "? This writes a stored procedure into a system database."
 	if pt.loc == activity.ProcMaster {
@@ -542,7 +582,7 @@ func (pt *amProcTab) confirmInstallInMaster() {
 
 // installInMaster creates the procedure in master and switches the tab to it.
 func (pt *amProcTab) installInMaster() {
-	if pt.conn == nil || pt.busy {
+	if pt.fabricBlock() || pt.conn == nil || pt.busy {
 		return
 	}
 	pt.busy = true
@@ -590,33 +630,113 @@ func (pt *amProcTab) masterInstalled(err error, cancelled bool) {
 	pt.refresh()
 }
 
-// layout gives the grid the content area, minus the credit row. The grid draws
-// its own status bar.
-func (pt *amProcTab) layout() {
-	pt.rect = pt.am.contentRect
-	r := pt.rect
-	if pt.credit != "" && r.H > 1 {
-		r.Y++
-		r.H--
+// SetBounds gives the grid the content area, minus the credit row while there
+// is a credit and room for a grid row under it. The grid draws its own status
+// bar.
+func (pt *amProcTab) SetBounds(x, y, w, h int) {
+	pt.rect = core.Rect{X: x, Y: y, W: w, H: h}
+	if pt == pt.am.procTab() {
+		pt.am.contentRect = pt.rect
 	}
-	pt.gridRect = r
-	if pt.grid != nil {
-		pt.grid.SetBounds(r.X, r.Y, r.W, r.H)
+	pt.frame.SetTitleRow(pt.credit != "" && h > 1)
+	pt.frame.SetBounds(x, y, w, h)
+	pt.gridRect = pt.frame.Body()
+	pt.placeFilter()
+}
+
+// procTabGrid is the frame's body: the grid, once the tab has one.
+type procTabGrid struct{ pt *amProcTab }
+
+func (g procTabGrid) SetBounds(x, y, w, h int) {
+	if g.pt.grid != nil {
+		g.pt.grid.SetBounds(x, y, w, h)
 	}
 }
 
-// draw renders the credit row and grid. The grid's menu and value popup extend
-// outside its rect and must paint over everything, hence a separate call.
-func (pt *amProcTab) draw(s tcell.Screen) {
+func (g procTabGrid) Draw(s tcell.Screen) {
+	if g.pt.grid != nil {
+		g.pt.grid.Draw(s)
+	}
+}
+
+func (g procTabGrid) DrawOverlay(s tcell.Screen) {
+	if g.pt.grid != nil {
+		g.pt.grid.DrawOverlay(s)
+	}
+}
+
+func (pt *amProcTab) Bounds() core.Rect { return pt.rect }
+
+func (pt *amProcTab) Focused() bool { return pt.focused }
+
+func (pt *amProcTab) Focus(v bool) {
+	pt.focused = v
+	pt.filter.Focus(v && pt.filterEditing)
+	if pt.grid != nil {
+		pt.grid.Focus(v && !pt.filterEditing)
+	}
+}
+
+func (pt *amProcTab) FocusedClipboardTarget() core.ClipboardTarget {
+	if pt.filterEditing && !pt.OverlayActive() {
+		return pt.filter
+	}
+	return gridClipboardTarget(pt.grid)
+}
+
+func (pt *amProcTab) Draw(s tcell.Screen) {
+	pt.DrawContent(s)
+	pt.DrawOverlay(s)
+}
+
+func (pt *amProcTab) DrawContent(s tcell.Screen) {
+	core.FillRect(s, pt.rect, ' ', theme.StylePanel())
 	if pt.grid == nil {
 		return
 	}
-	if pt.credit != "" && pt.rect.W > 2 && pt.rect.H > 1 {
-		pal := theme.Active()
-		core.DrawTextClipped(s, pt.rect.X+1, pt.rect.Y, pt.rect.W-2,
-			theme.StylePanel().Foreground(pal.TextDim), pt.credit)
+	pt.creditBar.Left = pt.credit
+	pt.creditBar.Style = theme.StylePanel()
+	pt.creditBar.LeftStyle = theme.StylePanel().Foreground(theme.Active().TextDim)
+	pt.frame.DrawContent(s, "")
+	if pt.filterEditing {
+		pt.drawFilter(s)
 	}
-	pt.grid.Focus(pt.am.active)
-	pt.grid.Draw(s)
-	pt.grid.DrawOverlay(s)
 }
+
+func (pt *amProcTab) DrawOverlay(s tcell.Screen) { pt.frame.DrawOverlay(s) }
+
+func (pt *amProcTab) OverlayActive() bool {
+	return pt.grid != nil && pt.grid.OverlayActive()
+}
+
+func (pt *amProcTab) HandleKey(ev *tcell.EventKey) bool {
+	return pt.grid != nil && pt.grid.HandleKey(ev)
+}
+
+func (pt *amProcTab) HandleMouse(ev *tcell.EventMouse) bool {
+	if !pt.OverlayActive() && pt.handleFilterMouse(ev) {
+		return true
+	}
+	return pt.grid != nil && pt.grid.HandleMouse(ev)
+}
+
+// sessionGridRows is the Sessions grid's source: sp_WhoIsActive's sql_text
+// stays the XML it returns (Show Value opens it as such), but its hover shows
+// the statement without the <?query -- … --?> wrapper.
+type sessionGridRows struct {
+	query.ResultSet
+	sqlCol int
+}
+
+func (s sessionGridRows) CellTooltip(row, col int) string {
+	if col != s.sqlCol || row < 0 || row >= len(s.Rows) ||
+		col < 0 || col >= len(s.Rows[row]) || s.IsNull(row, col) {
+		return ""
+	}
+	if body, ok := blockSQLText(s.Rows[row][col]); ok {
+		return body
+	}
+	return ""
+}
+
+var _ controls.CellTooltipSource = sessionGridRows{}

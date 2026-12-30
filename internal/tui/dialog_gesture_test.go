@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/radix29/tuikit/controls/editor"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/dialogs"
 	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/widgets"
@@ -71,6 +72,7 @@ func TestEveryDialogWithATextFieldOwnsAFieldGesture(t *testing.T) {
 	a := newAppWithEveryDialog()
 
 	field, gesture := gestureFieldType(), reflect.TypeFor[dialogs.FieldGesture]()
+	routerGesture := reflect.TypeFor[core.Gesture[focusable]]()
 	checked, withField := 0, 0
 	for _, d := range a.modals.Registered() {
 		name := reflect.TypeOf(d).String()
@@ -83,8 +85,8 @@ func TestEveryDialogWithATextFieldOwnsAFieldGesture(t *testing.T) {
 			t.Logf("%s exempt: %s", name, why)
 			continue
 		}
-		if !reaches(reflect.ValueOf(d), gesture, map[uintptr]bool{}) {
-			t.Errorf("%s owns a *widgets.InputField but no dialogs.FieldGesture — a "+
+		if !reaches(reflect.ValueOf(d), gesture, map[uintptr]bool{}) && !reaches(reflect.ValueOf(d), routerGesture, map[uintptr]bool{}) {
+			t.Errorf("%s owns a *widgets.InputField but no FieldGesture or scope Gesture — a "+
 				"text-selection drag out of the field will freeze at its rect, and one "+
 				"reaching the button row will press the button under the pointer", name)
 		}
@@ -145,6 +147,10 @@ func reaches(v reflect.Value, want reflect.Type, seen map[uintptr]bool) bool {
 		// declared type: a sub-struct the dialog builds lazily — every property
 		// dialog's pages, for one — still owns whatever is in it.
 		if v.IsNil() {
+			// ModalDialog's optional unbound capture is not an owned gesture.
+			if t.Elem() == reflect.TypeFor[dialogs.FieldGesture]() {
+				return false
+			}
 			return reachesType(t.Elem(), want, map[reflect.Type]bool{})
 		}
 		if seen[v.Pointer()] {
@@ -275,8 +281,9 @@ func TestFieldGestureCallsAreOrderedCorrectly(t *testing.T) {
 							continue
 						}
 						switch {
-						case pkg == "dialogs" && ts.Name.Name == "FieldRing":
-							// The mechanism, checked on its own below.
+						case pkg == "dialogs" && (ts.Name.Name == "FieldRing" || ts.Name.Name == "ModalDialog"):
+							// Shared mechanisms: FieldRing drives input below;
+							// ModalDialog only borrows capture for lifecycle cancellation.
 						case structHasField(st, "FieldGesture"):
 							owners[pkg+"."+ts.Name.Name] = true
 						case structHasField(st, "FieldRing"):

@@ -45,15 +45,21 @@ func statementProcedureContext(buf []rune, tokens []sqlparse.Token, from, qualif
 	return true
 }
 
+// ddlRelation is ddlTargetCandidates' object type for a table or a view.
+const ddlRelation = "TABLE OR VIEW"
+
+// ddlTargetCandidates offers the objects of one type a DDL statement can name,
+// after chain; wait reports that another database is still loading.
 func (p *QueryPanel) ddlTargetCandidates(inv *completionInventory, action, objectType string, chain []string, prefix string) ([]editor.CompletionItem, bool) {
-	if len(chain) > 2 || len(chain) == 2 && (objectType != "TABLE" || p.conn.IsFabricDW()) {
+	otherDatabase := (objectType == "TABLE" || objectType == ddlRelation) && !p.conn.IsFabricDW()
+	if len(chain) > 2 || len(chain) == 2 && !otherDatabase {
 		return nil, false
 	}
 	var schemas []string
 	if len(chain) == 1 {
 		if slices.ContainsFunc(inv.catalog.Schemas, func(schema string) bool { return inv.sameName(schema, chain[0]) }) {
 			schemas = []string{chain[0]}
-		} else if objectType == "TABLE" && !p.conn.IsFabricDW() {
+		} else if otherDatabase {
 			other, pending := p.databaseInventory(inv, chain[0])
 			if other == nil {
 				return nil, pending
@@ -70,15 +76,20 @@ func (p *QueryPanel) ddlTargetCandidates(inv *completionInventory, action, objec
 		inv, schemas = other, other.qualifierSchemas(chain[1])
 	}
 	var items []editor.CompletionItem
+	loading := false
 	if len(chain) == 0 {
-		items = p.databaseSchemaItems(inv, nil, prefix)
-		if objectType == "TABLE" && !p.conn.IsFabricDW() {
-			items = append(items, p.databaseItems(strings.ToLower(prefix))...)
+		if action == "CREATE" {
+			items, loading = p.createSchemaItems(prefix)
+		} else {
+			items = p.databaseSchemaItems(inv, nil, prefix)
+		}
+		if otherDatabase {
+			items = append(items, qualifierItems(p.databaseItems(strings.ToLower(prefix)))...)
 		}
 	}
 	if action != "CREATE" {
 		if objectType == "PROCEDURE" {
-			items = append(items, p.procedureCandidates(inv, chain, prefix)...)
+			items = append(items, procedureItems(inv, chain, prefix, false)...)
 		} else {
 			objects := inv.catalog.Objects
 			if objectType == "FUNCTION" {
@@ -111,23 +122,51 @@ func (p *QueryPanel) ddlTargetCandidates(inv *completionInventory, action, objec
 					}
 				}
 			}
+			if objectType == "FUNCTION" {
+				items = append(items, p.scalarFunctionNames(inv, chain, prefix)...)
+			}
 		}
 	}
 	sortCompletionItems(items)
+	if loading {
+		items = append(items, loadingCompletionItem)
+	}
 	return items, false
 }
 
-func (p *QueryPanel) procedureCandidates(inv *completionInventory, chain []string, prefix string) []editor.CompletionItem {
-	if len(chain) > 1 {
+// createSchemaItems is the schemas a new object can go in, the empty ones too:
+// a new schema's first table is where they matter.
+func (p *QueryPanel) createSchemaItems(prefix string) ([]editor.CompletionItem, bool) {
+	names, loading := p.securityNames("SCHEMA")
+	var schemas []string
+	for _, name := range names {
+		if !ddlRefused(sqlparse.DDLAltered, name) {
+			schemas = append(schemas, name.name)
+		}
+	}
+	return p.schemaItems(schemas, strings.ToLower(prefix)), loading
+}
+
+func procedureItems(inv *completionInventory, chain []string, prefix string, system bool) []editor.CompletionItem {
+	if inv == nil || len(chain) > 1 {
 		return nil
 	}
 	schema := ""
 	if len(chain) == 1 {
 		schema = chain[0]
 	}
+	detail := "stored procedure"
+	procedures := inv.procedures
+	if system {
+		detail = "system stored procedure"
+		procedures = inv.systemProcedures
+	}
 	var items []editor.CompletionItem
 	pl := strings.ToLower(prefix)
-	for _, proc := range inv.procedures {
+	for _, proc := range procedures {
+		if system && !strings.HasPrefix(strings.ToLower(proc.Name), "sp_") {
+			continue
+		}
 		if schema != "" && !inv.sameName(proc.Schema, schema) {
 			continue
 		}
@@ -147,7 +186,7 @@ func (p *QueryPanel) procedureCandidates(inv *completionInventory, chain []strin
 			text = gosmo.QuoteNameIfNeeded(proc.Schema) + "." + text
 		}
 		items = append(items, editor.CompletionItem{
-			Text: text, Label: label, Detail: "stored procedure", Partial: partial, AppendSpace: true,
+			Text: text, Label: label, Detail: detail, Partial: partial, AppendSpace: true,
 		})
 	}
 	sortCompletionItemsInContext(items, false, false, false)
@@ -259,6 +298,31 @@ func (p *QueryPanel) memberCandidates(inv, sysInv *completionInventory, rels []r
 	return p.databaseSchemaItems(other, sysInv, prefix), false
 }
 
+func (p *QueryPanel) scalarFunctionCandidates(inv *completionInventory, qualifier, prefix string, buf []rune, cursor int) []editor.CompletionItem {
+	var items []editor.CompletionItem
+	pl := strings.ToLower(prefix)
+	for _, f := range inv.scalarFunctions {
+		if qualifier != "" && !inv.sameName(f.Schema, qualifier) {
+			continue
+		}
+		ok, partial := nameMatch(f.Name, pl)
+		if !ok {
+			continue
+		}
+		// Qualified templates must not inherit a built-in's argument rules.
+		schemaPrefix := gosmo.QuoteNameIfNeeded(f.Schema) + "."
+		name := schemaPrefix + gosmo.QuoteNameIfNeeded(f.Name)
+		item := completionCallItem(buf, cursor, name, "function", false)
+		if qualifier != "" {
+			item.Text = strings.TrimPrefix(item.Text, schemaPrefix)
+		}
+		item.Label, item.Partial = f.Schema+"."+f.Name, partial
+		item.Icon = p.tableIcon(gosmo.CatalogFunction)
+		items = append(items, item)
+	}
+	return items
+}
+
 func (p *QueryPanel) bindingItems(bindings []sqlparse.Binding, prefix string) []editor.CompletionItem {
 	pl := strings.ToLower(prefix)
 	var items []editor.CompletionItem
@@ -277,8 +341,8 @@ func (p *QueryPanel) bindingItems(bindings []sqlparse.Binding, prefix string) []
 		if strings.HasPrefix(name, "@") {
 			detail = "table variable"
 		}
-		// Never bracketed: "[@t]" names a column or object, not the variable,
-		// and "[#t]" is legal but not what the user typed.
+		// Bare: "[@t]" names a column or object, not the variable, and "[#t]"
+		// is legal but wanted only after a typed '[' (completionPost.bracket).
 		items = append(items, editor.CompletionItem{
 			Text: name, Label: name, Detail: detail, Icon: p.tableIcon(gosmo.CatalogTable),
 			Partial: partial,
@@ -317,7 +381,7 @@ func (p *QueryPanel) tableCandidates(inv, sysInv *completionInventory, ctes []sq
 	}
 	items = append(items, p.qualifiedObjectItems(inv.catalog.Objects, pl)...)
 	items = append(items, p.qualifiedObjectItems(inv.catalog.Functions, pl)...)
-	items = append(items, p.databaseItems(pl)...)
+	items = append(items, qualifierItems(p.databaseItems(pl))...)
 	items = append(items, p.linkedServerItems(pl)...)
 	sortCompletionItems(items)
 	return items
@@ -329,11 +393,28 @@ func (p *QueryPanel) schemaItems(schemas []string, pl string) []editor.Completio
 	var items []editor.CompletionItem
 	for _, schema := range schemas {
 		if ok, partial := nameMatch(schema, pl); ok {
-			items = append(items, editor.CompletionItem{
+			items = append(items, qualifierItem(editor.CompletionItem{
 				Text: gosmo.QuoteNameIfNeeded(schema), Label: schema, Detail: "schema", Icon: p.schemaIcon(),
 				Partial: partial,
-			})
+			}))
 		}
+	}
+	return items
+}
+
+// qualifierItem is item, a schema, database or linked server that starts a
+// multi-part name, committing with its '.' and reopening the popup on what
+// the name goes on with.
+func qualifierItem(item editor.CompletionItem) editor.CompletionItem {
+	item.Text += "."
+	item.Reopen = true
+	return item
+}
+
+// qualifierItems is items, databases, as qualifierItem makes them.
+func qualifierItems(items []editor.CompletionItem) []editor.CompletionItem {
+	for i := range items {
+		items[i] = qualifierItem(items[i])
 	}
 	return items
 }
@@ -404,9 +485,10 @@ func (p *QueryPanel) columnItemsFor(cols []gosmo.CatalogColumn, prefix string) [
 
 // scopedColumnCandidates offers the union of every in-scope relation's
 // columns (deduplicated by name — a column present on more than one joined
-// table shows once) plus each relation's own alias/table/CTE name, so typing
-// "c." after "c" was just offered still works — the unqualified SELECT/
-// WHERE/ON/GROUP BY/ORDER BY/HAVING/SET context. Whether two columns share a
+// table shows once) plus each relation's own alias/table/CTE name, committing
+// with its '.' (qualifierItem) so the popup goes on to that relation's
+// columns — the unqualified SELECT/WHERE/ON/GROUP BY/ORDER BY/HAVING/SET
+// context. Whether two columns share a
 // name is the panel's database collation's call: under a case-sensitive one
 // Id and ID are both offered.
 func (p *QueryPanel) scopedColumnCandidates(rels []relation, collation, prefix string) []editor.CompletionItem {
@@ -440,10 +522,10 @@ func (p *QueryPanel) scopedColumnCandidates(rels []relation, collation, prefix s
 		if rel.obj != nil {
 			objType = rel.obj.Type
 		}
-		items = append(items, editor.CompletionItem{
+		items = append(items, qualifierItem(editor.CompletionItem{
 			Text: gosmo.QuoteNameIfNeeded(rel.name), Label: rel.name, Detail: "table reference", Icon: p.tableIcon(objType),
 			Partial: partial,
-		})
+		}))
 	}
 	sortCompletionItemsInContext(items, false, false, false)
 	return items
@@ -501,32 +583,58 @@ func sortCompletionItems(items []editor.CompletionItem) {
 // Prefix matches stay ahead of partial matches so automatic selection never
 // commits a substring match when a prefix match is available.
 func sortCompletionItemsInContext(items []editor.CompletionItem, source, aggregatesFirst, windowsFirst bool) {
-	group := func(item editor.CompletionItem) int {
+	group := func(item *editor.CompletionItem) int {
 		if aggregatesFirst && item.Detail == "function" &&
 			completionBuiltins[strings.ToUpper(item.Label)].kind&(builtinAggregate|builtinFabricAggregate) != 0 {
 			return -1
 		}
 		if windowsFirst && item.Detail == "function" &&
 			completionBuiltins[strings.ToUpper(item.Label)].kind&builtinWindow != 0 {
-			return 2
+			return 4
 		}
-		return completionGroup(item, source)
+		rank := 2 * completionGroup(item, source)
+		// New UDFs must not displace existing expression templates on Tab.
+		if item.Detail == "function" && strings.Contains(item.Label, ".") {
+			rank++
+		}
+		return rank
 	}
-	slices.SortStableFunc(items, func(a, b editor.CompletionItem) int {
-		if a.Partial != b.Partial {
-			if a.Partial {
+	// The keys are sorted, not the items: an item is large to swap, and a label
+	// lowered and ranked in every comparison cost 42 ms a keystroke against a
+	// 50k-object catalog in name order, 218 ms out of it.
+	type ranked struct {
+		label   string // lowered
+		at      int    // in items, which breaks ties: stable without SortStableFunc's cost
+		group   int
+		partial bool
+	}
+	keys := make([]ranked, len(items))
+	for i := range items {
+		it := &items[i]
+		keys[i] = ranked{label: strings.ToLower(it.Label), at: i, group: group(it), partial: it.Partial}
+	}
+	slices.SortFunc(keys, func(a, b ranked) int {
+		if a.partial != b.partial {
+			if a.partial {
 				return 1
 			}
 			return -1
 		}
-		if ag, bg := group(a), group(b); ag != bg {
-			return ag - bg
+		if a.group != b.group {
+			return a.group - b.group
 		}
-		return strings.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+		if c := strings.Compare(a.label, b.label); c != 0 {
+			return c
+		}
+		return a.at - b.at
 	})
+	unsorted := slices.Clone(items)
+	for i, k := range keys {
+		items[i] = unsorted[k.at]
+	}
 }
 
-func completionGroup(item editor.CompletionItem, source bool) int {
+func completionGroup(item *editor.CompletionItem, source bool) int {
 	if item.Placeholder {
 		return 8
 	}
@@ -536,21 +644,25 @@ func completionGroup(item editor.CompletionItem, source bool) int {
 			return 0
 		case "table", "view", "CTE", "temp table", "table variable":
 			return 1
-		case "table-valued function":
+		case "table-valued function", "table-valued constructor":
 			return 2
 		case "database":
 			return 3
 		case "linked server":
 			return 4
+		case "string":
+			return 5
 		}
-		return 5
+		return 6
 	}
 	if item.Label == "*" && item.Detail == "keyword" {
 		return 2
 	}
 	switch item.Detail {
-	case "table reference":
+	case "table reference", "system stored procedure":
 		return 0
+	case "string":
+		return 2
 	case "function", "table-valued function", "expression", "predicate":
 		return 3
 	case "schema", "table", "view", "CTE", "temp table", "table variable":

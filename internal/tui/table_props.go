@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -21,18 +22,22 @@ import (
 // support.
 func tablePropPages(sc *db.ServerConn, dbName, schema, name string) []propPage {
 	w := gate.ObjectWriteRights()
+	changeTracking := withRequiresOn(pageTableChangeTracking(sc, dbName, schema, name), dbName, schema, name, w...)
+	changeTracking.keepsListings = true
+	extended := withRequiresOn(pageExtendedProperties(sc, dbName, func() gosmo.ExtendedPropertyLevel {
+		return gosmo.ExtendedPropertyLevel{
+			Level0Type: "SCHEMA", Level0Name: schema,
+			Level1Type: "TABLE", Level1Name: name,
+		}
+	}), dbName, schema, name, w...)
+	extended.keepsListings = true
 	return []propPage{
 		pageTableGeneral(sc, dbName, schema, name),
 		pageTableColumns(sc, dbName, schema, name),
 		pageTableStorage(sc, dbName, schema, name),
-		withRequiresOn(pageTableChangeTracking(sc, dbName, schema, name), dbName, schema, name, w...),
+		changeTracking,
 		withRequires(pageObjectPermissions(sc, dbName, gosmo.SecurableTable, schema, name), dbName, gate.ControlDB),
-		withRequiresOn(pageExtendedProperties(sc, dbName, func() gosmo.ExtendedPropertyLevel {
-			return gosmo.ExtendedPropertyLevel{
-				Level0Type: "SCHEMA", Level0Name: schema,
-				Level1Type: "TABLE", Level1Name: name,
-			}
-		}), dbName, schema, name, w...),
+		extended,
 	}
 }
 
@@ -173,37 +178,22 @@ func pageTableColumns(sc *db.ServerConn, dbName, schema, name string) propPage {
 			collationStatic := propsheet.Static("Collation", "")
 			computedStatic := propsheet.Static("Computed", "")
 			rowGUIDStatic := propsheet.Static("RowGuidCol", "")
+			detail := propsheet.NewStaticBlock(nameStatic, typeStatic, nullableStatic, identityStatic,
+				seedStatic, incrStatic, defaultStatic, collationStatic, computedStatic, rowGUIDStatic)
 
-			syncFromSelection := func() {
-				i := grid.SelectedRow()
-				if i < 0 || i >= len(cols) {
-					return
-				}
-				c := cols[i]
-				nameStatic.SetValue(c.Name)
-				typeStatic.SetValue(c.TypeString())
-				nullableStatic.SetValue(boolStr(c.IsNullable))
-				identityStatic.SetValue(boolStr(c.IsIdentity))
+			detail.BindGrid(grid, func(row int) []string {
+				c := cols[row]
+				seed, incr := "n/a", "n/a"
 				if c.IsIdentity {
-					seedStatic.SetValue(c.IdentitySeed)
-					incrStatic.SetValue(c.IdentityIncrement)
-				} else {
-					seedStatic.SetValue("n/a")
-					incrStatic.SetValue("n/a")
+					seed, incr = c.IdentitySeed, c.IdentityIncrement
 				}
 				def := "n/a"
 				if c.DefaultValue != nil {
 					def = c.DefaultValue.Definition
 				}
-				defaultStatic.SetValue(def)
-				collationStatic.SetValue(orDefault(c.Collation, "n/a"))
-				computedStatic.SetValue(boolStr(c.IsComputed))
-				rowGUIDStatic.SetValue(boolStr(c.IsRowGUID))
-			}
-			grid.OnSelectRow = func(row int) { syncFromSelection() }
-			if len(cols) > 0 {
-				syncFromSelection()
-			}
+				return []string{c.Name, c.TypeString(), boolStr(c.IsNullable), boolStr(c.IsIdentity),
+					seed, incr, def, orDefault(c.Collation, "n/a"), boolStr(c.IsComputed), boolStr(c.IsRowGUID)}
+			})
 
 			f := propsheet.NewForm(
 				propsheet.Section("Columns"),
@@ -254,10 +244,9 @@ func pageTableStorage(sc *db.ServerConn, dbName, schema, name string) propPage {
 				parts = nil
 			}
 
-			rows := make([][]string, len(parts))
-			for i, p := range parts {
-				rows[i] = []string{strconv.Itoa(p.PartitionNumber), strconv.FormatInt(p.Rows, 10), p.DataCompression}
-			}
+			rows := slicex.Map(parts, func(p *gosmo.PartitionInfo) []string {
+				return []string{strconv.Itoa(p.PartitionNumber), strconv.FormatInt(p.Rows, 10), p.DataCompression}
+			})
 			grid := controls.NewDataGrid()
 			grid.SetData([]string{"Partition", "Rows", "Compression"}, rows)
 			grid.SetCellCursor(true)

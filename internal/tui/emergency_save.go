@@ -119,14 +119,17 @@ func saveRecoveredPanel(dir, stamp string, qp *QueryPanel) (path string, err err
 		return "", nil
 	}
 	text := qp.editor.Text()
-	base := stamp + "-" + recoveredFileStem(title)
+	// The language's extension, not always .sql: a recovered plan.xml reopened as
+	// T-SQL would have its tabs expanded.
+	ext := qp.lang.Ext()
+	base := stamp + "-" + recoveredFileStem(title, ext)
 	// O_EXCL with a counter, never an overwrite: two panels can share a title
 	// (the same file opened twice, or two files named alike in different
 	// directories), and an earlier crash's files must survive a later one.
 	for n := 1; ; n++ {
-		name := base + ".sql"
+		name := base + ext
 		if n > 1 {
-			name = fmt.Sprintf("%s-%d.sql", base, n)
+			name = fmt.Sprintf("%s-%d%s", base, n, ext)
 		}
 		path = filepath.Join(dir, name)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -146,11 +149,19 @@ func saveRecoveredPanel(dir, stamp string, qp *QueryPanel) (path string, err err
 	}
 }
 
+// recoveredStemMax is how many bytes of the title a recovered file's name
+// keeps. A file's name can be the longest its file system takes (255 bytes on
+// most), which the stamp, the counter and the extension would pass.
+const recoveredStemMax = 120
+
 // recoveredFileStem makes a tab title safe as a file name on every platform:
 // anything other than a letter, a digit, '.', '-' and '_' becomes '_', and a
-// trailing ".sql" is dropped since one is added back.
-func recoveredFileStem(title string) string {
-	title = strings.TrimSuffix(title, ".sql")
+// trailing ext, in any case, is dropped since one is added back. A long one is
+// cut to recoveredStemMax.
+func recoveredFileStem(title, ext string) string {
+	if n := len(title) - len(ext); n >= 0 && strings.EqualFold(title[n:], ext) {
+		title = title[:n]
+	}
 	stem := strings.Map(func(r rune) rune {
 		switch {
 		case unicode.IsLetter(r), unicode.IsDigit(r), r == '.', r == '-', r == '_':
@@ -160,6 +171,9 @@ func recoveredFileStem(title string) string {
 	}, title)
 	if stem == "" || strings.Trim(stem, ".") == "" {
 		return "query"
+	}
+	if len(stem) > recoveredStemMax {
+		stem = strings.ToValidUTF8(stem[:recoveredStemMax], "") // whole characters
 	}
 	return stem
 }

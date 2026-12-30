@@ -32,8 +32,17 @@ import (
 	"github.com/radix29/tuikit/widgets"
 )
 
+func fabricTestPool(name string, times []time.Time, usage ...float64) fabricdata.FabricPool {
+	available := make([]float64, len(usage))
+	for i := range available {
+		available[i] = 100
+	}
+	return fabricdata.FabricPool{Name: name, Times: times, Usage: usage, Used: usage,
+		Available: available, CacheVnodes: make([]bool, len(usage))}
+}
+
 func TestNativeMonitorRefreshHeadingUpdatesOnPostedSamples(t *testing.T) {
-	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabInstance} {
+	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabWaits, amTabInstance} {
 		t.Run(amTabLabels[tab], func(t *testing.T) {
 			am := newTestActivityMonitor(150, 40)
 			am.app.panels.AddPanel(am)
@@ -77,6 +86,7 @@ func TestMonitorInitialLoadingClockStopsWithItsVisibleLoad(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				am := newTestActivityMonitor(130, 30)
 				am.app.panels.AddPanel(am)
+				am.app.focusPanels()
 				am.SetBounds(0, 0, 130, 30)
 				defer am.Close()
 				scr := &eventQScreen{Screen: tuikittest.NewScreen(130, 30), q: make(chan tcell.Event, 8)}
@@ -139,6 +149,7 @@ func newFabricActivityMonitor(t *testing.T) *ActivityMonitor {
 	sc.Opts.Database = "Warehouse A"
 	am := NewActivityMonitor(newTestApp(), sc)
 	am.app.panels.AddPanel(am)
+	am.app.focusPanels()
 	am.SetBounds(0, 0, 110, 30)
 	t.Cleanup(am.Close)
 	return am
@@ -200,6 +211,7 @@ func TestMonitorRefreshTimeMatchesAcrossEngines(t *testing.T) {
 	native.applyInstanceSample(amInstanceSample{At: at})
 	native.blk.sampleAt, native.sess.sampleAt = at, at
 	fabric.applyFabricSnapshot(fabricdata.FabricSnapshot{At: at.UTC()})
+	fabric.blk.sampleAt = at
 	want := "Refresh time: " + at.Local().Format("15:04:05 -07:00")
 	for _, am := range []*ActivityMonitor{native, fabric} {
 		for _, tab := range am.visibleTabs() {
@@ -222,8 +234,8 @@ func TestFabricSharedHeadingPrecedesBothTabsAndStaysVisible(t *testing.T) {
 	am.conn.Opts.Server = "workspace.datawarehouse.fabric.microsoft.com"
 	am.SetBounds(3, 2, 110, 30)
 	rows := amRender(am, 116, 35)
-	if labels := am.tabBar().Labels; strings.Join(labels, ",") != "Pool Activity,Warehouse Activity" {
-		t.Fatalf("want two real tabs below the heading, got %v", labels)
+	if labels := am.tabBar().Labels; strings.Join(labels, ",") != "Pool Activity,Warehouse Activity,Block" {
+		t.Fatalf("want Fabric dashboards and Block below the heading, got %v", labels)
 	}
 	for _, want := range []string{"workspace (Fabric DW)"} {
 		y := -1
@@ -293,29 +305,29 @@ func TestFabricSharedControlsFollowTabsAndPoolStaysLocal(t *testing.T) {
 		am.setTab(tab)
 		spacerY := am.tabRect.Y - 1
 		if am.tabRect.Y != am.fabric.HeaderRect.Bottom()+1 || am.toolRect.Y != am.tabRect.Y+1 ||
-			am.fabric.PoolRect.Y != am.toolRect.Y+1 || am.contentRect.Y != am.fabric.NoteRect.Bottom() {
+			am.fabric.PoolPicker.Bounds().Y != am.toolRect.Y+1 || am.contentRect.Y != am.fabric.NoteRect.Bottom() {
 			t.Fatal("want heading, dark spacer, tabs, shared controls, optional pool row, charts")
 		}
-		if (am.fabric.PoolRect.H == 1) != (tab == amTabFabricPools) {
+		if (am.fabric.PoolPicker.Bounds().H == 1) != (tab == amTabFabricPools) {
 			t.Fatal("pool control row must exist only on Pool Activity")
 		}
 		c := core.NewBuffer(246, 34)
 		c.Fill('!', theme.StylePanel())
 		am.Draw(c)
-		p, bar := theme.Active(), am.tabBar()
+		bar := am.tabBar()
 		for i, segments := range bar.Segments() {
 			if i == bar.Active {
 				continue
 			}
 			_, style, _ := c.Get(segments[0].X, am.tabRect.Y)
 			_, above, _ := c.Get(segments[0].X, spacerY)
-			if style.GetBackground() != above.GetBackground() || style.GetBackground() != p.ChartSectionBg {
+			if style.GetBackground() != above.GetBackground() || style.GetBackground() != theme.StyleTabGroupBar().GetBackground() {
 				t.Fatal("inactive tab and spacer must match the shared toolbar's background")
 			}
 		}
 		for x := am.rect.X; x < am.rect.Right(); x++ {
 			text, style, _ := c.Get(x, spacerY)
-			if text != " " || style != theme.StyleChartSectionText() {
+			if text != " " || style != theme.StyleTabGroupBar() {
 				t.Fatal("shared controls and tabs must be separated by one empty toolbar-background row")
 			}
 		}
@@ -344,7 +356,7 @@ func TestFabricPoolCapacityUsesReportedMetadataAndSharedHeading(t *testing.T) {
 		am.applyFabricSnapshot(fabricdata.FabricSnapshot{
 			Window: fabricdata.FabricWindow{From: at, To: at.Add(5 * time.Minute), Interval: 5 * time.Minute},
 			At:     at, Times: []time.Time{at}, WorkspaceCapacity: tc.capacity,
-			Pools: []fabricdata.FabricPool{{Name: "SELECT", Usage: []float64{25}}},
+			Pools: []fabricdata.FabricPool{fabricTestPool("SELECT", []time.Time{at}, 25)},
 			CPU:   []fabricdata.FabricSeries{{Name: "SELECT", Values: []float64{1}}}, PoolRows: 1, RequestRows: 1,
 		})
 		for _, tab := range []amTab{amTabFabricPools, amTabFabricWarehouse} {
@@ -355,10 +367,10 @@ func TestFabricPoolCapacityUsesReportedMetadataAndSharedHeading(t *testing.T) {
 			if tab == amTabFabricPools {
 				want = "Pool capacity: " + tc.want
 			}
-			if !strings.Contains(c.Rows()[am.viewRect.Y], want) {
+			if !strings.Contains(c.Rows()[am.viewport().View.Y], want) {
 				t.Fatalf("%v: wrong capacity or section position: %v", tab, c.Rows())
 			}
-			if _, style, _ := c.Get(am.viewRect.X, am.viewRect.Y); style != theme.StyleChartSection() {
+			if _, style, _ := c.Get(am.viewport().View.X, am.viewport().View.Y); style != theme.StyleChartSection() {
 				t.Fatal("pool and warehouse headings must use the same section surface")
 			}
 			if tab == amTabFabricWarehouse && amRowsContain(c.Rows(), "Pool capacity:") {
@@ -373,7 +385,7 @@ func TestFabricHistoryNoteStaysBelowDropdownAndClearOfPoolPicker(t *testing.T) {
 	defer theme.SetPalette(saved)
 	am := newFabricActivityMonitor(t)
 	am.fabric.sampleTime = "12:34:56 +01:00"
-	for _, p := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro} {
+	for _, p := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro, theme.Classic, theme.Norton} {
 		theme.SetPalette(p)
 		for _, tab := range []amTab{amTabFabricPools, amTabFabricWarehouse} {
 			am.setTab(tab)
@@ -384,7 +396,7 @@ func TestFabricHistoryNoteStaysBelowDropdownAndClearOfPoolPicker(t *testing.T) {
 				am.Draw(c)
 				note := am.fabric.NoteRect
 				if note.Y != am.toolRect.Bottom() || note.Bottom() > am.contentRect.Y ||
-					note.Right() >= am.rect.Right() || (am.fabric.PoolRect.H == 1 && am.fabric.PoolRect.Right() >= note.X) {
+					note.Right() >= am.rect.Right() || (am.fabric.PoolPicker.Bounds().H == 1 && am.fabric.PoolPicker.Bounds().Right() >= note.X) {
 					t.Fatal("history note is not directly below controls or overlaps the pool picker")
 				}
 				metadata := strings.Join(c.Rows()[am.rect.Y:am.fabric.HeaderRect.Bottom()], "\n")
@@ -393,6 +405,14 @@ func TestFabricHistoryNoteStaysBelowDropdownAndClearOfPoolPicker(t *testing.T) {
 				}
 				if width >= 60 && !strings.Contains(c.Rows()[note.Y], fabricui.HistoryNote) {
 					t.Fatal("history note is missing below the toolbar")
+				}
+				// A note squeezed narrower than its text says it was cut ("…")
+				// instead of ending mid-word as if that were the whole note.
+				if full := core.DisplayWidth(fabricui.HistoryNote); note.W > 1 && note.W < full {
+					want := core.Truncate(fabricui.HistoryNote, note.W)
+					if got := string([]rune(c.Rows()[note.Y])[note.X:note.Right()]); got != want {
+						t.Fatalf("width %d: narrow history note = %q, want %q", width, got, want)
+					}
 				}
 				for _, cell := range am.tools.Cells {
 					if strings.HasPrefix(cell.Label, "History:") && !cell.Rect.IsZero() &&
@@ -409,7 +429,7 @@ func TestFabricHistoryNoteStaysBelowDropdownAndClearOfPoolPicker(t *testing.T) {
 					am.fabric.Pool = strings.Repeat("Long pool ", 20)
 					am.buildTools()
 					am.Draw(c)
-					if am.fabric.PoolTools.Cells[0].Rect.Right() > am.fabric.NoteRect.X {
+					if am.fabric.PoolPicker.Row.Cells[0].Rect.Right() > am.fabric.NoteRect.X {
 						t.Fatal("a long pool name overlaps the history note")
 					}
 					am.fabric.Pool = "SELECT"
@@ -426,20 +446,30 @@ func TestFabricControlRowsUseConsistentBackgrounds(t *testing.T) {
 	am := newFabricActivityMonitor(t)
 	native := newTestActivityMonitor(160, 30)
 	defer native.Close()
-	for _, p := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro} {
+	for _, p := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro, theme.Classic, theme.Norton} {
 		theme.SetPalette(p)
 		sql := core.NewBuffer(160, 30)
 		native.Draw(sql)
 		poolBarStyle := theme.StylePanel()
 		poolPrefixStyle := theme.On(p.PanelBg, p.TextDim)
-		barStyle := theme.StyleChartSectionText()
+		barStyle := theme.StyleTabGroupBar()
 		toolbarStyle := theme.StyleMenuBar()
 		prefixStyle := theme.StyleMenuDim()
-		if barStyle.GetBackground() != native.tabBar().BarStyle.GetBackground() {
+		activeTab := theme.StyleTitleActive()
+		if p.TabGroupAsTabBar {
+			toolbarStyle, prefixStyle, activeTab = theme.StyleTabBar(), theme.StyleTabBar(), theme.StyleTabBarActive()
+		}
+		if barStyle.GetBackground() != native.tabBar().BarView().BarStyle.GetBackground() {
 			t.Fatal("Fabric chrome must reuse the native tab background")
 		}
 		_, selectedStyle, _ := sql.Get(native.tools.Cells[native.act.rateIdx].Rect.X+1, native.toolRect.Y)
 		_, cellStyle, _ := sql.Get(native.tools.Cells[len(native.tools.Cells)-1].Rect.X+1, native.toolRect.Y)
+		// The pool row is not tab chrome: under TabGroupAsTabBar its cells keep
+		// ToolRow.Draw's own chip.
+		poolCellStyle := cellStyle
+		if p.TabGroupAsTabBar && p.ToolCellsAsTabs {
+			poolCellStyle = theme.StyleMenuBar()
+		}
 		for _, tab := range []amTab{amTabFabricPools, amTabFabricWarehouse} {
 			am.setTab(tab)
 			for _, width := range []int{32, 110} {
@@ -447,10 +477,7 @@ func TestFabricControlRowsUseConsistentBackgrounds(t *testing.T) {
 				c := core.NewBuffer(width+6, 34)
 				c.Fill('!', theme.StylePanel())
 				am.Draw(c)
-				titleStyle := theme.StyleTitleInactive()
-				if am.active {
-					titleStyle = theme.StyleTitleActive()
-				}
+				titleStyle := theme.StylePanelTitle(am.active)
 				if _, style, _ := c.Get(am.fabric.HeaderRect.X+1, am.fabric.HeaderRect.Y); style != titleStyle {
 					t.Fatal("Fabric server name does not use emphasis matched to its shared background")
 				}
@@ -458,7 +485,7 @@ func TestFabricControlRowsUseConsistentBackgrounds(t *testing.T) {
 				for i, segments := range bar.Segments() {
 					want := barStyle
 					if i == bar.Active {
-						want = theme.StyleTitleActive()
+						want = activeTab
 					}
 					_, style, _ := c.Get(segments[0].X, am.tabRect.Y)
 					if style.GetBackground() != want.GetBackground() || style.GetForeground() != want.GetForeground() {
@@ -478,15 +505,16 @@ func TestFabricControlRowsUseConsistentBackgrounds(t *testing.T) {
 							t.Fatal("the title row must use its panel style; lower chrome must keep the shared background")
 						}
 					}
-					if am.fabric.PoolRect.H == 1 {
-						_, style, _ := c.Get(x, am.fabric.PoolRect.Y)
+					poolRect := am.fabric.PoolPicker.Bounds()
+					if poolRect.H == 1 {
+						_, style, _ := c.Get(x, poolRect.Y)
 						want := poolBarStyle
-						if am.fabric.PoolTools.CellAt(x, am.fabric.PoolRect.Y) >= 0 {
-							want = cellStyle
-						} else if am.fabric.PoolTools.PrefixShown(am.fabric.PoolRect) &&
-							x > am.fabric.PoolRect.X && x <= am.fabric.PoolRect.X+core.DisplayWidth("Pool:") {
+						if am.fabric.PoolPicker.Row.CellAt(x, poolRect.Y) >= 0 {
+							want = poolCellStyle
+						} else if am.fabric.PoolPicker.Row.PrefixShown(poolRect) &&
+							x > poolRect.X && x <= poolRect.X+core.DisplayWidth("Pool:") {
 							want = poolPrefixStyle
-						} else if am.fabric.NoteRect.Contains(x, am.fabric.PoolRect.Y) {
+						} else if am.fabric.NoteRect.Contains(x, poolRect.Y) {
 							want = poolPrefixStyle
 						}
 						if style != want {
@@ -502,17 +530,17 @@ func TestFabricControlRowsUseConsistentBackgrounds(t *testing.T) {
 						}
 					} else if am.tools.More.Rect.Contains(x, am.toolRect.Y) {
 						want = cellStyle
-					} else if am.prefixVisible() && x > am.toolRect.X && x <= am.toolRect.X+core.DisplayWidth(am.toolPrefix) {
+					} else if am.tools.PrefixShown(am.toolRect) && x > am.toolRect.X && x <= am.toolRect.X+core.DisplayWidth(am.toolPrefix) {
 						want = prefixStyle
 					}
 					if _, style, _ := c.Get(x, am.toolRect.Y); style != want &&
-						!(x >= am.toolsEnd && style == theme.StyleMenuDim()) {
+						!(x >= am.tools.TextEnd() && style == prefixStyle) {
 						t.Fatalf("shared toolbar text/background differs at %s width %d column %d: got %v, want %v",
 							amTabLabels[tab], width, x, style, want)
 					}
 				}
 				wantContent := theme.StyleChartSection()
-				if _, style, _ := c.Get(am.viewRect.X, am.viewRect.Y); style != wantContent {
+				if _, style, _ := c.Get(am.viewport().View.X, am.viewport().View.Y); style != wantContent {
 					t.Fatal("tab content lost its separate panel surface")
 				}
 				heading := c.Row(am.rect.Y)
@@ -533,10 +561,13 @@ func TestFabricControlRowsUseConsistentBackgrounds(t *testing.T) {
 
 func TestFabricMonitorHasOnlyApplicableTabsAndControls(t *testing.T) {
 	am := newFabricActivityMonitor(t)
-	if am.tab != amTabFabricPools || strings.Join(tabLabels(am), ",") != "Pool Activity,Warehouse Activity" {
+	if am.tab != amTabFabricPools || strings.Join(tabLabels(am), ",") != "Pool Activity,Warehouse Activity,Block" {
 		t.Fatalf("initial tab = %v, visible tabs = %v", am.tab, tabLabels(am))
 	}
 	for _, tab := range amAllTabs {
+		if tab == amTabBlock {
+			continue // its read-only activation is exercised separately
+		}
 		am.setTab(tab)
 		if !am.tab.fabricTab() {
 			t.Fatalf("switched Fabric to unsupported %s", amTabLabels[tab])
@@ -546,13 +577,13 @@ func TestFabricMonitorHasOnlyApplicableTabsAndControls(t *testing.T) {
 	if am.feed() != &am.fabric.amFeed || len(am.feeds()) != 1 {
 		t.Fatal("Fabric dispatches to a native collector")
 	}
-	for _, text := range []string{"Pool Activity", "SELECT Pool Usage (%)"} {
+	for _, text := range []string{"Pool Activity", "SELECT Pool Usage (%)", "SELECT Pool Vnodes Used"} {
 		if !amRowsContain(amRender(am, 110, 30), text) {
 			t.Errorf("missing %s from Fabric canvas", text)
 		}
 	}
-	if len(am.hits) != 1 {
-		t.Fatal("Pool Activity must show only the selected pool")
+	if len(am.canvas().PlotHits()) != 2 {
+		t.Fatal("Pool Activity must show both charts for only the selected pool")
 	}
 	if amRowsContain(amRender(am, 110, 30), "CPU Allocation") {
 		t.Fatal("warehouse charts leaked into the pool tab")
@@ -645,7 +676,7 @@ func TestFabricFixedBucketAndSnapshotStaySharedAcrossTabs(t *testing.T) {
 			am.SetBounds(0, 0, width, 30)
 			s := fabricdata.FabricSnapshot{
 				Times:    []time.Time{time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)},
-				Pools:    []fabricdata.FabricPool{{Name: "SELECT", Usage: []float64{50}}},
+				Pools:    []fabricdata.FabricPool{fabricTestPool("SELECT", []time.Time{time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}, 50)},
 				CPU:      []fabricdata.FabricSeries{{Name: "SELECT", Values: []float64{1e12}}},
 				PoolRows: 1, RequestRows: 1,
 			}
@@ -752,6 +783,26 @@ func TestFabricHistoryRemainsReachableAndOpensBelowItsControlWhilePaused(t *test
 	}
 }
 
+func TestFabricHistoryRebindsAfterOwnerRoundTrip(t *testing.T) {
+	am := newFabricActivityMonitor(t)
+	am.SetBounds(0, 0, 240, 35)
+	am.SetActive(true)
+	amRender(am, 240, 35)
+	history := am.tools.Cells[len(am.tools.Cells)-1]
+	stale := history.Action
+	am.SetActive(false)
+	am.SetActive(true)
+	amRender(am, 240, 35)
+	stale()
+	if am.app.contextMenu.OverlayActive() {
+		t.Fatal("History revived an action captured before losing ownership")
+	}
+	clickFabricTool(t, am, history.Label)
+	if !am.app.contextMenu.OverlayActive() {
+		t.Fatal("fresh History click stayed disabled after owner return")
+	}
+}
+
 func TestFabricNarrowSharedControlsRemainReachableThroughOverflow(t *testing.T) {
 	for _, width := range []int{9, 12, 20, 29} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
@@ -789,8 +840,8 @@ func TestFabricFixedBucketsFitEveryHistoryWithoutHorizontalScrolling(t *testing.
 			am.setFabricHistory(history)
 			for _, width := range []int{32, 110, 220} {
 				am.SetBounds(0, 0, width, 30)
-				cw, _ := am.canvasSize()
-				if cw != am.viewRect.W || am.fabricBuckets() != count || am.fabricInterval() != 5*time.Minute {
+				cw, _ := am.canvas().CanvasSize()
+				if cw != am.viewport().View.W || am.fabricBuckets() != count || am.fabricInterval() != 5*time.Minute {
 					t.Fatalf("width %d: fixed history changed with layout", width)
 				}
 			}
@@ -877,8 +928,8 @@ func TestFabricFailedSourceKeepsGapsAndStaleTimes(t *testing.T) {
 		At: now, Window: fabricdata.FabricWindow{From: now.Add(-time.Minute), To: now, Interval: time.Minute},
 		Times: []time.Time{now.Add(-time.Minute)},
 		Pools: []fabricdata.FabricPool{
-			{Name: "SELECT", Usage: []float64{math.NaN()}},
-			{Name: "NONSELECT", Usage: []float64{math.NaN()}},
+			fabricTestPool("SELECT", []time.Time{now.Add(-time.Minute)}, math.NaN()),
+			fabricTestPool("NONSELECT", []time.Time{now.Add(-time.Minute)}, math.NaN()),
 		},
 		CPU:         []fabricdata.FabricSeries{{Name: "SELECT", Values: []float64{1800}}},
 		RequestRows: 1,
@@ -913,7 +964,7 @@ func TestFabricSuccessfulSourcesHideCoverageDiagnostics(t *testing.T) {
 	am.fabric.Snapshot = &fabricdata.FabricSnapshot{
 		Window:   fabricdata.FabricWindow{Interval: 15 * time.Minute},
 		Times:    []time.Time{time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)},
-		Pools:    []fabricdata.FabricPool{{Name: "SELECT", Usage: []float64{50}}},
+		Pools:    []fabricdata.FabricPool{fabricTestPool("SELECT", []time.Time{time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}, 50)},
 		PoolRows: 88, RequestRows: 6,
 	}
 	v := am.buildFabricView()
@@ -926,7 +977,7 @@ func TestFabricNarrowPoolSelectorKeepsItsDropdownArrow(t *testing.T) {
 	am := newFabricActivityMonitor(t)
 	for _, width := range []int{12, 14, 20} {
 		am.SetBounds(0, 0, width, 30)
-		cell := am.fabric.PoolTools.Cells[0]
+		cell := am.fabric.PoolPicker.Row.Cells[0]
 		if cell.Rect.IsZero() || !strings.HasSuffix(cell.Label, "[v]") {
 			t.Fatalf("width %d: truncated pool selector lost its arrow: %q", width, cell.Label)
 		}
@@ -958,6 +1009,48 @@ func (*fabricRunnerTest) SetPaused(bool) {}
 func (*fabricRunnerTest) Stop() {}
 
 func (r *fabricRunnerTest) Trigger() { r.triggers++ }
+
+func TestFabricSnapshotOnBlockKeepsDashboardCollecting(t *testing.T) {
+	for _, tab := range []amTab{amTabFabricPools, amTabFabricWarehouse} {
+		t.Run(amTabLabels[tab], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newFabricActivityMonitor(t)
+				am.setTab(tab)
+				am.blk.conn = am.conn
+				runner := &fabricRunnerTest{started: make(chan struct{})}
+				var emit func(fabricdata.FabricSnapshot)
+				startFeed(am, &am.fabric.amFeed, t.Context(), "test Fabric tab switch",
+					func(onSample func(fabricdata.FabricSnapshot), _ func(error)) amRunner {
+						emit = onSample
+						return runner
+					}, am.applyFabricSnapshot)
+				<-runner.started
+				columns := am.fabric.Columns
+				if columns <= 0 {
+					t.Fatal("dashboard fixture has no plot capacity")
+				}
+				am.setTab(amTabBlock)
+				if !am.viewport().View.IsZero() {
+					t.Fatal("Block unexpectedly retained a dashboard viewport")
+				}
+				at := time.Now()
+				emit(fabricdata.FabricSnapshot{At: at})
+				am.app.drainPending()
+				if am.fabric.Snapshot == nil || am.fabric.Snapshot.At != at ||
+					am.fabric.runner != runner || !am.fabric.collecting || am.fabric.Columns != columns ||
+					strings.HasPrefix(am.fabric.status, "Widen the panel") {
+					t.Fatal("a snapshot on Block stopped collection or discarded dashboard capacity")
+				}
+				am.SetBounds(0, 0, 60, 30)
+				am.setTab(tab)
+				if am.fabric.Columns <= 0 || am.fabric.Columns >= columns ||
+					am.fabric.runner != runner || !am.fabric.collecting {
+					t.Fatal("dashboard activation did not recalculate capacity without restarting collection")
+				}
+			})
+		})
+	}
+}
 
 func TestFabricManualRefreshDoesNotResumePausedFeed(t *testing.T) {
 	for _, width := range []int{240, 60} {
@@ -1120,8 +1213,8 @@ func TestFabricFirstReadUsesFixedHistoryRegardlessOfLayoutOrder(t *testing.T) {
 			sc, inst := newGConnFabric(t, true,
 				fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
 					rows: [][]driver.Value{{now, "dw"}}},
-				fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7,
-					rows: [][]driver.Value{{"SELECT", to.Add(-2 * time.Hour), int64(1), int64(1), int64(50), int64(100), false}}},
+				fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6,
+					rows: [][]driver.Value{{"SELECT", to.Add(-2 * time.Hour), to, int64(50), int64(100), false}}},
 				fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
 			sc.Opts.Database = "dw"
 			a := newTestApp()
@@ -1224,12 +1317,11 @@ func TestFabricCanvasUpdatesPaletteWhilePaused(t *testing.T) {
 	defer theme.SetPalette(saved)
 	am := newFabricActivityMonitor(t)
 	am.setPaused(true)
-	cw, ch := am.canvasSize()
-	before := am.dashboardCanvas(cw, ch)
+	before := am.canvas().Render()
 	p := saved
 	p.ChartGreen = p.ChartRed
 	theme.SetPalette(p)
-	if am.dashboardCanvas(cw, ch) == before || am.hits[0].Series[0].Color != p.ChartGreen {
+	if am.canvas().Render() == before || am.canvas().PlotHits()[0].Series[0].Color != p.ChartGreen {
 		t.Fatal("paused Fabric canvas retained its old colors")
 	}
 }
@@ -1261,7 +1353,7 @@ func TestFabricExpandedDailyPinsKeepOriginalDatesValuesAndDetails(t *testing.T) 
 		if len(am.fabric.Snapshot.Times) != 3 || len(am.fabric.Snapshot.CPU[0].Values) != 3 {
 			t.Fatal("drawing expanded the underlying source observations")
 		}
-		hit := am.hits[0]
+		hit := am.canvas().PlotHits()[0]
 		if hit.Plot.W <= len(times) {
 			t.Fatal("daily buckets did not expand to the available plot width")
 		}
@@ -1429,6 +1521,29 @@ func TestFabricConnectionStatusFitsWithoutResize(t *testing.T) {
 	}
 }
 
+func TestFabricExtraControlsFollowToolbarOnLoadingFrame(t *testing.T) {
+	am := newFabricActivityMonitor(t)
+	for _, width := range []int{64, 80, 120} {
+		am.SetBounds(0, 0, width, 30)
+		for _, loading := range []bool{false, true, false} {
+			am.fabric.Loading = nil
+			if loading {
+				am.fabric.Loading = make(chan struct{})
+				am.fabric.LoadingAt = time.Now()
+			}
+			amRender(am, width, 30)
+			r := am.tabBar().ActiveContent().(*amCanvasPage).extra
+			if am.fabric.NoteRect.Y != r.Y || am.fabric.NoteRect.H != r.H {
+				t.Fatal("Fabric controls escaped the component's extra row")
+			}
+			history := am.tools.Cells[len(am.tools.Cells)-1].Rect
+			if !history.IsZero() && am.fabric.NoteRect.X != history.X+1 {
+				t.Fatal("loading frame left the history note at the previous toolbar placement")
+			}
+		}
+	}
+}
+
 func TestFabricToolbarKeepsStatusAtNarrowWidths(t *testing.T) {
 	for _, width := range []int{64, 72, 99, 107, 113, 121, 130} {
 		for i, status := range []string{"", "Connection failed: test dial failed",
@@ -1540,7 +1655,9 @@ func TestFabricRetryControlsTrackConnectionLifecycle(t *testing.T) {
 		t.Fatal("Refresh blamed the warehouse or panel width during a connection attempt")
 	}
 	close(release)
-	drainUntil(t, am.app, func() bool { return !am.connecting }, "failed redial toolbar")
+	drainUntil(t, am.app, func() bool {
+		return !am.connecting && am.fabric.Loading == nil
+	}, "failed redial toolbar")
 	if !has("Retry") || has("Pause") || has("Continue") {
 		t.Fatal("failed redial did not restore Retry")
 	}
@@ -1568,24 +1685,24 @@ func TestFabricLoadingDoesNotOverwriteScrolledPlots(t *testing.T) {
 				t.Fatal("test did not scroll into the warehouse charts")
 			}
 			before := amRender(am, width, 24)
-			canvas, note := am.canvas, am.fabric.NoteRect
+			canvas, note := am.canvas().Buffer(), am.fabric.NoteRect
 			stop := am.fabric.BeginLoad(context.Background())
 			defer stop()
 			drainUntil(t, am.app, func() bool { return am.fabric.Loading != nil }, "manual loading")
 			after := amRender(am, width, 24)
-			for y := am.viewRect.Y; y < am.viewRect.Bottom(); y++ {
+			for y := am.viewport().View.Y; y < am.viewport().View.Bottom(); y++ {
 				if after[y] != before[y] {
 					t.Fatal("loading banner overwrote a scrolled chart row")
 				}
 			}
-			if !strings.Contains(after[am.toolRect.Y], "Loading") || am.canvas != canvas ||
+			if !strings.Contains(after[am.toolRect.Y], "Loading") || am.canvas().Buffer() != canvas ||
 				after[am.rect.Y] != before[am.rect.Y] || strings.TrimSpace(after[am.rect.Y+1]) != "" {
 				t.Fatal("loading must animate in the toolbar without changing the title, spacer or charts")
 			}
 			stop()
 			drainUntil(t, am.app, func() bool { return am.fabric.Loading == nil }, "completed manual loading")
 			after = amRender(am, width, 24)
-			if after[am.toolRect.Y] != before[am.toolRect.Y] || am.fabric.NoteRect != note || am.canvas != canvas {
+			if after[am.toolRect.Y] != before[am.toolRect.Y] || am.fabric.NoteRect != note || am.canvas().Buffer() != canvas {
 				t.Fatal("loading completion must restore toolbar geometry without rebuilding the charts")
 			}
 		})
@@ -1598,7 +1715,7 @@ func TestFabricPinsRenderCompactValuesAndKeepFullDetails(t *testing.T) {
 	am.fabric.Snapshot = &fabricdata.FabricSnapshot{
 		Window: fabricdata.FabricWindow{Interval: am.fabricInterval()},
 		Times:  []time.Time{at},
-		Pools:  []fabricdata.FabricPool{{Name: "SELECT", Usage: []float64{25}}},
+		Pools:  []fabricdata.FabricPool{fabricTestPool("SELECT", []time.Time{at}, 25)},
 		CPU: []fabricdata.FabricSeries{
 			{Name: "No pool", Values: []float64{math.NaN()}},
 			{Name: "SELECT", Values: []float64{123}},
@@ -1613,12 +1730,12 @@ func TestFabricPinsRenderCompactValuesAndKeepFullDetails(t *testing.T) {
 	for _, tab := range []amTab{amTabFabricPools, amTabFabricWarehouse} {
 		am.setTab(tab)
 		amRender(am, 90, 32)
-		for i := range len(am.hits) {
+		for i := range len(am.canvas().PlotHits()) {
 			am.tooltip = nil
-			am.viewport().Y = max(0, am.hits[i].Plot.Y-2)
+			am.viewport().Y = max(0, am.canvas().PlotHits()[i].Plot.Y-2)
 			am.viewport().Clamp()
 			amRender(am, 90, 32)
-			hit := am.hits[i]
+			hit := am.canvas().PlotHits()[i]
 			x, y := am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 			amClick(am, x, y)
 			if am.tooltip == nil {
@@ -1629,14 +1746,14 @@ func TestFabricPinsRenderCompactValuesAndKeepFullDetails(t *testing.T) {
 			if !amRowsContain(rows, "Press D for details") {
 				t.Fatalf("%s rendered no compact readout at ordinary terminal width", hit.Title)
 			}
-			localRow := slices.IndexFunc(rows[am.viewRect.Y:], func(row string) bool {
+			localRow := slices.IndexFunc(rows[am.viewport().View.Y:], func(row string) bool {
 				return strings.Contains(row, at.Local().Format("02 Jan 15:04"))
 			})
-			utcRow := am.viewRect.Y + localRow + 1
+			utcRow := am.viewport().View.Y + localRow + 1
 			if localRow < 0 || utcRow >= len(rows) || !strings.Contains(rows[utcRow], "12-26 12:00:00 (UTC)") {
 				t.Fatalf("%s compact popup must show UTC immediately below local time: %v", hit.Title, rows)
 			}
-			localLine := rows[am.viewRect.Y+localRow]
+			localLine := rows[am.viewport().View.Y+localRow]
 			localX := strings.Index(localLine, at.Local().Format("02 Jan 15:04"))
 			utcX := strings.Index(rows[utcRow], "12-26 12:00:00 (UTC)")
 			if core.DisplayWidth(localLine[:localX]) != core.DisplayWidth(rows[utcRow][:utcX]) {
@@ -1685,7 +1802,7 @@ func TestFabricDetailsRoundRawSeriesWithoutChangingThePin(t *testing.T) {
 		Remote: []float64{1234567.89}, Disk: []float64{12.36}, Memory: []float64{0.000001},
 	}
 	amRender(am, 110, 50)
-	hit := am.hits[1]
+	hit := am.canvas().PlotHits()[1]
 	x, y := am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 	amClick(am, x, y)
 	if am.tooltip == nil {
@@ -1732,11 +1849,9 @@ func TestFabricClickedAxisTimeMatchesSourceBucketWithoutMovingPin(t *testing.T) 
 		tab     amTab
 		history int
 	}{
-		{amTabFabricPools, 0}, {amTabFabricWarehouse, 0},
-		{amTabFabricPools, 1}, {amTabFabricWarehouse, 1},
-		{amTabFabricPools, 2}, {amTabFabricWarehouse, 2},
-		{amTabFabricPools, 3}, {amTabFabricWarehouse, 3},
-		{amTabFabricPools, 4}, {amTabFabricWarehouse, 4},
+		{amTabFabricWarehouse, 0}, {amTabFabricWarehouse, 1},
+		{amTabFabricWarehouse, 2}, {amTabFabricWarehouse, 3},
+		{amTabFabricWarehouse, 4},
 	} {
 		t.Run(fmt.Sprint(tc.tab, "-", tc.history), func(t *testing.T) {
 			am := newFabricActivityMonitor(t)
@@ -1757,7 +1872,7 @@ func TestFabricClickedAxisTimeMatchesSourceBucketWithoutMovingPin(t *testing.T) 
 					From: at, To: at.Add(span), Interval: interval,
 				},
 				Times: times,
-				Pools: []fabricdata.FabricPool{{Name: "SELECT", Usage: values}},
+				Pools: []fabricdata.FabricPool{fabricTestPool("SELECT", times, values...)},
 				CPU:   []fabricdata.FabricSeries{{Name: "SELECT", Values: values}},
 			}
 			am.applyFabricSnapshot(snapshot)
@@ -1766,7 +1881,7 @@ func TestFabricClickedAxisTimeMatchesSourceBucketWithoutMovingPin(t *testing.T) 
 			if vp.ContentW != vp.View.W {
 				t.Fatal("fixed history became horizontally scrollable")
 			}
-			hit := am.hits[0]
+			hit := am.canvas().PlotHits()[0]
 			mapping := am.fabric.Buckets[hit.Title]
 			first := slices.Index(mapping, bucketIndex)
 			if first < 0 {
@@ -1847,16 +1962,130 @@ func TestFabricClickedAxisTimeMatchesSourceBucketWithoutMovingPin(t *testing.T) 
 	}
 }
 
+func TestFabricPoolDetailsKeepUnknownSeparateFromZero(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		tab                    amTab
+		chart                  int
+		used, available, usage float64
+		want                   string
+	}{
+		{"missing used usage", amTabFabricPools, 0, math.NaN(), 8, math.NaN(), "N/A"},
+		{"missing used count", amTabFabricPools, 1, math.NaN(), 8, math.NaN(), "N/A"},
+		{"missing limit usage", amTabFabricPools, 0, 6, math.NaN(), math.NaN(), "N/A"},
+		{"missing limit count", amTabFabricPools, 1, 6, math.NaN(), math.NaN(), "6"},
+		{"zero usage", amTabFabricPools, 0, 0, 8, 0, "0"},
+		{"zero count", amTabFabricPools, 1, 0, 8, 0, "0"},
+		{"above capacity usage", amTabFabricPools, 0, 12, 8, 150, "150"},
+		{"warehouse unchanged", amTabFabricWarehouse, 0, math.NaN(), 8, math.NaN(), "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newFabricActivityMonitor(t)
+			am.setTab(tc.tab)
+			at := time.Date(2026, 12, 3, 12, 0, 17, 0, time.UTC)
+			am.fabric.Snapshot = &fabricdata.FabricSnapshot{
+				Window: fabricdata.FabricWindow{From: at, To: at.Add(amFabricInterval), Interval: amFabricInterval},
+				Times:  []time.Time{at},
+				Pools: []fabricdata.FabricPool{{Name: "SELECT", Times: []time.Time{at},
+					Usage: []float64{tc.usage}, Used: []float64{tc.used}, Available: []float64{tc.available}, CacheVnodes: []bool{false}}},
+				CPU: []fabricdata.FabricSeries{{Name: "SELECT", Values: []float64{math.NaN()}}}, PoolRows: 1,
+			}
+			amRender(am, 110, 50)
+			hit := am.canvas().PlotHits()[tc.chart]
+			x, y := am.viewport().ToScreen(hit.Plot.Right()-1, hit.Plot.Y)
+			amClick(am, x, y)
+			if am.tooltip == nil || !am.showFabricPinDetails() {
+				t.Fatal("event-backed measurement did not open Details")
+			}
+			dialog := am.app.propsDialog()
+			dialog.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", 0))
+			dialog.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", 0))
+			if got := dialog.SelectedText(); got != tc.want {
+				t.Fatalf("first Details measurement = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFabricPoolClickUsesExactNonDivisibleColumnBoundary(t *testing.T) {
+	am := newFabricActivityMonitor(t)
+	from := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	events := []time.Time{from.Add(-time.Hour), from.Add(400 * time.Second)}
+	s := fabricdata.FabricSnapshot{
+		Window: fabricdata.FabricWindow{From: from, To: from.Add(time.Hour), Interval: 5 * time.Minute},
+		Pools: []fabricdata.FabricPool{{Name: "SELECT", Times: events,
+			Usage: []float64{50, 75}, Used: []float64{4, 6}, Available: []float64{8, 8}, CacheVnodes: []bool{false, false}}},
+		PoolRows: 2,
+	}
+	for i := range 12 {
+		s.Times = append(s.Times, from.Add(time.Duration(i)*s.Window.Interval))
+	}
+	am.applyFabricSnapshot(s)
+	am.SetBounds(0, 0, 89, 40)
+	amRender(am, 89, 40)
+	hit := am.canvas().PlotHits()[0]
+	if hit.Plot.W != 81 {
+		t.Fatalf("boundary fixture needs 81 actual columns, got %d", hit.Plot.W)
+	}
+	x, y := am.viewport().ToScreen(hit.Plot.X+8, hit.Plot.Y)
+	amClick(am, x, y)
+	wantTime := from.Add(400*time.Second - time.Nanosecond)
+	if am.tooltip == nil || am.tooltip.Time != events[0].Format(time.RFC3339Nano) || !am.fabric.PinTime.Equal(wantTime) {
+		t.Fatalf("click selected an event at its exclusive column boundary: pin=%+v time=%s", am.tooltip, am.fabric.PinTime)
+	}
+}
+
+func TestFabricPoolPinKeepsEventIdentityUntilClickedInstantLeavesWindow(t *testing.T) {
+	am := newFabricActivityMonitor(t)
+	from := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	events := []time.Time{from.Add(-time.Hour), from.Add(17*time.Minute + 23*time.Second)}
+	s := fabricdata.FabricSnapshot{
+		Window: fabricdata.FabricWindow{From: from, To: from.Add(time.Hour), Interval: 5 * time.Minute},
+		Pools: []fabricdata.FabricPool{{Name: "SELECT", Times: events,
+			Usage: []float64{50, 75}, Used: []float64{4, 6}, Available: []float64{8, 8}, CacheVnodes: []bool{false, false}}},
+		PoolRows: 2,
+	}
+	for i := range 12 {
+		s.Times = append(s.Times, from.Add(time.Duration(i)*s.Window.Interval))
+	}
+	am.applyFabricSnapshot(s)
+	amRender(am, 110, 40)
+	hit := am.canvas().PlotHits()[1]
+	x, y := am.viewport().ToScreen(hit.Plot.Right()-1, hit.Plot.Y)
+	amClick(am, x, y)
+	identity := events[1].Format(time.RFC3339Nano)
+	if am.tooltip == nil || am.tooltip.Time != identity || am.tooltip.Rows[0].Value != charts.FormatValue(6) {
+		t.Fatal("vnode pin did not identify the original irregular event")
+	}
+	advance := func(d time.Duration) {
+		s.Window.From, s.Window.To = s.Window.From.Add(d), s.Window.To.Add(d)
+		s.Times = slices.Clone(s.Times)
+		for i := range s.Times {
+			s.Times[i] = s.Times[i].Add(d)
+		}
+		am.applyFabricSnapshot(s)
+		amRender(am, 110, 40)
+	}
+	advance(time.Minute)
+	if am.tooltip == nil || am.tooltip.Time != identity || am.tooltip.Rows[0].Value != charts.FormatValue(6) {
+		t.Fatal("sliding the history bucket origin changed an unchanged pool event")
+	}
+	advance(time.Hour)
+	if am.tooltip != nil {
+		t.Fatal("an old pin survived outside the window because its held event still exists")
+	}
+}
+
 func TestFabricDetailsUTCIncludesSecondsAndUsesSourceDateAcrossYearBoundary(t *testing.T) {
 	am := newFabricActivityMonitor(t)
 	at := time.Date(2026, 1, 1, 0, 20, 37, 0, time.FixedZone("source", 2*60*60))
 	am.fabric.Snapshot = &fabricdata.FabricSnapshot{
 		Window: fabricdata.FabricWindow{From: at, To: at.Add(5 * time.Minute), Interval: 5 * time.Minute},
 		Times:  []time.Time{at},
-		Pools:  []fabricdata.FabricPool{{Name: "SELECT", Usage: []float64{42}}},
+		Pools:  []fabricdata.FabricPool{fabricTestPool("SELECT", []time.Time{at}, 42)},
 	}
 	amRender(am, 110, 30)
-	hit := am.hits[0]
+	hit := am.canvas().PlotHits()[0]
 	x, y := am.viewport().ToScreen(hit.Plot.Right()-1, hit.Plot.Y)
 	amClick(am, x, y)
 	if am.tooltip == nil || !am.showFabricPinDetails() {
@@ -1900,7 +2129,7 @@ func TestFabricFittedChartsResolveTheirOwnPeaksAndDetails(t *testing.T) {
 		am.applyFabricSnapshot(s)
 		amRender(am, 32, 50)
 		for chart, source := range []int{n - 7, n - 6} {
-			hit := am.hits[chart]
+			hit := am.canvas().PlotHits()[chart]
 			column := slices.Index(am.fabric.Buckets[hit.Title], source)
 			if column < 0 {
 				t.Fatal("fitting lost a chart's peak")
@@ -1943,15 +2172,15 @@ func TestFabricPinSurvivesResizeButRejectsUndrawnData(t *testing.T) {
 		s := fabricdata.FabricSnapshot{
 			Window: fabricdata.FabricWindow{From: at, To: at.Add(time.Hour), Interval: 5 * time.Minute},
 			Times:  make([]time.Time, 12),
-			Pools:  []fabricdata.FabricPool{{Name: "SELECT", Usage: make([]float64, 12)}},
 		}
 		for i := range s.Times {
 			s.Times[i] = at.Add(time.Duration(i) * s.Window.Interval)
 		}
+		s.Pools = []fabricdata.FabricPool{fabricTestPool("SELECT", s.Times, make([]float64, 12)...)}
 		s.Pools[0].Usage[6] = 50
 		am.applyFabricSnapshot(s)
 		amRender(am, 110, 50)
-		hit := am.hits[0]
+		hit := am.canvas().PlotHits()[0]
 		col := hit.Plot.X + slices.Index(am.fabric.Buckets[hit.Title], 6)
 		x, y := am.viewport().ToScreen(col, hit.Plot.Y)
 		amClick(am, x, y)
@@ -1964,13 +2193,14 @@ func TestFabricPinSurvivesResizeButRejectsUndrawnData(t *testing.T) {
 		if am.tooltip == nil || am.tooltip.Time != identity {
 			t.Fatal("a positive-width resize discarded a still-represented source bucket")
 		}
-		hit = am.hits[0]
+		hit = am.canvas().PlotHits()[0]
 		col = hit.Plot.X + slices.Index(am.fabric.Buckets[hit.Title], 7)
 		x, y = am.viewport().ToScreen(col, hit.Plot.Y)
 		s.Times = slices.Clone(s.Times)
 		for i := range s.Times {
 			s.Times[i] = s.Times[i].Add(time.Minute)
 		}
+		s.Pools[0].Times = s.Times
 		s.Window.From, s.Window.To = s.Window.From.Add(time.Minute), s.Window.To.Add(time.Minute)
 		am.app.postAndWake(func() { am.applyFabricSnapshot(s) })
 		am.app.drainPending()
@@ -1995,32 +2225,92 @@ func TestFabricPinSurvivesResizeButRejectsUndrawnData(t *testing.T) {
 }
 
 func TestFabricPausedResizeDoesNotReadUntilExplicitRefresh(t *testing.T) {
-	sc, inst := newGConnFabric(t, true,
-		fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
-			rows: [][]driver.Value{{time.Now().UTC(), "dw"}}},
-		fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7},
-		fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
-	sc.Opts.Database = "dw"
-	a := newTestApp()
-	am := NewActivityMonitor(a, sc)
-	a.panels.AddPanel(am)
-	am.SetBounds(0, 0, 110, 40)
-	defer am.Close()
-	am.startCollector(sc)
-	drainUntil(t, a, func() bool { return am.fabric.Snapshot != nil }, "initial data")
-	am.setPaused(true)
-	am.SetBounds(0, 0, 5, 40)
-	<-am.fabric.done
-	a.drainPending()
-	before, snapshot := len(inst.Queries()), am.fabric.Snapshot
-	am.SetBounds(0, 0, 110, 40)
-	if am.fabric.runner != nil || len(inst.Queries()) != before {
-		t.Fatal("widening a paused feed restarted SQL reads")
+	for _, framed := range []bool{false, true} {
+		t.Run(fmt.Sprint(framed), func(t *testing.T) {
+			sc, inst := newGConnFabric(t, true,
+				fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
+					rows: [][]driver.Value{{time.Now().UTC(), "dw"}}},
+				fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6},
+				fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
+			sc.Opts.Database = "dw"
+			a := newTestApp()
+			a.panels.SetFramed(framed)
+			am := NewActivityMonitor(a, sc)
+			a.panels.AddPanel(am)
+			a.panels.SetBounds(0, 0, 110, 40)
+			defer am.Close()
+			am.startCollector(sc)
+			drainUntil(t, a, func() bool { return am.fabric.Snapshot != nil }, "initial data")
+			am.setPaused(true)
+			a.panels.SetBounds(0, 0, 5, 40)
+			<-am.fabric.done
+			a.drainPending()
+			before, snapshot := len(inst.Queries()), am.fabric.Snapshot
+			a.panels.SetBounds(0, 0, 110, 40)
+			if am.fabric.runner != nil || len(inst.Queries()) != before {
+				t.Fatal("widening a paused feed restarted SQL reads")
+			}
+			am.refreshFabric()
+			drainUntil(t, a, func() bool { return am.fabric.Snapshot != snapshot }, "manual paused refresh")
+			if !am.fabric.paused || len(inst.Queries()) <= before {
+				t.Fatal("manual refresh did not retain Pause or failed to read")
+			}
+		})
 	}
-	am.refreshFabric()
-	drainUntil(t, a, func() bool { return am.fabric.Snapshot != snapshot }, "manual paused refresh")
-	if !am.fabric.paused || len(inst.Queries()) <= before {
-		t.Fatal("manual refresh did not retain Pause or failed to read")
+}
+
+func TestFabricFramedWorkspaceKeepsSourcePinThroughWidthChanges(t *testing.T) {
+	am := newFabricActivityMonitor(t)
+	am.setFabricHistory(0)
+	am.setPaused(true)
+	pm := am.app.panels
+	pm.SetFramed(true)
+	pm.SetBounds(2, 1, 112, 52)
+	at := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	snapshot := fabricdata.FabricSnapshot{
+		Window: fabricdata.FabricWindow{From: at, To: at.Add(time.Hour), Interval: 5 * time.Minute},
+		Times:  make([]time.Time, 12),
+	}
+	for i := range snapshot.Times {
+		snapshot.Times[i] = at.Add(time.Duration(i) * snapshot.Window.Interval)
+	}
+	snapshot.Pools = []fabricdata.FabricPool{fabricTestPool("SELECT", snapshot.Times, make([]float64, 12)...)}
+	snapshot.Pools[0].Usage[6] = 50
+	am.applyFabricSnapshot(snapshot)
+	screen := core.NewBuffer(190, 60)
+	pm.Draw(screen)
+	hit := am.canvas().PlotHits()[0]
+	column := slices.Index(am.fabric.Buckets[hit.Title], 6)
+	if column < 0 {
+		t.Fatal("source bucket is not represented in the initial framed plot")
+	}
+	x, y := am.viewport().ToScreen(hit.Plot.X+column, hit.Plot.Y)
+	amClick(am, x, y)
+	if am.tooltip == nil {
+		t.Fatal("click did not pin the source through the frame inset")
+	}
+	identity := am.tooltip.Time
+	for _, width := range []int{182, 62, 112} {
+		pm.SetBounds(2, 1, width, 52)
+		pm.Draw(screen)
+		if am.tooltip == nil || am.tooltip.Time != identity {
+			t.Fatal("frame resize moved or discarded a still-represented source pin")
+		}
+		cached := am.canvas().Buffer()
+		pm.Draw(screen)
+		if cached == nil || am.canvas().Buffer() != cached {
+			t.Fatal("unchanged framed draw failed to reuse the current canvas")
+		}
+	}
+	pm.SetBounds(2, 1, 5, 52)
+	pm.Draw(screen)
+	if am.fabric.Columns != 0 || am.tooltip != nil {
+		t.Fatal("zero-column framed viewport kept a stale source pin")
+	}
+	pm.SetBounds(2, 1, 112, 52)
+	pm.Draw(screen)
+	if am.fabric.Columns == 0 || am.tooltip != nil || !am.fabric.paused {
+		t.Fatal("widening the framed viewport failed to recover or resurrected an old pin")
 	}
 }
 
@@ -2135,7 +2425,7 @@ func TestFabricPausedHistoryChangeSupersedesAnInflightRefresh(t *testing.T) {
 		sc.Opts.Database = "dw"
 		clock := fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
 			rows: [][]driver.Value{{time.Now().UTC(), "dw"}}}
-		pool := fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7}
+		pool := fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6}
 		request := fakeResponse{match: "queryinsights.exec_requests_history", cols: 15}
 		f.Rescript([]fakeResponse{clock, pool, request})
 		a := newTestApp()
@@ -2190,7 +2480,7 @@ func TestFabricPausedHistoryChangeSupersedesAnInflightRefresh(t *testing.T) {
 func TestFabricContinueRestartsAPanickedPausedWorker(t *testing.T) {
 	sc, _ := newGConnFabric(t, true,
 		fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2, rows: [][]driver.Value{{time.Now().UTC(), "dw"}}},
-		fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7},
+		fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6},
 		fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
 	sc.Opts.Database = "dw"
 	a := newTestApp()
@@ -2228,16 +2518,15 @@ func TestFabricLeftEdgePinSurvivesShrinkingWhenItsSourceRemains(t *testing.T) {
 	from := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
 	s := fabricdata.FabricSnapshot{
 		Window: fabricdata.FabricWindow{From: from, To: from.Add(24 * time.Hour), Interval: 5 * time.Minute},
-		Times:  make([]time.Time, 288), Pools: []fabricdata.FabricPool{{Name: "SELECT", Usage: make([]float64, 288)}},
+		Times:  make([]time.Time, 288), Pools: []fabricdata.FabricPool{fabricTestPool("SELECT", []time.Time{from, from.Add(time.Hour)}, 100, 0)},
 	}
 	for i := range s.Times {
 		s.Times[i] = from.Add(time.Duration(i) * s.Window.Interval)
 	}
-	s.Pools[0].Usage[0] = 100
 	am.applyFabricSnapshot(s)
 	am.SetBounds(0, 0, 180, 50)
 	amRender(am, 180, 50)
-	hit := am.hits[0]
+	hit := am.canvas().PlotHits()[0]
 	x, y := am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 	amClick(am, x, y)
 	if am.tooltip == nil {
@@ -2249,7 +2538,7 @@ func TestFabricLeftEdgePinSurvivesShrinkingWhenItsSourceRemains(t *testing.T) {
 	if am.tooltip == nil || am.tooltip.Time != identity || am.fabric.PinTime != physical {
 		t.Fatal("shrinking dropped or changed a still-represented source identity")
 	}
-	_, axisY := am.viewport().ToScreen(0, am.hits[0].TimeRow.Y)
+	_, axisY := am.viewport().ToScreen(0, am.canvas().PlotHits()[0].TimeRow.Y)
 	if !strings.Contains(rows[axisY], from.Local().Format("15:04")) {
 		t.Fatal("shrinking changed the selected source bucket's axis callout")
 	}
@@ -2269,22 +2558,27 @@ func TestFabricPoolDropdownChangesOnlyTheDisplayedPool(t *testing.T) {
 				At: at, Window: fabricdata.FabricWindow{Interval: am.fabricInterval()},
 				Times: []time.Time{at},
 				Pools: []fabricdata.FabricPool{
-					{Name: "SELECT", Usage: []float64{10}},
-					{Name: "NONSELECT", Usage: []float64{20}},
-					{Name: "SYSTEM", Usage: []float64{83}},
+					{Name: "SELECT", Times: []time.Time{at}, Usage: []float64{10}, Used: []float64{4}, Available: []float64{40}, CacheVnodes: []bool{false}},
+					{Name: "NONSELECT", Times: []time.Time{at}, Usage: []float64{20}, Used: []float64{12}, Available: []float64{60}, CacheVnodes: []bool{false}},
+					{Name: "SYSTEM", Times: []time.Time{at}, Usage: []float64{80}, Used: []float64{512}, Available: []float64{640}, CacheVnodes: []bool{false}},
+				},
+				PoolMetadata: map[string]fabricdata.FabricPoolMetadata{
+					"SELECT": {OptimizedForReads: new(true), MaxResourcePercentage: new(float64(25))},
+					"SYSTEM": {OptimizedForReads: new(false), MaxResourcePercentage: new(float64(80))},
 				},
 				PoolRows: 3,
 			}
 			am.applyFabricSnapshot(s)
 			amRender(am, width, 35)
-			if len(am.hits) != 1 || am.hits[0].Title != "SELECT Pool Usage (%)" {
-				t.Fatal("SELECT must be the only initial pool chart")
+			if len(am.canvas().PlotHits()) != 2 || am.canvas().PlotHits()[0].Title != "SELECT Pool Usage (%)" ||
+				am.canvas().PlotHits()[1].Title != "SELECT Pool Vnodes Used" || am.canvas().PlotHits()[1].Series[0].Values[0] != 4 {
+				t.Fatal("SELECT must supply both initial pool charts")
 			}
 			before := am.fabric.Snapshot
 			interval := am.fabricInterval()
 			open := func() {
 				t.Helper()
-				cell := am.fabric.PoolTools.Cells[0]
+				cell := am.fabric.PoolPicker.Row.Cells[0]
 				x, y := cell.Rect.X+1, cell.Rect.Y
 				if !am.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0)) {
 					t.Fatal("pool dropdown is not reachable")
@@ -2294,9 +2588,9 @@ func TestFabricPoolDropdownChangesOnlyTheDisplayedPool(t *testing.T) {
 					t.Fatal("clicking the selected pool did not open its menu")
 				}
 			}
-			cell := am.fabric.PoolTools.Cells[0]
-			if cell.Label != "SELECT [v]" || cell.Rect.X <= am.fabric.PoolRect.X+core.DisplayWidth("Pool:") ||
-				cell.Rect.Y <= am.tabRect.Y || cell.Rect.Y >= am.viewRect.Y {
+			cell := am.fabric.PoolPicker.Row.Cells[0]
+			if cell.Label != "SELECT [v]" || cell.Rect.X <= am.fabric.PoolPicker.Bounds().X+core.DisplayWidth("Pool:") ||
+				cell.Rect.Y <= am.tabRect.Y || cell.Rect.Y >= am.viewport().View.Y {
 				t.Fatalf("want Pool: label before a separate selected-pool dropdown: %+v", cell)
 			}
 			if !strings.Contains(amRender(am, width, 35)[cell.Rect.Y], "Pool:") {
@@ -2318,9 +2612,14 @@ func TestFabricPoolDropdownChangesOnlyTheDisplayedPool(t *testing.T) {
 			am.tooltip = &charts.Pin{}
 			chooseMenuItem(t, am.app, "SYSTEM")
 			amRender(am, width, 35)
-			if len(am.hits) != 1 || am.hits[0].Title != "SYSTEM Pool Usage (%)" ||
-				am.hits[0].Series[0].Values[0] != 83 || am.tooltip != nil {
-				t.Fatal("choosing SYSTEM did not replace the chart and dismiss the old pin")
+			if len(am.canvas().PlotHits()) != 2 || am.canvas().PlotHits()[0].Title != "SYSTEM Pool Usage (%)" ||
+				am.canvas().PlotHits()[0].Series[0].Values[0] != 80 || am.tooltip != nil ||
+				am.canvas().PlotHits()[1].Title != "SYSTEM Pool Vnodes Used" || am.canvas().PlotHits()[1].Series[0].Values[0] != 512 {
+				t.Fatal("choosing SYSTEM did not replace both charts and dismiss the old pin")
+			}
+			kpis := am.buildFabricView().PoolKPIs
+			if len(kpis) != 2 || kpis[0].Value != "80%" || kpis[1].Value != "No" {
+				t.Fatal("pool selection kept another pool's latest metadata")
 			}
 			if am.fabric.Snapshot != before || am.fabricInterval() != interval ||
 				amFabricHistories[am.fabric.HistoryIndex] != 24*time.Hour || am.fabric.rate() != 15*time.Minute {
@@ -2333,10 +2632,10 @@ func TestFabricPoolDropdownChangesOnlyTheDisplayedPool(t *testing.T) {
 			before = am.fabric.Snapshot
 			amKey(am, tcell.KeyTab)
 			amRender(am, width, 50)
-			if am.tab != amTabFabricWarehouse || len(am.hits) != 3 {
+			if am.tab != amTabFabricWarehouse || len(am.canvas().PlotHits()) != 3 {
 				t.Fatal("pool choice changed the warehouse charts")
 			}
-			if len(am.fabric.PoolTools.Cells) != 0 || amRune(am, 'v') {
+			if len(am.fabric.PoolPicker.Row.Cells) != 0 || amRune(am, 'v') {
 				t.Fatal("pool dropdown leaked into Warehouse Activity")
 			}
 			amKey(am, tcell.KeyBacktab)
@@ -2355,11 +2654,11 @@ func TestFabricPoolDropdownChangesOnlyTheDisplayedPool(t *testing.T) {
 					t.Fatal("missing or failed source forgot the selected pool")
 				}
 				amRender(am, width, 35)
-				hit := am.hits[0]
+				hit := am.canvas().PlotHits()[0]
 				x, y := am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 				pin := am.pinTooltip(x, y)
-				if pin == nil || pin.Rows[0].Value != "n/a" {
-					t.Fatalf("unobserved pool manufactured an idle measurement: %+v", pin)
+				if pin != nil {
+					t.Fatalf("unobserved pool manufactured an event or measurement: %+v", pin)
 				}
 			}
 		})
@@ -2457,7 +2756,7 @@ func TestFabricPauseDuringDialHonorsOnlyExplicitRefresh(t *testing.T) {
 				sc, fake := newGConnFabric(t, true,
 					fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
 						rows: [][]driver.Value{{time.Now(), "Warehouse A"}}},
-					fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7},
+					fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6},
 					fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
 				release := make(chan struct{})
 				am.app.dialActivityMonitor(am, am.conn,
@@ -2517,12 +2816,13 @@ func TestFabricHiddenLoadStopsOnlyAnimation(t *testing.T) {
 		sc, fake := newGConnFabric(t, true,
 			fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
 				rows: [][]driver.Value{{time.Now(), "dw"}}, block: release},
-			fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7},
+			fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6},
 			fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
 		sc.Opts.Database = "dw"
 		a := newTestApp()
 		am := NewActivityMonitor(a, sc)
 		a.panels.AddPanel(am)
+		a.focusPanels()
 		am.SetBounds(0, 0, 110, 30)
 		defer am.Close()
 		scr := &eventQScreen{Screen: tuikittest.NewScreen(110, 30), q: make(chan tcell.Event, 128)}
@@ -2604,11 +2904,11 @@ func BenchmarkFabricPinnedCachedRedraw(b *testing.B) {
 		values[i] = float64(i % 100)
 		s.Times = append(s.Times, at.Add(time.Duration(i)*s.Window.Interval))
 	}
-	s.Pools = []fabricdata.FabricPool{{Name: "SELECT", Usage: values}}
+	s.Pools = []fabricdata.FabricPool{fabricTestPool("SELECT", s.Times, values...)}
 	am.applyFabricSnapshot(s)
 	screen := core.NewBuffer(110, 30)
 	am.Draw(screen)
-	hit := am.hits[0]
+	hit := am.canvas().PlotHits()[0]
 	x, y := am.viewport().ToScreen(hit.Plot.Right()-1, hit.Plot.Y)
 	am.tooltip = am.pinTooltip(x, y)
 	if am.tooltip == nil {
@@ -2636,7 +2936,7 @@ func TestFabricLoadingFollowsActualReads(t *testing.T) {
 				sc, inst := newGConnFabric(t, true,
 					fakeResponse{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
 						rows: [][]driver.Value{{now, "dw"}}, block: release, err: readErr},
-					fakeResponse{match: "queryinsights.sql_pool_insights", cols: 7},
+					fakeResponse{match: "queryinsights.sql_pool_insights", cols: 6},
 					fakeResponse{match: "queryinsights.exec_requests_history", cols: 15})
 				sc.Opts.Database = "dw"
 				a := newTestApp()
@@ -2648,7 +2948,7 @@ func TestFabricLoadingFollowsActualReads(t *testing.T) {
 				synctest.Wait()
 				a.drainPending()
 				before := amRender(am, 110, 30)
-				canvas := am.canvas
+				canvas := am.canvas().Buffer()
 				if !amRowsContain(before, "Loading") {
 					t.Fatal("blocked first read shows empty graphs without a loading indicator")
 				}
@@ -2656,7 +2956,7 @@ func TestFabricLoadingFollowsActualReads(t *testing.T) {
 				synctest.Wait()
 				a.drainPending()
 				after := amRender(am, 110, 30)
-				if strings.Join(before, "\n") == strings.Join(after, "\n") || am.canvas != canvas {
+				if strings.Join(before, "\n") == strings.Join(after, "\n") || am.canvas().Buffer() != canvas {
 					t.Fatal("loading does not animate independently of the cached chart canvas")
 				}
 				if outcome == "cancel" {
@@ -2686,7 +2986,7 @@ func TestFabricLoadingFollowsActualReads(t *testing.T) {
 					inst.Rescript([]fakeResponse{
 						{match: "SELECT SYSUTCDATETIME(), DB_NAME()", cols: 2,
 							rows: [][]driver.Value{{now, "dw"}}, block: refresh},
-						{match: "queryinsights.sql_pool_insights", cols: 7},
+						{match: "queryinsights.sql_pool_insights", cols: 6},
 						{match: "queryinsights.exec_requests_history", cols: 15},
 					})
 					before := am.fabric.Snapshot
@@ -2770,7 +3070,7 @@ func TestFabricPoolPinDetailsDoNotCollideWithWarehouseGroups(t *testing.T) {
 			am.fabric.Snapshot = &fabricdata.FabricSnapshot{
 				Window: fabricdata.FabricWindow{Interval: am.fabricInterval()},
 				Times:  []time.Time{at},
-				Pools:  []fabricdata.FabricPool{{Name: name, Usage: []float64{25}}},
+				Pools:  []fabricdata.FabricPool{fabricTestPool(name, []time.Time{at}, 25)},
 				CPU:    []fabricdata.FabricSeries{{Name: name, Values: []float64{2}}},
 				Remote: []float64{1}, Disk: []float64{2}, Memory: []float64{3}, Cache: []float64{50},
 				Details: [][]fabricdata.FabricDetail{{
@@ -2781,11 +3081,11 @@ func TestFabricPoolPinDetailsDoNotCollideWithWarehouseGroups(t *testing.T) {
 			for _, tab := range []amTab{amTabFabricPools, amTabFabricWarehouse} {
 				am.setTab(tab)
 				amRender(am, 110, 50)
-				hit := am.hits[0]
-				want, other := "Pool diagnostic", "Warehouse diagnostic"
+				hit := am.canvas().PlotHits()[0]
+				want, other := "Vnodes used", "Warehouse diagnostic"
 				if tab == amTabFabricWarehouse {
-					hit = am.hits[i]
-					want, other = other, want
+					hit = am.canvas().PlotHits()[i]
+					want, other = "Warehouse diagnostic", "Pool diagnostic"
 				}
 				x, y := am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 				pin := am.pinTooltip(x, y)
@@ -2823,7 +3123,7 @@ func TestFabricDataReadPinKeepsAmountsAndIODetails(t *testing.T) {
 	if rows := amRender(am, 110, 50); !amRowsContain(rows, "Data Read (MB)") {
 		t.Fatal("data-read chart does not identify an amount in MB")
 	}
-	hit := am.hits[1]
+	hit := am.canvas().PlotHits()[1]
 	x, y := am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 	pin := am.pinTooltip(x, y)
 	if pin == nil || pin.Chart != "Data Read (MB)" || len(pin.Rows) < 3 {
@@ -2849,10 +3149,44 @@ func TestFabricDataReadPinKeepsAmountsAndIODetails(t *testing.T) {
 	if !found {
 		t.Fatal("renamed chart lost its IO estimation details")
 	}
-	hit = am.hits[2]
+	hit = am.canvas().PlotHits()[2]
 	x, y = am.viewport().ToScreen(hit.Plot.X, hit.Plot.Y)
 	pin = am.pinTooltip(x, y)
 	if pin == nil || len(pin.Rows) == 0 || pin.Rows[0].Color != palette.ChartGreen {
 		t.Fatalf("memory cache hit must use green: %+v", pin)
+	}
+}
+
+// A window too short for the picker's row invalidates its choices; the open
+// Pool menu must go with them, not stay up with every item disabled.
+func TestFabricPoolMenuClosesWhenTheWindowHidesItsPicker(t *testing.T) {
+	am := newFabricActivityMonitor(t)
+	am.setTab(amTabFabricPools)
+	open := func() {
+		t.Helper()
+		am.app.contextMenu.Hide()
+		am.SetBounds(0, 0, 110, 30)
+		amRender(am, 110, 30)
+		if !amRune(am, 'v') || !am.app.contextMenu.OverlayActive() {
+			t.Fatal("V did not open the pool menu")
+		}
+	}
+	hidden, kept := 0, 0
+	for h := 29; h >= 1; h-- {
+		open()
+		am.SetBounds(0, 0, 110, h)
+		amRender(am, 110, h)
+		shown := am.fabric.PoolPicker.Bounds().H == 1
+		if shown {
+			kept++
+		} else {
+			hidden++
+		}
+		if am.app.contextMenu.OverlayActive() != shown {
+			t.Errorf("height %d: menu open = %v, picker shown = %v", h, !shown, shown)
+		}
+	}
+	if hidden == 0 || kept == 0 {
+		t.Fatalf("heights covered %d hidden and %d shown pickers, want both", hidden, kept)
 	}
 }

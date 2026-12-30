@@ -14,7 +14,7 @@ import (
 // completion provider ran before NarrowStatementForward, kept here as half of
 // the reference that function is checked against: it lexes everything below
 // the cursor up to that boundary, which in a script with no ';' is the rest of
-// the batch (B11).
+// the batch.
 func statementEndOffset(lines [][]rune, buf []rune, cursorRow, upTo int) int {
 	r := lexSQL(buf, upTo, len(buf), true, nil,
 		goScan{lo: OffsetForCursor(lines, cursorRow+1, 0), hi: len(buf)}, nil, nil)
@@ -116,6 +116,13 @@ func TestNarrowStatementForwardMatchesReference(t *testing.T) {
 // forwardCases are shapes whose statement continues past a keyword that would
 // otherwise start one, plus the boundaries that do end it.
 var forwardCases = []string{
+	"UPDATE STATISTICS t WITH name AS (SELECT 1 x) SELECT x FROM name\nSELECT b FROM u",
+	"BACKUP LOG d TO DISK = 'a' WITH file (x) AS (SELECT 1) SELECT x FROM file\nSELECT b FROM u",
+	"FROM t SELECT * EXCLUDE(a, b)\nSELECT c FROM u",
+	"SELECT * EXCLUDE(a, b) FROM t\nSELECT c FROM u",
+	"FROM t SELECT * REPLACE(a * 2 AS a) RENAME(b AS c)\nSELECT c FROM u",
+	"SELECT * RENAME(a AS b) LIKE 'x%' FROM t\nSELECT c FROM u",
+	"SELECT * EXCEPT SELECT c FROM u",
 	"FROM t JOIN u ON t.id = u.id SELECT t.a\nSELECT b FROM v",
 	"FROM t SELECT a UNION ALL FROM u SELECT b\nSELECT c FROM v",
 	"WITH c AS (FROM t SELECT a) FROM c SELECT a",
@@ -150,6 +157,10 @@ var forwardCases = []string{
 	"SELECT j.a FROM OPENJSON(@j) WITH (a int '$.a') AS j WHERE j.a = 1\nWITH c AS (SELECT 1 x) SELECT x FROM c",
 	"INSERT INTO t WITH (TABLOCK) (a)\nSELECT x.a FROM x\nSELECT y.b FROM y",
 	"CREATE TYPE dbo.X FROM int NOT NULL\nSELECT b FROM u",
+	"WITH c AS (SELECT a FROM t), d (b) AS (SELECT a FROM c)\nINSERT INTO u (a)\nSELECT d.b FROM d\nSELECT y.b FROM y",
+	"WITH c AS (SELECT a FROM t)\nUPDATE c SET a = 1 FROM c\nSELECT y.b FROM y",
+	"WITH c AS (SELECT a FROM t)\nDELETE FROM c FROM c JOIN u ON 1 = 1\nINSERT INTO t VALUES (1)\nSELECT y.b FROM y",
+	"WITH c AS (SELECT a FROM t)\nMERGE u USING c ON 1 = 1 WHEN MATCHED THEN DELETE\nDELETE u",
 }
 
 // The cases the plan names, asserted by content rather than only against the
@@ -190,6 +201,8 @@ func TestNarrowStatementForwardContinuations(t *testing.T) {
 		{"SELECT | FROM t WITH (NOLOCK) WHERE a = 1\nSELECT b FROM u", "SELECT  FROM t WITH (NOLOCK) WHERE a = 1"},
 		{"SELECT j.a FROM OPENJSON(@j) WITH (a int) AS j WHERE j.|\nSELECT b FROM u", "SELECT j.a FROM OPENJSON(@j) WITH (a int) AS j WHERE j."},
 		{"SELECT a FROM t\nWITH c AS (SELECT | FROM u) SELECT x FROM c", "WITH c AS (SELECT  FROM u) SELECT x FROM c"},
+		{"WITH c AS (SELECT a FROM t)\nINSERT INTO u SELECT c.| FROM c\nSELECT y.b FROM y", "WITH c AS (SELECT a FROM t)\nINSERT INTO u SELECT c. FROM c"},
+		{"WITH c AS (SELECT | FROM t)\nDELETE c\nDELETE y", "WITH c AS (SELECT  FROM t)\nDELETE c"},
 		// An alias type's FROM is its base type, not a FROM-first query.
 		{"CREATE TYPE dbo.X FROM |int\nSELECT b FROM u", "CREATE TYPE dbo.X FROM int"},
 	}
@@ -208,7 +221,7 @@ func TestNarrowStatementForwardContinuations(t *testing.T) {
 	}
 }
 
-// TestNarrowStatementForwardStopsEarly is B11's point: with no ';' anywhere,
+// TestNarrowStatementForwardStopsEarly checks that with no ';' anywhere,
 // the forward lex must stop at the next statement, not run to the end.
 func TestNarrowStatementForwardStopsEarly(t *testing.T) {
 	var b strings.Builder
@@ -231,7 +244,7 @@ func TestNarrowStatementForwardStopsEarly(t *testing.T) {
 // TestDMLEndersAreKeywords pins what NarrowToDMLStatement and the completion
 // provider's DML-ender scan rely on to test t.Text without upper-casing it:
 // every sqltext.EndsDML word, in any case, is a TokenKeyword whose Text is
-// the upper-case spelling, and a quoted one is not a keyword (O1).
+// the upper-case spelling, and a quoted one is not a keyword.
 func TestDMLEndersAreKeywords(t *testing.T) {
 	buf := []rune("declare Create aLTER drop TRUNCATE [create]")
 	toks, _, _, _ := TokenizeRange(buf, 0, len(buf), false)

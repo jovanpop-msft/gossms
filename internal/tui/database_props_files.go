@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -145,7 +146,7 @@ func (e *fileEdit) modify() gosmo.DatabaseFileChanges {
 
 // shrinks reports whether an existing file's size was lowered: written as DBCC
 // SHRINKFILE (DatabaseFileInfo.Shrink), as SSMS does, since MODIFY FILE refuses
-// a smaller SIZE (review plan M5).
+// a smaller SIZE.
 func (e *fileEdit) shrinks() bool {
 	return !e.IsNew && !e.Removing && e.sizeKB < e.origSizeKB
 }
@@ -230,9 +231,9 @@ func fileSizeText(kb int64) string {
 // shrinkStoppedNote says where a shrink to targetKB stopped when that is above
 // the target, "" otherwise: SHRINKFILE stops at the space the file's data
 // occupies, without an error, and without this the only sign is the reloaded
-// grid (review plan N2). The target is compared as sent — whole MB, rounded up
-// by the apply, at least 1 (gosmo's Shrink) — so 0 MB reaching 1 MB isn't reported. Under WithScript
-// reached is 0, never above.
+// grid. The target is compared as sent — whole MB, rounded up
+// by the apply, at least 1 (gosmo's Shrink) — so 0 MB reaching 1 MB isn't
+// reported. Under WithScript reached is 0, never above.
 func shrinkStoppedNote(name string, targetKB, reachedKB int64) string {
 	sentKB := max((targetKB+1023)/1024, 1) * 1024
 	if reachedKB <= sentKB {
@@ -303,10 +304,7 @@ func pageDatabaseFiles(sc *db.ServerConn, dbName string) propPage {
 				}
 			}
 
-			loaded := make([]*fileEdit, len(files))
-			for i, fl := range files {
-				loaded[i] = fileEditFromInfo(fl)
-			}
+			loaded := slicex.Map(files, fileEditFromInfo)
 			p.edits = newPendingEdits(databaseCollation(d), loaded,
 				func(e *fileEdit) string { return e.name }, (*fileEdit).changed, (*fileEdit).reset)
 			return p.form(opts.Owner), p.apply, nil
@@ -333,10 +331,15 @@ func (p *databaseFilesPage) form(owner string) *propsheet.Form {
 	p.typeSelect.SetOnChange(func(string) {
 		p.showFilegroupFor(p.typeSelect.Value(), "")
 		p.syncSizeRows(p.effectiveType(p.typeSelect.Value(), p.pickedFilegroup(p.typeSelect.Value())))
+		p.previewCurrent()
 	})
 	p.filegroupSelect.SetOnChange(func(string) {
 		p.syncSizeRows(p.effectiveType(p.typeSelect.Value(), p.pickedFilegroup(p.typeSelect.Value())))
+		p.previewCurrent()
 	})
+	onDetailEdit([]propsheet.Row{
+		p.nameField, p.sizeField, p.growthKind, p.growthField, p.maxKind, p.maxField, p.pathField,
+	}, p.previewCurrent)
 
 	// BindGridDetail redraws after the commit, so the row moved off shows
 	// what Apply will send rather than its loaded values.
@@ -372,16 +375,19 @@ func (p *databaseFilesPage) form(owner string) *propsheet.Form {
 
 func (p *databaseFilesPage) rows() [][]string {
 	vis := p.edits.Visible()
-	rows := make([][]string, len(vis))
-	for i, e := range vis {
-		rows[i] = []string{
+	return slicex.Map(vis, func(e *fileEdit) []string {
+		return []string{
 			e.name, e.fileType, e.fileGroup,
 			fileSizeText(e.sizeKB),
 			growthText(e.isPercentGrowth, e.growthKB, e.growthPercent),
 			maxSizeText(e.maxSizeKB), e.path,
 		}
-	}
-	return rows
+	})
+}
+
+// previewCurrent shows the fields' edits on the selected file's row.
+func (p *databaseFilesPage) previewCurrent() {
+	previewEdit(p.current, p.commitCurrent, func() { redrawGrid(p.grid, databaseFileColumns, p.rows()) })
 }
 
 func (p *databaseFilesPage) selected() *fileEdit {
@@ -558,7 +564,8 @@ func (p *databaseFilesPage) addFile() {
 		// Already present: say so and select it, rather than leave the button looking
 		// broken.
 		p.hint.Set("A file named " + name + " is already listed — its row is selected below.")
-		p.grid.SetSelectedRow(i)
+		// resetGrid: the row left was showing the name typed over it.
+		resetGrid(p.grid, databaseFileColumns, p.rows(), i)
 		p.syncFieldsFromSelection()
 		return
 	}

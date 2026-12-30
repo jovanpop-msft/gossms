@@ -12,11 +12,12 @@ import (
 
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
+	"github.com/radix29/gossms/internal/deadlock"
 )
 
 // systemHealthSession is a running system_health with the given targets.
 func systemHealthSession(targets ...string) *gosmo.EventSession {
-	es := &gosmo.EventSession{Name: systemHealth, IsRunning: true}
+	es := &gosmo.EventSession{Name: deadlock.Session, IsRunning: true}
 	for _, t := range targets {
 		tg := gosmo.SessionTarget{Package: "package0", Name: t}
 		if t == gosmo.XETargetEventFile {
@@ -48,7 +49,7 @@ func deadlockGraph(a, b int, dbName string) string {
 }
 
 func deadlockEvent(at time.Time, graph string) gosmo.XEvent {
-	return gosmo.XEvent{Name: xmlDeadlockReport, Package: "sqlserver", Timestamp: at,
+	return gosmo.XEvent{Name: deadlock.EventName, Package: "sqlserver", Timestamp: at,
 		Fields: []gosmo.XEValue{{Name: "xml_report", Value: graph, IsXML: true}}}
 }
 
@@ -99,7 +100,7 @@ func TestMonitorDeadlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pattern, events := fileArgs(srv); pattern != "system_health*.xel" || !slices.Equal(events, []string{xmlDeadlockReport}) || ringReads(srv) != 0 {
+	if pattern, events := fileArgs(srv); pattern != "system_health*.xel" || !slices.Equal(events, []string{deadlock.EventName}) || ringReads(srv) != 0 {
 		t.Errorf("read %q %q, ring reads %d", pattern, events, ringReads(srv))
 	}
 	if field(res, "source") != "event_file" || field(res, "from") != "2026-10-29 10:00:00.000" ||
@@ -214,6 +215,33 @@ func TestMonitorDeadlocksRingBuffer(t *testing.T) {
 	}
 	if fileReads(srv) != 0 || ringReads(srv) != 1 || field(res, "source") != "ring_buffer" || len(res.Sets[0].Rows) != 1 {
 		t.Errorf("file reads %d, ring reads %d, fields %+v, rows %q", fileReads(srv), ringReads(srv), res.Fields, cells(res.Sets[0]))
+	}
+}
+
+// A ring_buffer the server cut is a warning, even with no deadlock left in it;
+// a whole one is none.
+func TestMonitorDeadlocksTruncatedRingBuffer(t *testing.T) {
+	dl := deadlockEvent(dlNow.Add(-time.Hour), deadlockGraph(51, 52, "Sales"))
+	for _, tc := range []struct {
+		name   string
+		cut    bool
+		events []gosmo.XEvent
+	}{
+		{"whole", false, []gosmo.XEvent{dl}},
+		{"cut", true, []gosmo.XEvent{dl}},
+		{"cut, no deadlocks", true, []gosmo.XEvent{{Name: "error_reported", Timestamp: dlNow.Add(-time.Hour)}}},
+	} {
+		srv := deadlockServer(t, tc.events...)
+		srv.dl.session = systemHealthSession(gosmo.XETargetRingBuffer)
+		srv.dl.cut = tc.cut
+		res, err := runMonitor(t, srv, "deadlocks")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		warned := len(res.Warnings) == 1 && strings.Contains(res.Warnings[0], "ring_buffer")
+		if warned != tc.cut || !tc.cut && len(res.Warnings) != 0 {
+			t.Errorf("%s: warnings %q", tc.name, res.Warnings)
+		}
 	}
 }
 

@@ -4,9 +4,11 @@ import (
 	"fmt"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/tui/dashboard"
 	"github.com/radix29/tuikit/charts"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/theme"
 )
 
@@ -24,15 +26,35 @@ func chartColors() (cyan, green, yellow, blue, red, purple, neutral tcell.Color)
 func waitColors() []tcell.Color {
 	cyan, green, yellow, blue, red, purple, neutral := chartColors()
 	return []tcell.Color{
-		green,                    // CPU
-		yellow,                   // Disk IO
-		red,                      // Locking
-		purple,                   // Latches
-		blue,                     // Memory
-		cyan,                     // Log
-		neutral,                  // Network
-		theme.Active().ChartGrid, // Other
+		green,                          // CPU
+		yellow,                         // Disk IO
+		red,                            // Locking
+		purple,                         // Latches
+		blue,                           // Memory
+		cyan,                           // Log
+		neutral,                        // Network
+		otherWaitColor(green, neutral), // Other
 	}
+}
+
+// otherWaitColor is the grid colour, unless the palette's grid is as green as
+// the CPU series (Classic's Activity Monitor green #008200 grid), where it
+// falls back to the neutral half-blended into the plot.
+func otherWaitColor(green, neutral tcell.Color) tcell.Color {
+	p := theme.Active()
+	gr, gg, gb := p.ChartGrid.RGB()
+	cr, cg, cb := green.RGB()
+	if d := max(abs32(gr-cr), abs32(gg-cg), abs32(gb-cb)); d < 64 {
+		return core.BlendColor(neutral, p.ChartPlotBg, 1, 2)
+	}
+	return p.ChartGrid
+}
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // buildHistoryView turns the store into the History dashboard's series, oldest
@@ -115,11 +137,7 @@ func (am *ActivityMonitor) buildHistoryView() dashboard.HistoryView {
 // so a tooltip names the clicked column's moment.
 func (am *ActivityMonitor) sampleTimes() []string {
 	samples := am.store.Samples()
-	out := make([]string, len(samples))
-	for i, s := range samples {
-		out[i] = s.At.Format("15:04:05")
-	}
-	return out
+	return slicex.Map(samples, func(s activity.Sample) string { return s.At.Format("15:04:05") })
 }
 
 // waitSeries builds one stacked series per wait category in declaration order,

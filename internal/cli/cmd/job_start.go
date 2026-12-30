@@ -9,15 +9,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
 )
 
-// job start / job stop (phase 8, D8): admin, as query run classes the msdb
-// Agent procedures (D1); no --confirm (D3). Both are asynchronous on the
-// server: sp_start_job returns once Agent has the request, sp_stop_job once
-// it has been asked to stop.
+// job start / job stop: admin, as query run classes the msdb Agent procedures;
+// no --confirm. Both are asynchronous on the server: sp_start_job returns once
+// Agent has the request, sp_stop_job once it has been asked to stop.
 
 // msgAgentRefused is SQL Server Agent's refusal of sp_start_job/sp_stop_job
 // (HResult 0x5606): the job already running, not running, or Agent itself
@@ -133,10 +133,7 @@ func resolveStep(ctx context.Context, srv *gosmo.Server, j *gosmo.Job, step stri
 	if len(fold) == 1 {
 		return fold[0], nil
 	}
-	list := make([]string, len(steps))
-	for i, s := range steps {
-		list[i] = fmt.Sprintf("%d %s", s.StepID, s.Name)
-	}
+	list := slicex.Map(steps, func(s *gosmo.JobStep) string { return fmt.Sprintf("%d %s", s.StepID, s.Name) })
 	hint := "The job has no steps."
 	if len(list) > 0 {
 		hint = "Its steps: " + strings.Join(list, ", ") + "."

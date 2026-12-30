@@ -106,6 +106,50 @@ func (c *BatchCache) Bindings(lines [][]rune, buf []rune, cursorRow int) []Bindi
 	return c.bindings
 }
 
+// Variables is ScanVariables and VariableUseAt for an @name starting at offset
+// at in the batch holding cursorRow. stmtStart is ScanVariables'.
+func (c *BatchCache) Variables(lines [][]rune, buf []rune, cursorRow, stmtStart, at int) ([]Variable, VariableUse) {
+	if c.sync(buf) {
+		c.bindOK = false // Bindings no longer sees this change itself
+	}
+	from, _ := c.batch(lines, buf, cursorRow)
+	tokens := c.tokensIn(from, at)
+	vars, naming := ScanVariables(buf, tokens, stmtStart)
+	if naming {
+		return nil, VariableNone
+	}
+	return vars, VariableUseAt(buf, tokens, at)
+}
+
+// ProcedureCall is the ProcedureCallAt of an argument starting at offset at in
+// the batch holding cursorRow, typed up to upTo.
+func (c *BatchCache) ProcedureCall(lines [][]rune, buf []rune, cursorRow, at, upTo int) (ProcedureCall, bool) {
+	if c.sync(buf) {
+		c.bindOK = false // as in Variables
+	}
+	from, _ := c.batch(lines, buf, cursorRow)
+	return ProcedureCallAt(buf, c.tokensIn(from, at), at, upTo)
+}
+
+// CallPlace is the CallPlaceAt of offset at in the batch holding cursorRow.
+func (c *BatchCache) CallPlace(lines [][]rune, buf []rune, cursorRow, at int) (CallPlace, OptionList) {
+	if c.sync(buf) {
+		c.bindOK = false // as in Variables
+	}
+	from, _ := c.batch(lines, buf, cursorRow)
+	return CallPlaceAt(buf, c.tokensIn(from, at), at)
+}
+
+// TriggerEvents is the TriggerEventsAt of offset at in the batch holding
+// cursorRow.
+func (c *BatchCache) TriggerEvents(lines [][]rune, buf []rune, cursorRow, at int) (TriggerEvents, bool) {
+	if c.sync(buf) {
+		c.bindOK = false // as in Variables
+	}
+	from, _ := c.batch(lines, buf, cursorRow)
+	return TriggerEventsAt(buf, c.tokensIn(from, at), at)
+}
+
 // carryTo brings carried up to the batch starting at from. Every mark above
 // from is known: batch lexed past the cursor's row to find it.
 func (c *BatchCache) carryTo(from int) {

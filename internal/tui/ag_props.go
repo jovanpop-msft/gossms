@@ -1,11 +1,15 @@
 package tui
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -42,26 +46,36 @@ func agPropPages(sc *db.ServerConn, agName string) []propPage {
 // opening a peer via db.ServerConn.Peer when the tree is on a secondary.
 //
 // An unreachable primary is an error (unlike resolveAGView): a secondary-loaded
-// page would offer edits the server rejects.
+// page would offer edits the server rejects. So is a distributed group, whose
+// primary is a group and not an instance to run anything on.
 func agOnPrimary(ctx context.Context, sc *db.ServerConn, name string) (*gosmo.AvailabilityGroup, error) {
 	ag, _, err := agOnPrimaryFollowed(ctx, sc, name)
+	if err == nil && ag.IsDistributed {
+		return nil, errors.New(agDistributedRefusal(name))
+	}
 	return ag, err
 }
 
+// agDistributedRefusal says why a distributed group is read-only here.
+func agDistributedRefusal(name string) string {
+	return fmt.Sprintf("%q is a distributed availability group: its replicas are availability groups, not instances. goSSMS shows it but does not change it — use T-SQL on the primary of the group concerned", name)
+}
+
 // agOnPrimaryFollowed is agOnPrimary plus whether a peer connection was needed,
-// which the dashboard reports.
+// which the dashboard reports. A distributed group comes back as this instance
+// sees it: there is no primary instance to follow.
 func agOnPrimaryFollowed(ctx context.Context, sc *db.ServerConn, name string) (*gosmo.AvailabilityGroup, bool, error) {
 	ag, err := sc.Server.AvailabilityGroupByName(ctx, name)
 	if err != nil {
 		return nil, false, err
 	}
-	if ag.IsLocalPrimary() {
+	if ag.IsDistributed || ag.IsLocalPrimary() {
 		return ag, false, nil
 	}
 	if ag.PrimaryReplicaServerName == "" {
 		return nil, false, fmt.Errorf("availability group %q has no primary replica visible from %s — its settings can only be read and changed on the primary", name, sc.Opts.Server)
 	}
-	peer, err := sc.Peer(ctx, ag.PrimaryReplicaServerName)
+	peer, err := agPeer(sc, ctx, ag.PrimaryReplicaServerName)
 	if err != nil {
 		return nil, false, fmt.Errorf("connect to primary replica %s: %w", ag.PrimaryReplicaServerName, err)
 	}
@@ -74,11 +88,36 @@ func agOnPrimaryFollowed(ctx context.Context, sc *db.ServerConn, name string) (*
 // (like Database Properties' recovery model).
 var (
 	agAvailabilityModeItems = []string{"SYNCHRONOUS_COMMIT", "ASYNCHRONOUS_COMMIT", "CONFIGURATION_ONLY"}
+	agCommitModeItems       = agAvailabilityModeItems[:2]
 	agFailoverModeItems     = []string{"MANUAL", "AUTOMATIC", "EXTERNAL"}
 	agSeedingModeItems      = []string{"AUTOMATIC", "MANUAL"}
 	agPrimaryRoleItems      = []string{"ALL", "READ_WRITE"}
 	agSecondaryRoleItems    = []string{"NO", "READ_ONLY", "ALL"}
 )
+
+// agConfigurationOnly is the availability mode of a replica that holds no
+// databases and only votes on the group's configuration. It is chosen when the
+// replica is added (Msg 47113 refuses a change to it), only under cluster type
+// EXTERNAL (Msg 47114) and never for the primary (Msg 47121).
+const agConfigurationOnly = string(gosmo.AvailabilityConfigurationOnly)
+
+// agAvailabilityModesFor is the modes a replica being added to a group of this
+// cluster type may take.
+func agAvailabilityModesFor(clusterType string) []string {
+	if strings.EqualFold(clusterType, string(gosmo.ClusterTypeExternal)) {
+		return agAvailabilityModeItems
+	}
+	return agCommitModeItems
+}
+
+// agEnableReplicaSettings greys the settings a configuration-only replica has
+// none of. The server takes only its session timeout: Msg 47110 on create,
+// 47112 on alter.
+func agEnableReplicaSettings(mode string, rows ...interface{ SetEnabled(bool) }) {
+	for _, r := range rows {
+		r.SetEnabled(mode != agConfigurationOnly)
+	}
+}
 
 // agUnknownItem stands for a setting the server version doesn't report
 // (SeedingMode before 2016); indexOf's 0 would show "AUTOMATIC" as fact.
@@ -176,10 +215,7 @@ func pageAGGeneral(sc *db.ServerConn, agName string) propPage {
 				return nil, nil, err
 			}
 
-			edits := make([]*agReplicaEdit, len(replicas))
-			for i, r := range replicas {
-				edits[i] = agReplicaEditFrom(r)
-			}
+			edits := slicex.Map(replicas, agReplicaEditFrom)
 
 			// -- group-level rows --
 
@@ -207,16 +243,14 @@ func pageAGGeneral(sc *db.ServerConn, agName string) propPage {
 				roleByName[strings.ToLower(r.ReplicaServerName)] = string(r.Role)
 			}
 			replicaRows := func() [][]string {
-				rows := make([][]string, len(edits))
-				for i, e := range edits {
-					rows[i] = []string{
+				return slicex.Map(edits, func(e *agReplicaEdit) []string {
+					return []string{
 						e.name, roleByName[strings.ToLower(e.name)],
 						e.availabilityMode, e.failoverMode,
 						e.primaryRole, e.secondaryRole, e.seedingMode,
 						strconv.Itoa(e.sessionTimeout),
 					}
-				}
-				return rows
+				})
 			}
 			grid := controls.NewDataGrid()
 			grid.SetData(replicaHeaders, replicaRows())
@@ -228,7 +262,7 @@ func pageAGGeneral(sc *db.ServerConn, agName string) propPage {
 			// already-illegal stored value so it can be seen and fixed.
 			failoverModeItems, clusterWhy := agFailoverModesFor(string(ag.ClusterType))
 
-			modeRow := agSelect("Availability mode", agAvailabilityModeItems)
+			modeRow := agSelect("Availability mode", agCommitModeItems)
 			failoverRow := agSelect("Failover mode", failoverModeItems)
 			primaryRoleRow := agSelect("Connections in primary role", agPrimaryRoleItems)
 			secondaryRoleRow := agSelect("Readable secondary", agSecondaryRoleItems)
@@ -263,23 +297,25 @@ func pageAGGeneral(sc *db.ServerConn, agName string) propPage {
 				if current == nil {
 					return
 				}
-				modeRow.SetChoices(agAvailabilityModeItems, current.availabilityMode)
+				// CONFIGURATION_ONLY shows on a replica that has it and is never
+				// offered: neither changing to it nor from it is allowed.
+				modeRow.SetChoices(agCommitModeItems, current.availabilityMode)
 				failoverRow.SetChoices(failoverModeItems, current.failoverMode)
 				primaryRoleRow.SetChoices(agPrimaryRoleItems, current.primaryRole)
 				secondaryRoleRow.SetChoices(agSecondaryRoleItems, current.secondaryRole)
 				seedingRow.SetChoices(agSeedingModeItems, current.seedingMode)
 				timeoutRow.SetValue(strconv.Itoa(current.sessionTimeout))
+				agEnableReplicaSettings(current.origAvailabilityMode, modeRow, failoverRow, primaryRoleRow, secondaryRoleRow, seedingRow)
 			}
 			reload := propsheet.BindGridDetail(grid, replicaHeaders, replicaRows, commitCurrent, syncFromSelection)
+			detail := []propsheet.Row{modeRow, failoverRow, primaryRoleRow, secondaryRoleRow, seedingRow, timeoutRow}
+			onDetailEdit(detail, func() {
+				previewEdit(current, commitCurrent, func() { redrawGrid(grid, replicaHeaders, replicaRows()) })
+			})
 
 			gridRow := propsheet.NewGridRow(grid, 9)
 			gridRow.DirtyFn = func() bool {
-				for _, e := range edits {
-					if e.dirty() {
-						return true
-					}
-				}
-				return false
+				return slices.ContainsFunc(edits, (*agReplicaEdit).dirty)
 			}
 			gridRow.RevertFn = func() {
 				for i, r := range replicas {
@@ -325,8 +361,8 @@ func pageAGGeneral(sc *db.ServerConn, agName string) propPage {
 				propsheet.Section("Availability replicas"),
 				gridRow,
 				propsheet.Section("Selected replica"),
-				modeRow, failoverRow, primaryRoleRow, secondaryRoleRow, seedingRow, timeoutRow,
 			)
+			rows = append(rows, detail...)
 			f := propsheet.NewForm(rows...)
 			f.SetCommit(commitCurrent)
 
@@ -394,15 +430,8 @@ func applyAGReplicaEdits(ctx context.Context, ag *gosmo.AvailabilityGroup, edits
 		if r == nil {
 			return agMissingReplicaErr(e.name)
 		}
-		if e.availabilityMode != e.origAvailabilityMode {
-			if err := r.SetAvailabilityMode(ctx, gosmo.AvailabilityMode(e.availabilityMode)); err != nil {
-				return err
-			}
-		}
-		if e.failoverMode != e.origFailoverMode {
-			if err := r.SetFailoverMode(ctx, gosmo.FailoverMode(e.failoverMode)); err != nil {
-				return err
-			}
+		if err := applyAGReplicaModes(ctx, r, e); err != nil {
+			return err
 		}
 		if e.primaryRole != e.origPrimaryRole {
 			if err := r.SetPrimaryRoleAllowConnections(ctx, gosmo.AllowConnections(e.primaryRole)); err != nil {
@@ -428,13 +457,35 @@ func applyAGReplicaEdits(ctx context.Context, ag *gosmo.AvailabilityGroup, edits
 	return nil
 }
 
-func agAnyReplicaDirty(edits []*agReplicaEdit) bool {
-	for _, e := range edits {
-		if e.dirty() {
-			return true
+// applyAGReplicaModes writes the availability and failover modes. AUTOMATIC
+// failover is supported only with synchronous commit, so a replica leaving
+// AUTOMATIC does that before its availability mode changes, and any other
+// change writes the availability mode first.
+func applyAGReplicaModes(ctx context.Context, r *gosmo.AvailabilityReplica, e *agReplicaEdit) error {
+	setFailover := func() error {
+		if e.failoverMode == e.origFailoverMode {
+			return nil
 		}
+		return r.SetFailoverMode(ctx, gosmo.FailoverMode(e.failoverMode))
 	}
-	return false
+	setAvailability := func() error {
+		if e.availabilityMode == e.origAvailabilityMode {
+			return nil
+		}
+		return r.SetAvailabilityMode(ctx, gosmo.AvailabilityMode(e.availabilityMode))
+	}
+	first, second := setAvailability, setFailover
+	if e.origFailoverMode == string(gosmo.FailoverAutomatic) {
+		first, second = setFailover, setAvailability
+	}
+	if err := first(); err != nil {
+		return err
+	}
+	return second()
+}
+
+func agAnyReplicaDirty(edits []*agReplicaEdit) bool {
+	return slices.ContainsFunc(edits, (*agReplicaEdit).dirty)
 }
 
 // agFailureConditionIndex maps a level to its row, clamped to the list.
@@ -451,10 +502,7 @@ func agDatabaseRows(dbs []*gosmo.AvailabilityDatabase) [][]string {
 	summaries := summarizeAGDatabases(dbs)
 	rows := make([][]string, len(summaries))
 	for i, s := range summaries {
-		state := strings.Join(s.States, ", ")
-		if state == "" {
-			state = "(not seeded on any replica)"
-		}
+		state := cmp.Or(strings.Join(s.States, ", "), "(not seeded on any replica)")
 		if s.Suspended {
 			state += " (suspended)"
 		}

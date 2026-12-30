@@ -24,23 +24,26 @@ func loadServerObjectsChildren(l loaderCtx, node *explorerNode) ([]*explorerNode
 	), nil
 }
 
-// loadManagementChildren returns the Management folder's children: Resource
-// Governor, Extended Events, SQL Server Logs and Database Mail, in SSMS's relative
-// order. SSMS hangs a good deal more here (Policy Management, Data Collection,
+// loadManagementChildren returns the Management folder's children: Policy
+// Management, Resource Governor, Extended Events, SQL Server Logs and Database
+// Mail, in SSMS's relative order. SSMS hangs more here (Data Collection,
 // Maintenance Plans, …); this folder holds the parts goSSMS implements.
 //
 // Azure SQL Database has no server-scoped event sessions, so Extended Events is
 // under each database there instead (loadDatabaseChildren); nor anything of
-// Resource Governor's to configure, nor an msdb to keep Database Mail in, so those
-// two nodes are left out by explorerSupport.
+// Resource Governor's to configure, nor an msdb to keep Policy Management and
+// Database Mail in, so those nodes are left out by explorerSupport.
 //
-// Unlike loadServerChildren this loader reads: the Resource Governor and Database
-// Mail nodes' labels carry their state (resourceGovernorState,
-// databaseMailState), a failed read of which marks or bares the label rather than
+// Unlike loadServerChildren this loader reads: the Policy Management, Resource
+// Governor and Database Mail nodes' labels carry their state
+// (policyManagementState, resourceGovernorState, databaseMailState), a failed read of which marks or bares the label rather than
 // failing the folder.
 func loadManagementChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
 	features := explorerSupport(l.sc)
 	var out []*explorerNode
+	if features.has(oePolicyManagement) {
+		out = append(out, policyManagementNode(l))
+	}
 	if features.has(oeResourceGovernor) {
 		out = append(out, resourceGovernorNode(l))
 	}
@@ -78,6 +81,7 @@ func loadErrorLogChildren(l loaderCtx, logType gosmo.ErrorLogType, leaf NodeType
 		n := l.node(errorLogFileLabel(f), leaf, "", errorLogFileLabel(f), "")
 		n.data.LogType = logType
 		n.data.LogNumber = f.Number
+		n.data.LogStamp = logFileStamp(f)
 		return n
 	})
 }
@@ -217,7 +221,7 @@ func endpointMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, 
 func managementMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refresh controls.MenuItem) []controls.MenuItem {
 	return folderMenu(newQuery, refresh,
 		controls.MenuItem{Label: "View SQL Server Log", Action: func() {
-			a.showLogViewerFor(sc, gosmo.ErrorLogSQLServer, 0)
+			a.showLogViewerFor(sc, logFileRef{Type: gosmo.ErrorLogSQLServer})
 		}},
 	)
 }
@@ -228,7 +232,7 @@ func errorLogsMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery,
 		logType = gosmo.ErrorLogAgent
 	}
 	return folderMenu(newQuery, refresh,
-		controls.MenuItem{Label: "View Current Log", Action: func() { a.showLogViewerFor(sc, logType, 0) }},
+		controls.MenuItem{Label: "View Current Log", Action: func() { a.showLogViewerFor(sc, logFileRef{Type: logType}) }},
 		gate.Item(controls.MenuItem{Label: "Recycle", Action: func() { a.recycleLogFrom(sc, logType, node) }},
 			sc, "", gate.Sysadmin),
 	)
@@ -237,7 +241,7 @@ func errorLogsMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery,
 func errorLogMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refresh controls.MenuItem) []controls.MenuItem {
 	return []controls.MenuItem{
 		{Label: "View Log", Action: func() {
-			a.showLogViewerFor(sc, node.data.LogType, node.data.LogNumber)
+			a.showLogViewerFor(sc, node.data.logFileRef())
 		}},
 		{Divider: true},
 		newQuery,

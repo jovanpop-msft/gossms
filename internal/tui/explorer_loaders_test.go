@@ -24,7 +24,7 @@ func TestStaticLoadersPropagateDBName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadDatabaseChildren: %v", err)
 	}
-	wantLabels := []string{"Tables", "Views", "External Resources", "Programmability",
+	wantLabels := []string{"Tables", "Views", "Programmability", "External Resources",
 		"Query Store", "Service Broker", "Security", "Storage"}
 	if len(children) != len(wantLabels) {
 		t.Fatalf("got %d children, want %d", len(children), len(wantLabels))
@@ -79,6 +79,7 @@ func TestTableChildrenAreStaticFolders(t *testing.T) {
 		{"Triggers", NodeTriggers},
 		{"Indexes", NodeIndexes},
 		{"Statistics", NodeStatistics},
+		{"Used by", NodeUsedBy},
 	}
 	if len(children) != len(wantFolders) {
 		t.Fatalf("got %d children, want %d", len(children), len(wantFolders))
@@ -147,7 +148,7 @@ func TestFabricDWServerFoldersAreConnectionScoped(t *testing.T) {
 		}
 		want := []string{"Databases", "Security"}
 		if !sc.IsFabricDW() {
-			want = append(want, "Server Objects", "Replication", "Management", alwaysOnRootLabel, agentRootLabel)
+			want = append(want, "Server Objects", "Replication", alwaysOnRootLabel, "Management", ssisRootLabel, agentRootLabel)
 		}
 		if got := labelsOfNodes(children); !slices.Equal(got, want) {
 			t.Errorf("IsFabricDW = %v: root folders = %v, want %v", sc.IsFabricDW(), got, want)
@@ -164,9 +165,9 @@ func TestFabricDWTableMenuHidesUnsupportedActions(t *testing.T) {
 	a := newTestApp()
 	fabric := fabricConn(t)
 	sql := &db.ServerConn{}
-	standard := []string{"New Query", "|", "Select Top 1000 Rows", "|",
+	standard := []string{"New Query", "|", "Select Top 1000 Rows", "|", "Import Data...", "Export Data", "|",
 		"Rebuild All Indexes", "View Dependencies", "|", "Full-Text index", "|", "Refresh", "Properties..."}
-	fabricMenu := []string{"New Query", "|", "Select Top 1000 Rows", "|",
+	fabricMenu := []string{"New Query", "|", "Select Top 1000 Rows", "|", "Export Data", "|",
 		"View Dependencies", "|", "Refresh", "Properties..."}
 	for _, sc := range []*db.ServerConn{sql, fabric, sql, nil} {
 		node := &explorerNode{data: nodeData{Type: NodeTable, DBName: "AppDB", Schema: "dbo", Name: "Orders", conn: sc}}
@@ -275,18 +276,18 @@ func TestFabricDWObjectFoldersAreConnectionScoped(t *testing.T) {
 		},
 		{
 			name: "database", typ: NodeDatabase, dbName: "appdb",
-			fabric:   []string{"Tables", "Views", "External Data Sources", "Programmability", "Security"},
-			standard: []string{"Tables", "Views", "External Resources", "Programmability", "Query Store", "Service Broker", "Security", "Storage"},
+			fabric:   []string{"Tables", "Views", "Programmability", "External Data Sources", "Query Insights", "Security"},
+			standard: []string{"Tables", "Views", "Programmability", "External Resources", "Query Store", "Service Broker", "Security", "Storage"},
 		},
 		{
 			name: "table", typ: NodeTable, dbName: "appdb",
-			fabric:   []string{"Columns", "Keys", "Statistics"},
-			standard: []string{"Columns", "Keys", "Constraints", "Triggers", "Indexes", "Statistics"},
+			fabric:   []string{"Columns", "Keys", "Statistics", "Used by"},
+			standard: []string{"Columns", "Keys", "Constraints", "Triggers", "Indexes", "Statistics", "Used by"},
 		},
 		{
 			name: "view", typ: NodeView, dbName: "appdb",
-			fabric:   []string{"Columns"},
-			standard: []string{"Columns", "Triggers", "Indexes", "Statistics"},
+			fabric:   []string{"Columns", "Used by"},
+			standard: []string{"Columns", "Triggers", "Indexes", "Statistics", "Used by"},
 		},
 		{
 			name: "programmability", typ: NodeProgrammability, dbName: "appdb",
@@ -351,25 +352,27 @@ func TestFabricDWObjectFoldersAreConnectionScoped(t *testing.T) {
 	}
 }
 
-// TestStoredProceduresAndFunctionsAreLeaves pins down that these node types
-// show no tree expand arrow: they have no childLoaders entry, so an arrow
-// would expand to nothing.
-//
-// NodeView used to be here and is deliberately not any more: a view carries
-// INSTEAD OF triggers, and since the database-wide Triggers roll-up was
-// removed, its own Triggers folder is the only place they are listed.
-func TestStoredProceduresAndFunctionsAreLeaves(t *testing.T) {
+func TestStoredProceduresAndFunctionsShareUsedByFolder(t *testing.T) {
+	a := newTestApp()
+	sc := addTestConn(a, "server-one")
 	for _, nt := range []NodeType{NodeStoredProcedure, NodeFunction} {
-		if hasChildren(nt) {
-			t.Errorf("hasChildren(%v) = true, want false (leaf, no childLoaders entry)", nt)
+		if !hasChildren(nt) {
+			t.Errorf("%s has no expand arrow for Used by", nodeTypeName(nt))
 		}
-		if _, ok := childLoaders[nt]; ok {
-			t.Errorf("childLoaders has an entry for %v, but hasChildren says it's a leaf — inconsistent", nt)
+		node := &explorerNode{data: nodeData{Type: nt, DBName: "appdb", Schema: "sales", Name: "Example", conn: sc}}
+		children, err := childLoaders[nt](loaderCtx{ctx: t.Context(), sc: sc}, node)
+		if err != nil || len(children) != 1 {
+			t.Fatalf("%s folders = %v, %v", nodeTypeName(nt), labelsOfNodes(children), err)
+		}
+		child := children[0]
+		if child.label != "Used by" || child.data.Type != NodeUsedBy || child.data.DBName != "appdb" ||
+			child.data.Schema != "sales" || child.data.Name != "Example" || child.data.conn != sc {
+			t.Fatalf("Used by lost its module identity: %+v", child)
 		}
 	}
 }
 
-// A view expands to SSMS's four folders (issue #2: its Details listed only
+// A view expands to its existing four folders and Used by (issue #2: its Details listed only
 // Triggers, and its columns were nowhere), and each must carry the view's own
 // schema and name, or its loader reads the wrong object.
 func TestViewExpandsToItsFolders(t *testing.T) {
@@ -394,6 +397,7 @@ func TestViewExpandsToItsFolders(t *testing.T) {
 		{"Triggers", NodeTriggers},
 		{"Indexes", NodeIndexes},
 		{"Statistics", NodeStatistics},
+		{"Used by", NodeUsedBy},
 	}
 	if len(children) != len(want) {
 		t.Fatalf("got %d view children, want %d", len(children), len(want))

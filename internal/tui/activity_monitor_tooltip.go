@@ -19,11 +19,13 @@ func (am *ActivityMonitor) pinTooltip(mx, my int) *charts.Pin {
 	if !am.chartTab() {
 		return nil
 	}
-	if am.tab.fabricTab() && am.canvasKey.gen != am.viewGen {
-		return nil
+	if am.tab.fabricTab() {
+		if key, ok := am.canvas().RenderedKey(); !ok || key.gen != am.viewGen {
+			return nil
+		}
 	}
 	index := -1
-	p := charts.PinAt(am.hits, am.viewport(), mx, my, func(i int) string {
+	p := charts.PinAt(am.canvas().PlotHits(), am.viewport(), mx, my, func(i int) string {
 		index = i
 		return am.bucketTime(i)
 	})
@@ -32,8 +34,12 @@ func (am *ActivityMonitor) pinTooltip(mx, my int) *charts.Pin {
 		if p.Time == "" {
 			return nil
 		}
-		end, interval := am.fabric.TimeAxis(p.Plot.W)
-		am.fabric.PinTime = end.Add(-time.Duration(p.Plot.Right()-1-p.Col) * interval)
+		if am.tab == amTabFabricPools {
+			am.fabric.PinTime = am.fabric.PoolColumnTime(p.Chart, index)
+		} else {
+			end, interval := am.fabric.TimeAxis(p.Plot.W)
+			am.fabric.PinTime = end.Add(-time.Duration(p.Plot.Right()-1-p.Col) * interval)
+		}
 	}
 	am.fabricPinDetails(p)
 	return p
@@ -42,13 +48,13 @@ func (am *ActivityMonitor) pinTooltip(mx, my int) *charts.Pin {
 // refreshTooltip re-resolves the pin from its sample so the box tracks its
 // column as new samples push it left.
 //
-// Must run after the canvas render (which rebuilds am.hits) and before
-// drawTooltip, as drawDashboard does; earlier would use last frame's geometry.
+// ChartCanvas's Readout callback runs this after replacing its hits and before
+// drawTooltip; earlier would use last frame's geometry.
 //
 // The pin drops when its chart is gone, its sample is pruned, or it has aged
 // past the plot's left edge.
 func (am *ActivityMonitor) refreshTooltip() {
-	if am.tooltip != nil && !am.tooltip.Refresh(am.hits, am.viewport(), am.bucketIndex, am.bucketTime) {
+	if am.tooltip != nil && !am.tooltip.Refresh(am.canvas().PlotHits(), am.viewport(), am.bucketIndex, am.bucketTime) {
 		am.tooltip = nil
 	}
 	am.fabricPinDetails(am.tooltip)
@@ -66,6 +72,9 @@ func (am *ActivityMonitor) bucketTimes() []string {
 	}
 	if am.tab == amTabTempDB {
 		return am.tempdb.Times
+	}
+	if am.tab == amTabWaits {
+		return am.waits.Times
 	}
 	return am.history.Times
 }
@@ -93,7 +102,7 @@ func (am *ActivityMonitor) bucketTime(idx int) string {
 func (am *ActivityMonitor) bucketIndex(at string) int {
 	times := am.bucketTimes()
 	if am.tab.fabricTab() && am.tooltip != nil && at == am.tooltip.Time && !am.fabric.PinTime.IsZero() {
-		return am.fabric.PinIndex(am.tooltip, am.hits, at, times)
+		return am.fabric.PinIndex(am.tooltip, am.canvas().PlotHits(), at, times)
 	}
 	for i, ts := range slices.Backward(times) {
 		if ts == at {
@@ -106,12 +115,22 @@ func (am *ActivityMonitor) bucketIndex(at string) int {
 // drawTooltip renders the pinned readout over the canvas just blitted: the
 // column's time on the chart's time axis, then the box with one line per
 // series in its colour. c is that canvas; see charts.DrawAxisCallout.
+//
+// Pin.Draw draws nothing when the box is larger than the viewport, which would
+// leave the click looking ignored, so such a box is fitted. One that fits is
+// not: DrawFitted keeps to one side of the callout, away from the point.
 func (am *ActivityMonitor) drawTooltip(s tcell.Screen, c *core.Buffer) {
-	if am.tooltip != nil {
-		if am.tab.fabricTab() {
-			am.fabric.DrawPin(s, c, am.tooltip, am.viewport(), am.hits)
-			return
-		}
-		am.tooltip.Draw(s, c, am.viewport())
+	if am.tooltip == nil {
+		return
 	}
+	vp := am.viewport()
+	if am.tab.fabricTab() {
+		am.fabric.DrawPin(s, c, am.tooltip, vp, am.canvas().PlotHits())
+		return
+	}
+	if w, h := charts.ReadoutSize(am.tooltip.Time, am.tooltip.Rows); w > vp.View.W || h > vp.View.H {
+		am.tooltip.DrawFitted(s, c, vp)
+		return
+	}
+	am.tooltip.Draw(s, c, vp)
 }

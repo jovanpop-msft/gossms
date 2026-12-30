@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -29,6 +30,9 @@ type propPage struct {
 	title string
 	load  func(ctx context.Context) (*propsheet.Form, propApply, error)
 
+	// keepsListings certifies that writes preserve listing data and visibility.
+	keepsListings bool
+
 	// renames marks the page whose apply can rename the object every other page is
 	// addressed by (always General, in dialogs that allow a rename). Its apply is
 	// sorted last (dirtyApplyFns), so the rename is the run's final write and earlier
@@ -41,6 +45,16 @@ type propPage struct {
 	// The pointer is the boxed name commitRename updates; the header re-reads it
 	// after a save (PropDialog.headerName).
 	renames *string
+
+	// givesAway marks the page whose apply can change the object's owner, in a
+	// dialog where that ends a right the other pages' writes may rest on: an owner
+	// with nothing else is refused them once the object is another's. Sorted last
+	// like renames.
+	//
+	// Only for an object whose transfer keeps what the other pages wrote. A
+	// schema's drops every grant on it, so Schema Properties leaves General first.
+	// Both probed on 13 and 17, 2026-12-28 (docs/db-rules.md § Permission gating).
+	givesAway bool
 
 	// requires are the rights this page's *writes* need; any one is enough. When the
 	// server has denied every one, the page still loads and reads but comes up
@@ -65,6 +79,12 @@ type propPage struct {
 	// read-only. See withRequiresOn.
 	requiresSchema string
 	requiresObject string
+
+	// refusal, when set, decides in place of requires: the sentence saying why this
+	// login's writes on the page are refused, or "" when they are not. For a write
+	// whose permission depends on what the server says the object is (a role's
+	// membership: gate.ServerRoleMembersRefusal). Runs on the load goroutine.
+	refusal func(ctx context.Context) string
 }
 
 // PropDialog is the app-layer orchestrator for propsheet.PropertySheet: it owns
@@ -87,6 +107,9 @@ type PropDialog struct {
 	// Details row. A saved change stales that node's cached view (staleDetails). Nil
 	// when there is no Details pane.
 	detailNode *explorerNode
+
+	// keepsListings is scoped to one apply completion, including partial writes.
+	keepsListings bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -205,10 +228,7 @@ func (d *PropDialog) showWith(sc *db.ServerConn, database, title, headerLeft, he
 	d.pages = pages()
 	d.applyFn = make(map[int]propApply, len(d.pages))
 
-	titles := make([]string, len(d.pages))
-	for i, p := range d.pages {
-		titles[i] = p.title
-	}
+	titles := slicex.Map(d.pages, func(p propPage) string { return p.title })
 	d.SetTitle(title)
 	d.SetHeader(headerLeft, headerRight)
 	d.trackHeaderName(headerLeft, headerRight)
@@ -409,34 +429,52 @@ func goPageActionOnce(app *App, what string, inFlight *bool, sessionCtx context.
 // busyText in statusRow while in flight and fn's returned text or "Error: ..." on
 // completion. afterWrite invalidates captured object metadata after a real
 // successful or uncertain cancelled write, even if the showing ended.
+//
+// fn must not read the page's rows, grids or pending edits: those are the UI
+// goroutine's. An action on what the page shows is asyncStatusButtonFor.
 func (d *PropDialog) asyncStatusButton(label string, statusRow *propsheet.StaticRow, busyText string, fn func(ctx context.Context) (string, error), afterWrite ...func()) *widgets.Button {
+	return d.asyncStatusButtonFor(label, statusRow, busyText, func() (statusActionFunc, error) { return fn, nil }, afterWrite...)
+}
+
+// statusActionFunc is the background half of an asyncStatusButton.
+type statusActionFunc = func(ctx context.Context) (string, error)
+
+// asyncStatusButtonFor is asyncStatusButton for an action on what the page shows:
+// prepare runs on the UI goroutine at each accepted press, reads the selection,
+// and returns the work holding only what it captured. Its error is shown as the
+// action's own, and nothing is run.
+func (d *PropDialog) asyncStatusButtonFor(label string, statusRow *propsheet.StaticRow, busyText string, prepare func() (statusActionFunc, error), afterWrite ...func()) *widgets.Button {
 	var inFlight bool
-	return widgets.NewButton(label, func() {
-		if inFlight {
-			return // statusRow already reads busyText, so this isn't a silent no-op.
-		}
-		statusRow.SetValue(busyText)
-		var result string
-		var mayHaveWritten bool
-		goPageActionOnce(d.app, "a properties page action", &inFlight, d.ctx, func() context.Context { return d.ctx }, func(ctx context.Context) error {
-			r, err := fn(ctx)
-			result = r
-			mayHaveWritten = !gosmo.Scripting(ctx) && (err == nil || ctx.Err() != nil)
-			return err
-		}, func(err error) {
+	var action *propsheet.StatusAction
+	action = propsheet.NewStatusAction(propsheet.StatusActionSpec{
+		Label: label, Status: statusRow, BusyText: busyText,
+		Busy: func() bool { return inFlight },
+		Run: func() bool {
+			fn, err := prepare()
 			if err != nil {
-				statusRow.SetValue("Error: " + err.Error())
-				return
+				action.Complete("", err)
+				return true // handled: false would clear the error
 			}
-			statusRow.SetValue(result)
-		}, func() {
-			if mayHaveWritten {
-				for _, done := range afterWrite {
-					done()
+			var result string
+			var mayHaveWritten bool
+			goPageActionOnce(d.app, "a properties page action", &inFlight, d.ctx, func() context.Context { return d.ctx }, func(ctx context.Context) error {
+				r, err := fn(ctx)
+				result = r
+				mayHaveWritten = !gosmo.Scripting(ctx) && (err == nil || ctx.Err() != nil)
+				return err
+			}, func(err error) {
+				action.Complete(result, err)
+			}, func() {
+				if mayHaveWritten {
+					for _, done := range afterWrite {
+						done()
+					}
 				}
-			}
-		})
+			})
+			return inFlight
+		},
 	})
+	return action.Button
 }
 
 // onConfirmDiscard prompts before Refresh discards a dirty page's edits, via the
@@ -455,7 +493,16 @@ const readOnlyBannerPrefix = "Read-only: this login cannot change these settings
 // has not seen. Same Allows rule as elsewhere: read-only only when the server
 // denied every right that would permit the write.
 func pageReadOnlyReason(ctx context.Context, sc *db.ServerConn, p propPage) string {
-	if len(p.requires) == 0 || sc == nil {
+	if sc == nil {
+		return ""
+	}
+	if p.refusal != nil {
+		if why := p.refusal(ctx); why != "" {
+			return readOnlyBannerPrefix + why
+		}
+		return ""
+	}
+	if len(p.requires) == 0 {
 		return ""
 	}
 	// The probing form of DatabaseCapabilities, which the menu gates may not use;

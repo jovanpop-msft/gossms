@@ -3,7 +3,7 @@ package tui
 import (
 	"context"
 	"database/sql/driver"
-	"github.com/radix29/tuikit/dialogs"
+	"github.com/radix29/tuikit/tuikittest"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +43,7 @@ func screenRow(s tcell.Screen, y, x0, x1 int) string {
 }
 
 // Each Recovery Options entry maps to its own state, pinned by the label drawn
-// on screen: a round trip through recoveryStates alone would agree with two
+// on screen: a round trip through the offered values alone would agree with two
 // swapped entries.
 func TestRecoveryOptionsMapByLabel(t *testing.T) {
 	d, s := restoreDialogOnScreen(t)
@@ -52,15 +52,15 @@ func TestRecoveryOptionsMapByLabel(t *testing.T) {
 		"WITH NORECOVERY": gosmo.RestoreWithNoRecovery,
 		"WITH STANDBY":    gosmo.RestoreWithStandBy,
 	}
-	if n := d.rbRecovery.Height() - 1; n != len(recoveryStates) || n != len(want) {
-		t.Fatalf("radio has %d options, recoveryStates %d, want %d", n, len(recoveryStates), len(want))
+	if n := d.rbRecovery.Height() - 1; n != len(want) {
+		t.Fatalf("radio has %d options, want %d", n, len(want))
 	}
 	d.Draw(s)
 	r := d.Rect()
-	firstOption := d.fStopAt.Bounds().Y - 5 // the label, three options, a blank, the standby row
-	for i := range recoveryStates {
+	firstOption := d.rbRecovery.Bounds().Y + 1
+	for i := range len(want) {
 		// The option's own text, before the checkbox column beside it.
-		row := screenRow(s, firstOption+i, r.X, d.InnerRect().X+1+restoreOptionsColX)
+		row := screenRow(s, firstOption+i, r.X, d.cbReplace.Bounds().X)
 		label := strings.TrimSpace(row[strings.Index(row, ")")+1:])
 		label = strings.TrimSuffix(label, "│")
 		label = strings.TrimSpace(label)
@@ -79,6 +79,66 @@ func TestRecoveryOptionsMapByLabel(t *testing.T) {
 		if (req.standbyFile != "") != (w == gosmo.RestoreWithStandBy) {
 			t.Errorf("%s: standby file = %q", label, req.standbyFile)
 		}
+	}
+}
+
+func TestRestoreRadioBindingsUseOfferedValuesAcrossReordering(t *testing.T) {
+	d, s := restoreDialogOnScreen(t)
+	d.histLoaded = true
+	d.fFile.SetValue(`E:\typed\full.bak`)
+	backup := &gosmo.BackupInfo{DeviceName: `E:\history\full.bak`, Position: 3}
+	d.historyChoice.SetValues([]*gosmo.BackupInfo{backup})
+	d.sourceChoice.SetValues([]bool{true, false})
+	d.sourceChoice.Select(false)
+	d.Draw(s)
+	if d.fromHistory() || d.deviceForRestore() != `E:\typed\full.bak` {
+		t.Fatal("file source was inferred from its position instead of its offered value")
+	}
+	d.FocusField(d.rbSource)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyUp, "", 0))
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	if !d.fromHistory() || d.deviceForRestore() != backup.DeviceName || d.sourceForRestore().setNumber != 3 {
+		t.Fatal("actual source navigation did not select the offered history device/set")
+	}
+
+	d.recoveryChoice.SetValues([]gosmo.RestoreRecovery{
+		gosmo.RestoreWithStandBy, gosmo.RestoreWithRecovery, gosmo.RestoreWithNoRecovery,
+	})
+	d.recoveryChoice.Select(gosmo.RestoreWithRecovery)
+	d.fStandby.SetValue(` E:\undo\copy.bak `)
+	d.Draw(s)
+	d.FocusField(d.rbRecovery)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyUp, "", 0))
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	d.Draw(s)
+	if !strings.Contains(screenRow(s, d.rbRecovery.Bounds().Y+1, d.Rect().X, d.cbReplace.Bounds().X), "(o) WITH STANDBY") ||
+		!d.Form.FocusField(d.fStandby) {
+		t.Fatal("reordered standby did not render or expose its actual conditional child")
+	}
+	d.relocationChoice.SetValues([]gosmo.RelocationMode{
+		gosmo.RelocateToFolders, gosmo.RelocateIfRenamed, gosmo.RelocateNone,
+	})
+	d.fDataDir.SetValue(` F:\Data `)
+	d.fLogDir.SetValue(` G:\Log `)
+	d.syncRelocState()
+	req := d.restoreRequest(d.sourceForRestore(), "AppDB_Copy")
+	if req.recovery != gosmo.RestoreWithStandBy || req.standbyFile != `E:\undo\copy.bak` ||
+		req.reloc.Mode != gosmo.RelocateToFolders || req.reloc.DataDir != `F:\Data` ||
+		req.reloc.LogDir != `G:\Log` || !d.fDataDir.Enabled() || !d.fLogDir.Enabled() {
+		t.Fatalf("reordered recovery/relocation corrupted the request or gates: %+v", req)
+	}
+	d.FocusField(d.rbRecovery)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	if d.Form.FocusField(d.fStandby) ||
+		d.restoreRequest(d.sourceForRestore(), "AppDB_Copy").standbyFile != "" {
+		t.Fatal("leaving offered standby kept a hidden field or stale undo-file snapshot")
+	}
+	d.FocusField(d.rbSource)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	if d.fromHistory() || d.deviceForRestore() != `E:\typed\full.bak` {
+		t.Fatal("returning to offered file source retained history")
 	}
 }
 
@@ -129,7 +189,7 @@ func TestBuildRestoreOptionsStandbyToAPointInTime(t *testing.T) {
 	full := &gosmo.BackupInfo{DeviceName: `E:\b\app.bak`, Position: 1, SetType: gosmo.BackupSetDatabase}
 	log := &gosmo.BackupInfo{DeviceName: `E:\b\app.bak`, Position: 2, SetType: gosmo.BackupSetLog}
 	pickHistory(d, []*gosmo.BackupInfo{full, log}, 1)
-	d.rbRecovery.SetSelected(recoverStandby)
+	d.recoveryChoice.Select(gosmo.RestoreWithStandBy)
 	d.fStandby.SetValue(` E:\b\ROLLBACK_UNDO_AppDB.BAK `)
 	d.fStopAt.SetValue("2026-09-24 09:45:30.5")
 	if !d.checkRecoveryFields() {
@@ -174,7 +234,7 @@ func TestRestoreRefusesAPointInTimeOnAFullSet(t *testing.T) {
 	d := restoreFormWithOptions()
 	d.sc = sc
 	d.fFile.SetValue(`E:\b\app.bak`)
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 	d.fStopAt.SetValue("2026-09-24 09:45:30")
 
 	_, err := buildRestoreOptions(context.Background(), sc.Server, d.restoreRequest(d.sourceForRestore(), "AppDB_Copy"))
@@ -198,7 +258,7 @@ func TestRestoreRefusesAPointInTimeOnAFullSet(t *testing.T) {
 func TestCheckRecoveryFieldsRefusesOnTheForm(t *testing.T) {
 	d, _ := restoreDialogOnScreen(t)
 
-	d.rbRecovery.SetSelected(recoverStandby)
+	d.recoveryChoice.Select(gosmo.RestoreWithStandBy)
 	d.syncSourceState()
 	d.fStandby.SetValue("  ")
 	d.mode = restoreModeInspect
@@ -208,7 +268,7 @@ func TestCheckRecoveryFieldsRefusesOnTheForm(t *testing.T) {
 	if d.mode != restoreModeForm || !d.statusErr || !strings.Contains(d.status, "standby file") {
 		t.Errorf("mode %d, status %q (err %v), want the form showing the refusal", d.mode, d.status, d.statusErr)
 	}
-	if d.focusable[d.focusIdx] != d.fStandby {
+	if d.Form.FocusedField() != d.fStandby || !d.fStandby.Focused() {
 		t.Error("the standby file field is not focused")
 	}
 
@@ -217,8 +277,8 @@ func TestCheckRecoveryFieldsRefusesOnTheForm(t *testing.T) {
 	if d.checkRecoveryFields() {
 		t.Fatal("an unparsable point in time passed")
 	}
-	if !strings.HasPrefix(d.status, "Point in time:") || d.focusable[d.focusIdx] != d.fStopAt {
-		t.Errorf("status %q, focused %T, want the point-in-time refusal on its field", d.status, d.focusable[d.focusIdx])
+	if !strings.HasPrefix(d.status, "Point in time:") || d.Form.FocusedField() != d.fStopAt {
+		t.Errorf("status %q, focused %T, want the point-in-time refusal on its field", d.status, d.Form.FocusedField())
 	}
 
 	d.fStopAt.SetValue("")
@@ -231,26 +291,30 @@ func TestCheckRecoveryFieldsRefusesOnTheForm(t *testing.T) {
 // STANDBY is picked; a hidden field left in the ring takes invisible keys.
 func TestStandbyFieldFollowsTheRecoveryOption(t *testing.T) {
 	d, _ := restoreDialogOnScreen(t)
-	inRing := func() bool { return dialogs.IndexOfFocusable(d.focusable, d.fStandby) >= 0 }
-
-	if inRing() {
+	if d.Form.FocusField(d.fStandby) {
 		t.Fatal("the standby file is in the ring under WITH RECOVERY")
 	}
-	if dialogs.IndexOfFocusable(d.focusable, d.fStopAt) < 0 {
+	if !d.Form.FocusField(d.fStopAt) {
 		t.Fatal("the point in time is not in the ring")
 	}
-	d.focusTo(d.rbRecovery)
-	for range recoverStandby {
+	d.FocusField(d.rbRecovery)
+	for range 2 {
 		d.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
 	}
-	if d.rbRecovery.Selected() != recoverStandby || !inRing() {
-		t.Fatalf("after arrowing to WITH STANDBY: selected %d, in ring %v", d.rbRecovery.Selected(), inRing())
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	if d.selectedRecovery() != gosmo.RestoreWithStandBy {
+		t.Fatalf("after arrowing to WITH STANDBY: selected %q", d.selectedRecovery())
 	}
-	if d.focusable[d.focusIdx] != d.rbRecovery {
+	if d.Form.FocusedField() != d.rbRecovery {
 		t.Error("focus left the recovery options when the ring grew")
 	}
+	if !d.Form.FocusField(d.fStandby) {
+		t.Fatal("the standby field was not available under WITH STANDBY")
+	}
+	d.FocusField(d.rbRecovery)
 	d.HandleKey(tcell.NewEventKey(tcell.KeyUp, "", tcell.ModNone))
-	if inRing() {
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	if d.Form.FocusField(d.fStandby) {
 		t.Error("the standby file stayed in the ring after leaving WITH STANDBY")
 	}
 }
@@ -260,7 +324,7 @@ func TestStandbyFieldFollowsTheRecoveryOption(t *testing.T) {
 // checkbox column clears the recovery options beside it.
 func TestRestoreRecoveryRowsFitTheForm(t *testing.T) {
 	d, s := restoreDialogOnScreen(t)
-	d.rbRecovery.SetSelected(recoverStandby)
+	d.recoveryChoice.Select(gosmo.RestoreWithStandBy)
 	d.syncSourceState()
 	d.Draw(s)
 
@@ -284,7 +348,7 @@ func TestRestoreRecoveryRowsFitTheForm(t *testing.T) {
 	if got := rowText(d.fStopAt.Bounds().Y); !strings.Contains(got, stopAtHint) {
 		t.Errorf("point-in-time row lacks its hint: %q", got)
 	}
-	if got := rowText(d.fStopAt.Bounds().Y - 5); !strings.Contains(got, "WITH RECOVERY") || !strings.Contains(got, "Replace existing") {
+	if got := rowText(d.rbRecovery.Bounds().Y + 1); !strings.Contains(got, "WITH RECOVERY") || !strings.Contains(got, "Replace existing") {
 		t.Errorf("RECOVERY row does not hold the Replace checkbox beside it: %q", got)
 	}
 }

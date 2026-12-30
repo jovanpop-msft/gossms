@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
@@ -83,10 +84,7 @@ func (d *NewAsymmetricKeyDialog) buildPages(pf *nasymPrefetch) {
 	dbName := d.dbName
 
 	nameField := propsheet.Text("Key name", "", 30)
-	algNames := make([]string, len(asymKeyAlgorithms))
-	for i, a := range asymKeyAlgorithms {
-		algNames[i] = string(a)
-	}
+	algNames := slicex.Map(asymKeyAlgorithms, func(a gosmo.AsymmetricKeyAlgorithm) string { return string(a) })
 	algRow := propsheet.Radio("Algorithm", algNames, 0)
 	protection := newKeyProtectionFields(dbName, pf.hasMasterKey)
 

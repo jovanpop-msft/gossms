@@ -256,11 +256,38 @@ func TestLoadMissingFileReturnsEmptyConfig(t *testing.T) {
 	if len(cfg.Connections) != 0 {
 		t.Errorf("len(Connections) = %d, want 0", len(cfg.Connections))
 	}
+	if cfg.Theme != ThemeClassic {
+		t.Errorf("Theme = %s, want Classic", ColorThemeName(cfg.Theme))
+	}
 	if cfg.MaxCellLength != DefaultMaxCellLength {
 		t.Errorf("MaxCellLength = %d, want default %d", cfg.MaxCellLength, DefaultMaxCellLength)
 	}
 	if cfg.MaxTextColumnLength != DefaultMaxTextColumnLength {
 		t.Errorf("MaxTextColumnLength = %d, want default %d", cfg.MaxTextColumnLength, DefaultMaxTextColumnLength)
+	}
+}
+
+func TestLoadThemeFromExistingConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+		want ColorTheme
+	}{
+		{"missing", `{}`, ThemeClassic},
+		{"dark", `{"theme":0}`, ThemeDark},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(scratchConfigDir(t), "config.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := Load().Theme; got != tc.want {
+				t.Errorf("Theme = %s, want %s", ColorThemeName(got), ColorThemeName(tc.want))
+			}
+		})
 	}
 }
 
@@ -504,6 +531,9 @@ func TestSaveCarriesUnnamedFields(t *testing.T) {
 		MaxCellLength:        123,
 		MaxTextColumnLength:  512,
 		IntelliSenseDisabled: true,
+		MarkUnknownTables:    true,
+		ConfirmDestructive:   true,
+		BuiltInFileDialog:    true,
 		IndentWidth:          2,
 		SQLFormatStyle:       "lowercase",
 	}
@@ -512,8 +542,30 @@ func TestSaveCarriesUnnamedFields(t *testing.T) {
 	}
 	got := Load()
 	if got.IconStyle != IconStylePortable || got.Theme != ThemeLight || got.MaxCellLength != 123 || got.MaxTextColumnLength != 512 ||
-		!got.IntelliSenseDisabled || got.IndentWidth != 2 || got.SQLFormatStyle != "lowercase" {
+		!got.IntelliSenseDisabled || !got.MarkUnknownTables || !got.ConfirmDestructive || !got.BuiltInFileDialog || got.IndentWidth != 2 || got.SQLFormatStyle != "lowercase" {
 		t.Errorf("round-tripped config = %+v, want every field preserved", got)
+	}
+}
+
+// Classic is persisted as 4, after the themes that predate it.
+func TestThemeClassicRoundTrip(t *testing.T) {
+	scratchConfigDir(t)
+	if err := (&Config{Theme: ThemeClassic}).Save(); err != nil {
+		t.Fatalf("Save() = %v", err)
+	}
+	if got := Load().Theme; got != ThemeClassic || int(got) != 4 || ColorThemeName(got) != "Classic" {
+		t.Errorf("Theme after round trip = %d (%s), want 4 (Classic)", got, ColorThemeName(got))
+	}
+}
+
+// Norton is persisted as 5, after Classic.
+func TestThemeNortonRoundTrip(t *testing.T) {
+	scratchConfigDir(t)
+	if err := (&Config{Theme: ThemeNorton}).Save(); err != nil {
+		t.Fatalf("Save() = %v", err)
+	}
+	if got := Load().Theme; got != ThemeNorton || int(got) != 5 || ColorThemeName(got) != "Norton" {
+		t.Errorf("Theme after round trip = %d (%s), want 5 (Norton)", got, ColorThemeName(got))
 	}
 }
 
@@ -568,6 +620,149 @@ func TestLoadCorruptFileKeepsACopy(t *testing.T) {
 	if got := corruptCopies(t, filepath.Join(cfgDir, "config.json")); len(got) != 1 || got[0] != string(raw) {
 		t.Errorf(".corrupt copies = %q, want one holding the original bytes %q", got, raw)
 	}
+}
+
+// wronglyTypedConfig has two connections and a setting of the wrong type, as a
+// hand edit or another build might write it.
+const wronglyTypedConfig = `{"connections":[` +
+	`{"name":"a","server":"srv-a","port":1433},` +
+	`{"name":"b","server":"srv-b","port":1434}],` +
+	`"max_cell_length":"40","indent_width":2}`
+
+// One wrongly typed setting must not discard the rest of the file: it once hid
+// every saved connection, and the next Save wrote the file back without them.
+func TestLoadWronglyTypedSettingKeepsConnections(t *testing.T) {
+	cfgDir := scratchConfigDir(t)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(path, []byte(wronglyTypedConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Load()
+
+	if got := connectionNames(cfg); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("connections = %q, want [a b]", got)
+	}
+	if cfg.MaxCellLength != DefaultMaxCellLength {
+		t.Errorf("MaxCellLength = %d, want the default %d", cfg.MaxCellLength, DefaultMaxCellLength)
+	}
+	if cfg.IndentWidth != 2 {
+		t.Errorf("IndentWidth = %d, want 2 (decoded after the bad value)", cfg.IndentWidth)
+	}
+	if got := corruptCopies(t, path); len(got) != 1 || got[0] != wronglyTypedConfig {
+		t.Errorf(".corrupt copies = %q, want one holding the original bytes", got)
+	}
+
+	// Save keeps both connections and rewrites the bad value as a valid one.
+	cfg.AddOrUpdate(Connection{Name: "c", Server: "srv-c"})
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := Load()
+	if got, want := connectionNames(reloaded), []string{"a", "b", ConnectionName("srv-c", 0, "", "")}; !slices.Equal(got, want) {
+		t.Errorf("after Save, connections = %q, want %q", got, want)
+	}
+	if reloaded.MaxCellLength != DefaultMaxCellLength || reloaded.IndentWidth != 2 {
+		t.Errorf("after Save, MaxCellLength, IndentWidth = %d, %d; want %d, 2",
+			reloaded.MaxCellLength, reloaded.IndentWidth, DefaultMaxCellLength)
+	}
+}
+
+// A wrongly typed field inside one connection costs that field only: the entry
+// keeps its other fields, and the connections after it still load.
+func TestLoadWronglyTypedConnectionFieldKeepsTheRest(t *testing.T) {
+	cfgDir := scratchConfigDir(t)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"connections":[` +
+		`{"name":"a","server":"srv-a","port":"1433","encrypt":true},` +
+		`{"name":"b","server":"srv-b","port":1434}],"indent_width":2}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, load := range []func() *Config{Load, func() *Config {
+		c, err := LoadReadOnly()
+		if err != nil {
+			t.Fatalf("LoadReadOnly: %v, want the wrongly typed field tolerated", err)
+		}
+		return c
+	}} {
+		cfg := load()
+		if got := connectionNames(cfg); !slices.Equal(got, []string{"a", "b"}) {
+			t.Fatalf("connections = %q, want [a b]", got)
+		}
+		a, b := cfg.Connections[0], cfg.Connections[1]
+		if a.Server != "srv-a" || a.Port != 0 || a.Encrypt != EncryptMandatory {
+			t.Errorf("a = server %q, port %d, encrypt %q; want srv-a, 0, %q",
+				a.Server, a.Port, a.Encrypt, EncryptMandatory)
+		}
+		if b.Server != "srv-b" || b.Port != 1434 {
+			t.Errorf("b = server %q, port %d; want srv-b, 1434", b.Server, b.Port)
+		}
+		if cfg.IndentWidth != 2 {
+			t.Errorf("IndentWidth = %d, want 2", cfg.IndentWidth)
+		}
+	}
+}
+
+// LoadReadOnly reads past a wrongly typed setting as Load does, rather than
+// failing every command that needs a profile.
+func TestLoadReadOnlyWronglyTypedSettingKeepsConnections(t *testing.T) {
+	cfgDir := scratchConfigDir(t)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(path, []byte(wronglyTypedConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadReadOnly()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := connectionNames(cfg); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("connections = %q, want [a b]", got)
+	}
+	if got := corruptCopies(t, path); len(got) != 0 {
+		t.Errorf("LoadReadOnly kept %d .corrupt copies, want none (it writes nothing)", len(got))
+	}
+}
+
+// A syntax error still starts empty; the original bytes survive in .corrupt.
+func TestLoadSyntaxErrorStillStartsEmpty(t *testing.T) {
+	cfgDir := scratchConfigDir(t)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfgDir, "config.json")
+	raw := `{"connections":[{"name":"a","server":"srv-a"}],"max_cell_length":40,}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Load()
+	if len(cfg.Connections) != 0 || cfg.MaxCellLength != DefaultMaxCellLength {
+		t.Errorf("connections = %q, MaxCellLength = %d; want none, %d",
+			connectionNames(cfg), cfg.MaxCellLength, DefaultMaxCellLength)
+	}
+	if got := corruptCopies(t, path); len(got) != 1 || got[0] != raw {
+		t.Errorf(".corrupt copies = %q, want one holding the original bytes", got)
+	}
+	if _, err := LoadReadOnly(); err == nil {
+		t.Error("LoadReadOnly on a syntax error: nil error, want one")
+	}
+}
+
+func connectionNames(cfg *Config) []string {
+	var names []string
+	for _, c := range cfg.Connections {
+		names = append(names, c.Name)
+	}
+	return names
 }
 
 // corruptCopies returns the contents of each recovery copy of path
@@ -853,7 +1048,7 @@ func TestReenteredPasswordReplacesAnUnopenableOne(t *testing.T) {
 	}
 }
 
-// A key file that can't be used doesn't block the save (T68): settings and
+// A key file that can't be used doesn't block the save: settings and
 // connections are written, every stored ciphertext goes back as it was, and
 // only the passwords that would need the key are left out, named in the error.
 func TestABadKeyFileStillSavesEverythingButNewPasswords(t *testing.T) {
@@ -1118,97 +1313,6 @@ func TestOpenLogFileRotatesOnlyPastTheLimit(t *testing.T) {
 	}
 }
 
-// A log (and its .1) created 0644 by an older build comes back owner-only:
-// OpenFile's 0600 applies only when it creates the file. The result is capped
-// at 0600, never widened to it.
-func TestOpenLogFileNarrowsAnOlderWorldReadableLog(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows has no group/other permission bits")
-	}
-	scratchConfigDir(t)
-	path, err := LogFilePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{path, path + ".1"} {
-		if err := os.WriteFile(p, []byte("old\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, 0o644); err != nil { // past the umask
-			t.Fatal(err)
-		}
-	}
-	f, err := OpenLogFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	for _, p := range []string{path, path + ".1"} {
-		fi, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fi.Mode().Perm() != 0o600 {
-			t.Errorf("%s mode = %v, want 0600", filepath.Base(p), fi.Mode().Perm())
-		}
-	}
-
-	if err := os.Chmod(path, 0o204); err != nil {
-		t.Fatal(err)
-	}
-	f, err = OpenLogFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o200 {
-		t.Errorf("a 0204 log became %v, want 0200 (capped, not widened)", fi.Mode().Perm())
-	}
-}
-
-// A rotation that fails (here: .1 is a non-empty directory, which no rename
-// replaces) still opens the log for appending, but records why in the log
-// itself rather than growing past MaxLogSize silently. The directory is left
-// alone, not narrowed to 0600.
-func TestOpenLogFileRecordsAFailedRotation(t *testing.T) {
-	scratchConfigDir(t)
-	path, err := LogFilePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(path+".1", "keep"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path+".1", 0o755); err != nil { // past the umask
-		t.Fatal(err)
-	}
-	big := strings.Repeat("x", MaxLogSize+1)
-	if err := os.WriteFile(path, []byte(big), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f, err := OpenLogFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(b)
-	if !strings.HasPrefix(got, big) {
-		t.Fatalf("the unrotated log lost its contents (%d bytes)", len(got))
-	}
-	if tail := got[len(big):]; !strings.Contains(tail, "log: rotating a") {
-		t.Errorf("no warning recorded for the failed rotation; appended %q", tail)
-	}
-	if runtime.GOOS != "windows" {
-		if fi, err := os.Stat(path + ".1"); err != nil || fi.Mode().Perm() != 0o755 {
-			t.Errorf("the .1 directory was touched: %v, %v", fi.Mode(), err)
-		}
-	}
-}
-
 // Remember Password gates whether a password reaches config.json at all.
 // Unchecked, the entry is still saved — it is what the Connect dialog's
 // History pane lists — but with no password and, crucially, no ciphertext
@@ -1320,7 +1424,7 @@ func TestAddOrUpdateReplacesEveryLegacyDuplicate(t *testing.T) {
 	}
 }
 
-// T58: the UI goroutine snapshots with BeginSave and adopts with EndSave while
+// The UI goroutine snapshots with BeginSave and adopts with EndSave while
 // Run writes the file elsewhere. A connection added and a setting changed in
 // between must stay in memory and reach the file on the next save — neither
 // adopted as written, nor overwritten by the adoption.
@@ -1382,5 +1486,44 @@ func TestEndSaveOfAFailedJobKeepsTheChangesPending(t *testing.T) {
 	}
 	if got := Load().Connections; len(got) != 1 || got[0].Server != "a" {
 		t.Errorf("on disk after the retry: %+v", got)
+	}
+}
+
+// Each theme has its own tree style: the mc themes and Norton default to
+// lines, the rest to [+]; a default is stored as no entry, and a saved one
+// survives JSON.
+func TestTreeStylePerTheme(t *testing.T) {
+	c := new(Config)
+	for _, th := range AllColorThemes() {
+		want := TreeStylePlus
+		if th == ThemeMC || th == ThemeMCRetro || th == ThemeNorton {
+			want = TreeStyleLines
+		}
+		if got := c.TreeStyleFor(th); got != want {
+			t.Errorf("default for %v = %v, want %v", ColorThemeName(th), got, want)
+		}
+	}
+	c.SetTreeStyle(ThemeDark, TreeStyleLines)
+	c.SetTreeStyle(ThemeMC, TreeStylePlus)
+	c.SetTreeStyle(ThemeLight, TreeStylePlus) // its default: no entry
+	if len(c.TreeStyles) != 2 {
+		t.Fatalf("TreeStyles = %v, want only Dark and mc", c.TreeStyles)
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TreeStyleFor(ThemeDark) != TreeStyleLines || got.TreeStyleFor(ThemeMC) != TreeStylePlus ||
+		got.TreeStyleFor(ThemeLight) != TreeStylePlus || got.TreeStyleFor(ThemeMCRetro) != TreeStyleLines {
+		t.Errorf("after round trip %s: %v", data, got.TreeStyles)
+	}
+	c.SetTreeStyle(ThemeDark, TreeStylePlus)
+	c.SetTreeStyle(ThemeMC, TreeStyleLines)
+	if c.TreeStyles != nil {
+		t.Errorf("all defaults again, TreeStyles = %v, want nil", c.TreeStyles)
 	}
 }

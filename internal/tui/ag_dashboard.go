@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 )
@@ -62,29 +64,16 @@ type AGDashboard struct {
 	// databases or replicas.
 	topGrid    *controls.DataGrid
 	bottomGrid *controls.DataGrid
-	// topRect/bottomRect are the grids' bounds, for mouse routing (DataGrid has
-	// no bounds accessor).
-	topRect    core.Rect
-	bottomRect core.Rect
-	// topRows/bottomRows back the grids. Same-shape refreshes rewrite them in
-	// place instead of SetData, which resets scroll and selection every poll.
+	// topRows/bottomRows back the grids. A refresh that finds the same rows
+	// rewrites them in place (setRows), keeping scroll and selection.
 	topRows    [][]string
 	bottomRows [][]string
 
-	// focusBottom picks the keyboard's grid; Tab flips it.
-	focusBottom bool
+	regions *containers.ReportRegions[bool]
 
-	// dragZone is the grid that claimed the current gesture's press: motion and
-	// the held button go to it until release, wherever the pointer drifts (the
-	// mouseDragging idiom; Activity Monitor's dragZone). Positional routing left
-	// the top grid latched in column-resize mode when the release landed over
-	// the bottom one.
-	dragZone core.Gesture[agDragZone]
-
-	// deferred holds a reading that arrived while a grid's cell menu or value
-	// popup was open: applying it would rebuild the grid under the overlay and
-	// close it (ui-rules: a timer-driven refresh skips while one is open).
-	// Installed once the overlay closes.
+	// deferred holds a reading that arrived during a grid gesture or overlay:
+	// rebuilding would cancel its owner and turn held motion into a fresh press,
+	// or close the overlay. Installed once both input owners have finished.
 	deferred *agReading
 
 	// snap is the last reading, err the last refresh failure. A failed refresh
@@ -135,14 +124,6 @@ type agReading struct {
 	err  error
 }
 
-// agDragZone names the grid owning the current mouse gesture.
-type agDragZone int
-
-const (
-	agZoneTop agDragZone = iota
-	agZoneBottom
-)
-
 // ok reports whether the snapshot holds a reading.
 func (s agSnapshot) ok() bool { return s.group != nil || s.allGroup }
 
@@ -156,10 +137,13 @@ func NewAGDashboard(app *App, conn *db.ServerConn, agName string) *AGDashboard {
 		rateCh:     make(chan struct{}, 1),
 	}
 	d.rateIdx.Store(agDashboardDefaultRate)
-	d.topGrid.SetData(d.topColumns(), nil)
+	d.topGrid.SetFrameEdges(true, true) // flush in the panel frame: docs/ui-rules.md § Panels
+	d.bottomGrid.SetFrameEdges(true, true)
+	d.topGrid.SetView(agGridData(d.topColumns(), nil, agTopKeyCols))
 	d.topGrid.SetStatus("Loading...")
-	d.bottomGrid.SetData(d.bottomColumns(), nil)
+	d.bottomGrid.SetView(agGridData(d.bottomColumns(), nil, agBottomKeyCols))
 	d.bottomGrid.SetStatus("Loading...")
+	d.initRegions()
 
 	ctx, cancel := context.WithCancel(conn.Server.Context())
 	d.cancel = cancel
@@ -171,6 +155,9 @@ func NewAGDashboard(app *App, conn *db.ServerConn, agName string) *AGDashboard {
 
 // refreshPanicked replaces the placeholders after a refresh-loop panic.
 func (d *AGDashboard) refreshPanicked() {
+	if !d.app.panelHosted(d) {
+		return
+	}
 	const msg = "Refresh stopped unexpectedly — see the log for details."
 	d.topGrid.SetStatus(msg)
 	d.bottomGrid.SetStatus(msg)
@@ -183,7 +170,54 @@ func (d *AGDashboard) Title() string {
 	return "Dashboard: " + d.agName
 }
 
-func (d *AGDashboard) SetActive(v bool) { d.active = v }
+func (d *AGDashboard) SetActive(v bool) {
+	d.initRegions()
+	d.active = v
+	d.regions.Focus(v)
+}
+
+func (d *AGDashboard) FocusedClipboardTarget() core.ClipboardTarget {
+	d.initRegions()
+	return d.regions.FocusedClipboardTarget()
+}
+
+func (d *AGDashboard) initRegions() {
+	if d.regions != nil {
+		return
+	}
+	top := &containers.ReportNode{Child: d.topGrid, Compact: true, TitleMinRows: agGridChrome + 2,
+		Title: func() string {
+			if d.allGroups() {
+				return "Availability groups"
+			}
+			return "Availability replicas"
+		}}
+	bottom := &containers.ReportNode{Child: d.bottomGrid, Title: func() string {
+		if d.allGroups() {
+			return "Availability replicas"
+		}
+		return "Availability databases"
+	}}
+	d.regions = containers.NewReportRegions(&containers.ReportNode{Rows: agDashHeaderRows,
+		First: &containers.ReportNode{Paint: func(s tcell.Screen, _ core.Rect) { d.drawHeader(s) }},
+		Second: &containers.ReportNode{Rows: 1, FromEnd: true,
+			First: &containers.ReportNode{First: top, Second: bottom,
+				Measure: func(int) int { return max(len(d.topRows)+agGridChrome, agGridChrome+1) + 1 },
+				MinRows: agGridChrome + 2, MaxShare: 0.5},
+			Second: &containers.ReportNode{Paint: d.drawHint}},
+	}, containers.ReportStop[bool]{Node: top, Available: agGridHasDataSpace},
+		containers.ReportStop[bool]{ID: true, Node: bottom, Available: agGridHasDataSpace})
+	d.regions.FocusOnWheel = true
+	d.regions.ForwardHeldWheel = true
+	d.regions.BeforeKey = d.handleDashboardKey
+	d.regions.Wrap = func() bool { return d.app != nil && d.app.explorerHidden() }
+}
+
+func (d *AGDashboard) CancelMouseDrag() {
+	if d.regions != nil {
+		d.regions.CancelMouseDrag()
+	}
+}
 
 // allGroups reports whether this is the all-groups view.
 func (d *AGDashboard) allGroups() bool { return d.agName == "" }
@@ -271,7 +305,8 @@ func (d *AGDashboard) apply(snap agSnapshot, err error) {
 	if !d.app.panelHosted(d) {
 		return // closed while the read was in flight
 	}
-	if d.overlayGrid() != nil {
+	d.initRegions()
+	if d.regions.InteractionBusy() {
 		d.deferred = &agReading{snap, err}
 		return
 	}
@@ -287,8 +322,8 @@ func (d *AGDashboard) apply(snap agSnapshot, err error) {
 	}
 	d.peerOffered = false
 	d.snap = snap
-	d.setRows(d.topGrid, &d.topRows, d.topColumns(), d.topRowsFrom(snap))
-	d.setRows(d.bottomGrid, &d.bottomRows, d.bottomColumns(), d.bottomRowsFrom(snap))
+	d.setRows(d.topGrid, &d.topRows, d.topColumns(), d.topRowsFrom(snap), agTopKeyCols)
+	d.setRows(d.bottomGrid, &d.bottomRows, d.bottomColumns(), d.bottomRowsFrom(snap), agBottomKeyCols)
 	// Re-split now that the top grid's row count is known.
 	d.SetBounds(d.rect.X, d.rect.Y, d.rect.W, d.rect.H)
 }
@@ -310,14 +345,32 @@ func (d *AGDashboard) offerPeerConnect(err error) {
 	})
 }
 
-// setRows updates a grid, calling SetData (which resets scroll and selection)
-// only when the row count changes.
-func (d *AGDashboard) setRows(g *controls.DataGrid, held *[][]string, columns []string, rows [][]string) {
-	if len(rows) != len(*held) {
+// The leading columns that name a row, in either view: a replica or a group on
+// top; a database and its replica, or a group and its replica, below.
+const (
+	agTopKeyCols    = 1
+	agBottomKeyCols = 2
+)
+
+// agRowKey is a row's identity across refreshes. Compared exactly: database
+// names can differ only by case.
+func agRowKey(row []string, keyCols int) string { return strings.Join(row[:keyCols], "\x00") }
+
+// agGridData is rows as a grid view whose cursor follows agRowKey.
+func agGridData(columns []string, rows [][]string, keyCols int) controls.GridData {
+	return controls.GridData{Columns: columns, Rows: controls.SliceRowSource(rows),
+		RowKey: func(i int) any { return agRowKey(rows[i], keyCols) }}
+}
+
+// setRows updates a grid. The same rows in the same order are rewritten in
+// place, so a multi-row selection survives a poll. Otherwise the view is
+// replaced and the cursor follows its row by name, or keeps its place when that
+// row is gone.
+func (d *AGDashboard) setRows(g *controls.DataGrid, held *[][]string, columns []string, rows [][]string, keyCols int) {
+	same := slices.EqualFunc(*held, rows, func(a, b []string) bool { return agRowKey(a, keyCols) == agRowKey(b, keyCols) })
+	if !same {
 		*held = rows
-		// resetGrid rather than SetData: fixed columns, so dragged widths
-		// survive; the cursor resets since the rows differ.
-		resetGrid(g, columns, rows, 0)
+		g.SetView(agGridData(columns, rows, keyCols))
 		return
 	}
 	for i := range rows {
@@ -335,8 +388,8 @@ func (d *AGDashboard) setRows(g *controls.DataGrid, held *[][]string, columns []
 type agDatabaseMetrics struct {
 	DB *gosmo.AvailabilityDatabase
 
-	// DataLoss is how far this secondary's last hardened commit trails the
-	// primary's: what failing over now would lose.
+	// DataLoss is how far this secondary's last commit trails the primary's:
+	// what failing over now would lose. Zero while SYNCHRONIZED.
 	DataLoss    time.Duration
 	HasDataLoss bool
 
@@ -364,18 +417,27 @@ func agComputeDatabaseMetrics(dbs []*gosmo.AvailabilityDatabase) []agDatabaseMet
 			out = append(out, m)
 			continue
 		}
-		if pc, ok := primaryCommit[d.DatabaseName]; ok && !d.LastCommitTime.IsZero() {
+		pc, ok := primaryCommit[d.DatabaseName]
+		switch {
+		case d.SynchronizationState == gosmo.SyncSynchronized:
+			// Every commit is hardened here. A secondary's last_commit_time
+			// follows redo, so the difference below would report the redo
+			// backlog as loss.
+			m.HasDataLoss = true
+		case ok && !d.LastCommitTime.IsZero():
 			// A secondary can't lead its primary; a negative difference is
 			// clock skew, not "-3s of data loss".
 			loss := max(pc.Sub(d.LastCommitTime), 0)
 			m.DataLoss, m.HasDataLoss = loss, true
 		}
 		switch {
+		case d.RedoQueueKB == 0:
+			// Nothing queued is a known zero only while log is arriving: a
+			// replica that never connected has an empty queue too.
+			m.HasRecoveryTime = d.SynchronizationState == gosmo.SyncSynchronized ||
+				d.SynchronizationState == gosmo.SyncSynchronizing
 		case d.RedoRateKBps > 0:
 			m.RecoveryTime = time.Duration(float64(d.RedoQueueKB) / float64(d.RedoRateKBps) * float64(time.Second))
-			m.HasRecoveryTime = true
-		case d.RedoQueueKB == 0:
-			// Nothing queued is a known zero, not unknown.
 			m.HasRecoveryTime = true
 		}
 		out = append(out, m)
@@ -506,25 +568,30 @@ func agDuration(d time.Duration, known bool) string {
 
 // -- input ---------------------------------------------------------------------
 
-func (d *AGDashboard) grid() *controls.DataGrid {
-	if d.focusBottom {
-		return d.bottomGrid
-	}
-	return d.topGrid
+func agGridHasDataSpace(r core.Rect) bool {
+	return r.W > 0 && r.H > agGridChrome
+}
+
+// FocusEntry implements core.FocusEntrant: Tab from Object Explorer enters the
+// first grid with data space, Shift+Tab the last.
+func (d *AGDashboard) FocusEntry(reverse bool) {
+	d.initRegions()
+	d.regions.FocusEntry(reverse)
 }
 
 // overlayGrid returns the grid whose cell menu or value popup is open, or nil.
 // The overlay is drawn last and gets first refusal of every event.
 func (d *AGDashboard) overlayGrid() *controls.DataGrid {
-	g, _ := core.OpenOverlay(d.topGrid, d.bottomGrid)
+	d.initRegions()
+	g, _ := d.regions.OverlayChild().(*controls.DataGrid)
 	return g
 }
 
 // OverlayActive implements layout.OverlayPanel.
 func (d *AGDashboard) OverlayActive() bool { return d.overlayGrid() != nil }
 
-// overlayRouted hands ev's outcome back after an overlay took it, installing
-// a reading deferred while it was open once it has closed.
+// overlayRouted hands an event's outcome back, installing a deferred reading
+// once its overlay and grid gesture have finished.
 func (d *AGDashboard) overlayRouted(handled bool) bool {
 	if d.deferred != nil && d.overlayGrid() == nil {
 		r := d.deferred
@@ -536,25 +603,23 @@ func (d *AGDashboard) overlayRouted(handled bool) bool {
 // HandleKey handles panel keys and passes the rest to the focused grid,
 // returning its answer so app accelerators aren't swallowed.
 func (d *AGDashboard) HandleKey(ev *tcell.EventKey) bool {
-	// An open cell menu takes Enter for its item, not a drill-down.
-	if g := d.overlayGrid(); g != nil {
-		return d.overlayRouted(g.HandleKey(ev))
-	}
+	d.initRegions()
+	return d.overlayRouted(d.regions.HandleKey(ev))
+}
+
+func (d *AGDashboard) handleDashboardKey(ev *tcell.EventKey) bool {
 	switch ev.Key() {
 	case tcell.KeyF5:
 		d.forceRefresh()
 		return true
 	case tcell.KeyEnter:
 		// Only from the group grid; Enter on the replica grid opens nothing.
-		if !d.focusBottom {
+		if !d.regions.Selected() {
 			if name := d.selectedGroup(); name != "" {
 				d.app.showAGDashboardFor(d.conn, name)
 				return true
 			}
 		}
-	case tcell.KeyTab:
-		d.focusBottom = !d.focusBottom
-		return true
 	case tcell.KeyRune:
 		if ev.Modifiers()&(tcell.ModCtrl|tcell.ModAlt) != 0 {
 			return false
@@ -570,7 +635,7 @@ func (d *AGDashboard) HandleKey(ev *tcell.EventKey) bool {
 			return d.setRate(int(d.rateIdx.Load()) + 1)
 		}
 	}
-	return d.grid().HandleKey(ev)
+	return false
 }
 
 // forceRefresh requests an immediate reading, non-blocking.
@@ -583,36 +648,12 @@ func (d *AGDashboard) forceRefresh() {
 
 // HandleMouse routes a press to the grid under it and moves focus with it, so
 // wheel and keys act on the same grid; the rest of the gesture follows the
-// press (dragZone).
+// press through the native report composition.
 func (d *AGDashboard) HandleMouse(ev *tcell.EventMouse) bool {
+	d.initRegions()
+	handled := d.regions.HandleMouse(ev)
 	if ev.Buttons() == tcell.ButtonNone {
-		// The release ends the gesture wherever the pointer is, so both grids
-		// see it (ARCHITECTURE.md § The mouseDragging idiom, invariant 5).
-		d.topGrid.HandleMouse(ev)
-		d.bottomGrid.HandleMouse(ev)
-		d.dragZone.Release()
-		return false
+		handled = false
 	}
-	if g := d.overlayGrid(); g != nil {
-		return d.overlayRouted(g.HandleMouse(ev))
-	}
-	// The owning grid takes every button mid-gesture, the wheel included.
-	if zone, held := d.dragZone.Owner(); held {
-		if zone == agZoneTop {
-			return d.topGrid.HandleMouse(ev)
-		}
-		return d.bottomGrid.HandleMouse(ev)
-	}
-	x, y := ev.Position()
-	switch {
-	case d.topRect.Contains(x, y):
-		d.focusBottom = false
-		d.dragZone.Arm(ev, agZoneTop)
-		return d.topGrid.HandleMouse(ev)
-	case d.bottomRect.Contains(x, y):
-		d.focusBottom = true
-		d.dragZone.Arm(ev, agZoneBottom)
-		return d.bottomGrid.HandleMouse(ev)
-	}
-	return false
+	return d.overlayRouted(handled)
 }

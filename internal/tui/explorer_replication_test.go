@@ -99,7 +99,7 @@ func TestLocalPublicationsListsAndExplains(t *testing.T) {
 				replInfo("SRV",
 					[]driver.Value{"HiddenDB", false, true, false, false},
 					[]driver.Value{"SalesDB", true, false, false, true})),
-			[]string{"[SalesDB]: pubA", "[HiddenDB]: not visible (offline, or no access)"}},
+			[]string{"[SalesDB]: pubA", "[HiddenDB]: not visible (offline, or no permission)"}},
 		{"no distributor and nothing published",
 			slices.Concat([]fakeResponse{{match: replPublishedDBsRead, cols: 11}}, replInfo(nil)),
 			[]string{replicationNotConfiguredLabel}},
@@ -173,6 +173,10 @@ func TestReplicationLabels(t *testing.T) {
 		"[SubDB] - [WIN10CLI].[SalesDB]: pubA"; got != want {
 		t.Errorf("localSubscriptionLabel = %q, want %q", got, want)
 	}
+	if got, want := localSubscriptionLabel("SubDB", "WIN10CLI", "SalesDB", ""),
+		"[SubDB] - [WIN10CLI].[SalesDB]: (all publications using the shared agent)"; got != want {
+		t.Errorf("shared agent: localSubscriptionLabel = %q, want %q", got, want)
+	}
 }
 
 // One database can subscribe to two publications of one name on different
@@ -207,7 +211,7 @@ func TestPublicationIconShowsItsKind(t *testing.T) {
 }
 
 // TestReplicationMenusOpenPropertiesAndTheMonitor. The two leaves' Properties
-// open their dialogs (W12), and Launch Replication Monitor (W13) is live on
+// open their dialogs, and Launch Replication Monitor is live on
 // the publication and both folders.
 func TestReplicationMenusOpenPropertiesAndTheMonitor(t *testing.T) {
 	var newQuery, refresh controls.MenuItem

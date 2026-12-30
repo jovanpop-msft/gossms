@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -28,17 +29,17 @@ import (
 // still uses it, and those edits sit on different pages. The plan runs in rgPhase
 // order, and runResourceGovernorPlan ends every Apply with exactly one ALTER
 // RESOURCE GOVERNOR RECONFIGURE, or DISABLE when the governor is to stay off:
-// RECONFIGURE enables a disabled governor (W1), and briefly enabling one with a
+// RECONFIGURE enables a disabled governor, and briefly enabling one with a
 // classifier in place would classify every login that arrived meanwhile.
 //
-// The plan is one transaction (gosmo's InTransaction, W21): pool, group and
+// The plan is one transaction (gosmo's InTransaction): pool, group and
 // external-pool DDL, the classifier and the I/O cap are all transactional, so a
-// failure part-way stores nothing and the pages keep their edits. RECONFIGURE and
-// DISABLE refuse to run inside a user transaction (Msg 574), so they follow the
-// COMMIT; one failing there leaves the plan stored but not in force, and the
-// dialog reloads every page to show what the server has. A rolled-back classifier
-// change still sets the governor's pending flag (verified on 17), which the next
-// RECONFIGURE clears without changing anything.
+// failure part-way stores nothing and the pages keep their edits. RECONFIGURE
+// and DISABLE refuse to run inside a user transaction (Msg 574), so they follow
+// the COMMIT; one failing there leaves the plan stored but not in force, and
+// the dialog reloads every page to show what the server has. A rolled-back
+// classifier change still sets the governor's pending flag (verified on 17),
+// which the next RECONFIGURE clears without changing anything.
 //
 // # Pages that see each other's edits
 //
@@ -74,6 +75,10 @@ const (
 // in RECONFIGURE or DISABLE. Absent when General was not edited.
 const rgEnabledKey = "resource governor enabled"
 
+// rgDroppedPoolsKey is the plan value naming the resource pools the plan drops,
+// a []string. External pools are not in it: no folder hangs under one.
+const rgDroppedPoolsKey = "resource pools dropped"
+
 // rgFocus is where Resource Governor Properties opens: the page, and the row to
 // select on it. Pool also picks the Workload Groups page's pool when no group is
 // named.
@@ -88,7 +93,7 @@ func (a *App) showResourceGovernorPropertiesFor(sc *db.ServerConn, focus rgFocus
 	d := a.propDialog()
 	opened := d.showPlanned(sc, "", "Resource Governor Properties", "Resource Governor", "Server: "+sc.Opts.Server,
 		func() []propPage { return rgPropPages(d, sc, focus) },
-		func(ctx context.Context, plan *applyPlan) error { return runResourceGovernorPlan(ctx, sc, plan) })
+		func(ctx context.Context, plan *applyPlan) error { return a.runResourceGovernorPlan(ctx, sc, plan) })
 	if !opened {
 		return
 	}
@@ -100,7 +105,7 @@ func (a *App) showResourceGovernorPropertiesFor(sc *db.ServerConn, focus rgFocus
 }
 
 // rgPropPages builds the page set. Every write is Resource Governor DDL, which
-// needs CONTROL SERVER and nothing less (W1: ALTER SETTINGS is refused).
+// needs CONTROL SERVER and nothing less (ALTER SETTINGS is refused).
 func rgPropPages(d *PropDialog, sc *db.ServerConn, focus rgFocus) []propPage {
 	model := &rgModel{}
 	return []propPage{
@@ -169,9 +174,17 @@ func (n *rgNames) onChange(fn func()) {
 // A disabled governor left disabled gets DISABLE, which clears the pending flag
 // without applying anything: nothing is in force while it is off, and the next
 // RECONFIGURE (Enabled ticked) applies every stored change.
-func runResourceGovernorPlan(ctx context.Context, sc *db.ServerConn, plan *applyPlan) error {
+func (a *App) runResourceGovernorPlan(ctx context.Context, sc *db.ServerConn, plan *applyPlan) error {
 	if err := sc.Server.InTransaction(ctx, plan.run); err != nil {
 		return err
+	}
+	// Here, not on success: the pools are gone once the plan committed, even if
+	// what follows fails.
+	if v, ok := plan.value(rgDroppedPoolsKey); ok && !gosmo.Scripting(ctx) {
+		pools, _ := v.([]string)
+		for _, name := range pools {
+			a.forgetFilters(sc, nodeData{Type: NodeResourcePool, Name: name})
+		}
 	}
 	v, ok := plan.value(rgEnabledKey)
 	if !ok {
@@ -182,15 +195,6 @@ func runResourceGovernorPlan(ctx context.Context, sc *db.ServerConn, plan *apply
 		return rg.Reconfigure(ctx)
 	}
 	return rg.Disable(ctx)
-}
-
-// rgPlanFrom is applyPlanFrom for a Resource Governor page, as an error when the
-// page was applied without one.
-func rgPlanFrom(ctx context.Context) (*applyPlan, error) {
-	if plan := applyPlanFrom(ctx); plan != nil {
-		return plan, nil
-	}
-	return nil, errNotPlanned
 }
 
 // -- General -----------------------------------------------------------------
@@ -223,9 +227,9 @@ GO
 // rgNewClassifier is New classifier...: it closes the dialog, then opens the
 // template on master. The dialog is modal, so a template opened behind it could
 // not be typed in, run, or even reached until the dialog closed (the first version
-// left it open and told the user to "create the function, then F5 here", which no
-// key could do, W7). Edits on any page would be lost with the dialog, so they are
-// confirmed first.
+// left it open and told the user to "create the function, then F5 here", which
+// no key could do). Edits on any page would be lost with the dialog, so they
+// are confirmed first.
 func rgNewClassifier(d *PropDialog, sc *db.ServerConn) {
 	open := func() {
 		d.Dismiss()
@@ -274,10 +278,7 @@ func pageRGGeneral(d *PropDialog, sc *db.ServerConn) propPage {
 			status, _ := sc.Server.ResourceGovernorStatus(ctx)
 
 			choices, selected := rgClassifierChoices(candidates, rg.ClassifierSchema, rg.ClassifierName, rg.ClassifierFunctionID)
-			items := make([]string, len(choices))
-			for i, c := range choices {
-				items[i] = rgClassifierItem(c)
-			}
+			items := slicex.Map(choices, rgClassifierItem)
 
 			enabledRow := propsheet.Check("Enabled", rg.IsEnabled)
 			classifierRow := propsheet.Select("Classifier function", items, selected)
@@ -306,7 +307,7 @@ func pageRGGeneral(d *PropDialog, sc *db.ServerConn) propPage {
 			rows = append(rows, propsheet.Note("OK and Apply end with ALTER RESOURCE GOVERNOR RECONFIGURE, which puts every stored change in force — or with DISABLE while Enabled is cleared."))
 
 			apply := func(ctx context.Context) error {
-				plan, err := rgPlanFrom(ctx)
+				plan, err := planFrom(ctx)
 				if err != nil {
 					return err
 				}
@@ -449,8 +450,10 @@ type rgIntPageSpec[O any] struct {
 	alter  func(ctx context.Context, name string, o O) error
 	drop   func(ctx context.Context, name string) error
 	names  *rgNames // where the page publishes its pool names
-	focus  string
-	notes  []string
+	// droppedKey, if set, is the plan value the names being dropped go under.
+	droppedKey string
+	focus      string
+	notes      []string
 
 	collation string // the server's: pool names are unique under it
 }
@@ -471,11 +474,7 @@ func (s rgIntPageSpec[O]) options(cur, base []int, curAff, baseAff rgAffinity) O
 }
 
 func (s rgIntPageSpec[O]) defaults() []int {
-	out := make([]int, len(s.fields))
-	for i, f := range s.fields {
-		out[i] = f.def
-	}
-	return out
+	return slicex.Map(s.fields, func(f rgIntField[O]) int { return f.def })
 }
 
 // rgPoolFields are a resource pool's limits, in grid order.
@@ -531,9 +530,10 @@ func pageRGPools(sc *db.ServerConn, model *rgModel, focus string) propPage {
 		alter: func(ctx context.Context, name string, o gosmo.ResourcePoolOptions) error {
 			return sc.Server.ResourcePoolRef(name).Alter(ctx, o)
 		},
-		drop:  func(ctx context.Context, name string) error { return sc.Server.ResourcePoolRef(name).Drop(ctx) },
-		names: &model.pools,
-		focus: focus,
+		drop:       func(ctx context.Context, name string) error { return sc.Server.ResourcePoolRef(name).Drop(ctx) },
+		droppedKey: rgDroppedPoolsKey,
+		names:      &model.pools,
+		focus:      focus,
 		notes: []string{
 			"internal accepts no changes; default and internal cannot be removed. A pool is removed only once no workload group uses it — move or remove its groups on the Workload Groups page in the same Apply.",
 			"A pool added here is offered on the Workload Groups page at once.",
@@ -612,11 +612,7 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 			visible := edits.Visible
 			published := func() []string {
 				vis := visible()
-				out := make([]string, len(vis))
-				for i, e := range vis {
-					out[i] = e.name
-				}
-				return out
+				return slicex.Map(vis, func(e *rgIntEdit) string { return e.name })
 			}
 			spec.names.set(published())
 			headers := []string{"Name"}
@@ -625,10 +621,9 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 			}
 			headers = append(headers, "Affinity")
 
-			detail := make([]*propsheet.TextRow, len(spec.fields))
-			for i, f := range spec.fields {
-				detail[i] = propsheet.Int(f.label, int64(f.def), f.min, f.max, f.unit)
-			}
+			detail := slicex.Map(spec.fields, func(f rgIntField[O]) *propsheet.TextRow {
+				return propsheet.Int(f.label, int64(f.def), f.min, f.max, f.unit)
+			})
 			selectedRow := propsheet.Static("Name", "")
 
 			list := propsheet.NewListEditor(propsheet.ListEditorSpec[*rgIntEdit]{
@@ -651,6 +646,8 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 					if e.locked {
 						return
 					}
+					// A copy, so previewEdit can put the old values back.
+					e.cur = slices.Clone(e.cur)
 					for i, row := range detail {
 						if n, err := row.IntValue(); err == nil && row.Validate() == nil {
 							e.cur[i] = int(n)
@@ -691,6 +688,8 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 				Revert:  edits.Revert,
 				Changed: func() { spec.names.publish(published()) },
 			})
+			preview := func() { previewEdit(list.Current(), list.Commit, list.Redraw) }
+			aff.onEdit(preview)
 
 			rows := []propsheet.Row{
 				propsheet.Section(spec.title),
@@ -699,6 +698,7 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 				selectedRow,
 			}
 			for _, row := range detail {
+				onDetailEdit([]propsheet.Row{row}, preview)
 				rows = append(rows, row)
 			}
 			rows = append(rows, aff.rows()...)
@@ -708,7 +708,7 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 			}
 
 			apply := func(ctx context.Context) error {
-				plan, err := rgPlanFrom(ctx)
+				plan, err := planFrom(ctx)
 				if err != nil {
 					return err
 				}
@@ -719,6 +719,7 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 							spec.affWord, spec.noun, e.name, spec.affWord)
 					}
 				}
+				var dropped []string
 				for _, e := range edits.All() {
 					name := e.name
 					switch {
@@ -726,11 +727,15 @@ func rgIntPage[O any](spec rgIntPageSpec[O]) propPage {
 						o := spec.options(e.cur, def, e.curAff, rgAffinity{auto: true})
 						plan.add(rgPhaseCreatePools, func(ctx context.Context) error { return spec.create(ctx, name, o) })
 					case e.Removing:
+						dropped = append(dropped, name)
 						plan.add(rgPhaseDropPools, func(ctx context.Context) error { return spec.drop(ctx, name) })
 					case e.changed():
 						o := spec.options(e.cur, e.orig, e.curAff, e.origAff)
 						plan.add(rgPhaseAlterPools, func(ctx context.Context) error { return spec.alter(ctx, name, o) })
 					}
+				}
+				if spec.droppedKey != "" && len(dropped) > 0 {
+					plan.set(spec.droppedKey, dropped)
 				}
 				return nil
 			}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/connect"
 	"github.com/radix29/gossms/internal/cli/output"
@@ -56,6 +57,7 @@ const (
 	outcomeCommitted     = "committed"
 	outcomeRolledBack    = "rolled-back"
 	outcomeEndedByScript = "ended-by-script"
+	outcomeUnknown       = "unknown"
 )
 
 // QueryCommands is the query group: its node and its commands.
@@ -441,10 +443,7 @@ func refuseModeWords(script string, sc *safety.Script, command, hint string) (*o
 	if len(lines) == 0 {
 		return nil, nil
 	}
-	parts := make([]string, len(lines))
-	for i, l := range lines {
-		parts[i] = "line " + strconv.Itoa(l)
-	}
+	parts := slicex.Map(lines, func(l int) string { return "line " + strconv.Itoa(l) })
 	return &output.Result{Fields: []output.Field{
 		{Key: "detectedClass", Value: string(sc.Class)},
 		{Key: "statements", Value: strings.Join(parts, "; ")},
@@ -657,6 +656,12 @@ func (d Deps) endTransaction(ctx context.Context, sess Session, qr *query.Result
 			res.Errors = append(res.Errors, output.NewError(output.CodeGeneralError,
 				"the session's transaction count could not be read after the run; the transaction was rolled back", ""))
 		}
+		for _, e := range res.Errors {
+			if e.Code == output.CodeConnectionFailed {
+				e.Hint = "The transaction was not committed, so the script's own changes were rolled back: run it again. " +
+					"If it calls a procedure that commits, check the data first."
+			}
+		}
 		outcome(outcomeRolledBack)
 		return
 	}
@@ -688,7 +693,15 @@ func (d Deps) endTransaction(ctx context.Context, sess Session, qr *query.Result
 			res.Errors = append([]*output.Error{e}, res.Errors...)
 		}
 	}
-	if err := sess.EndTransactions(ctx, commit); err != nil {
+	err := sess.EndTransactions(ctx, commit)
+	if errors.Is(err, query.ErrCommitUnknown) {
+		// The COMMIT was sent and its answer lost, so the server may have kept it.
+		res.Errors = append(res.Errors, output.NewError(output.CodeConnectionFailed, err.Error(),
+			"The transaction was committed whole or rolled back whole: check the data before running the script again."))
+		outcome(outcomeUnknown)
+		return
+	}
+	if err != nil {
 		code := output.CodeGeneralError
 		if _, ok := gosmo.AsSQLError(err); ok {
 			code = output.CodeSQLError
@@ -748,9 +761,11 @@ func collect(res *output.Result, qr *query.Result, cancelled bool) {
 		}
 	}
 	if qr.SessionLost && !cancelled {
-		// The connection broke mid-run (D11: CONNECTION_FAILED, exit 3); the
+		// The connection broke mid-run (CONNECTION_FAILED, exit 3); the
 		// driver's error, when there is one, says how.
-		lost := output.NewError(output.CodeConnectionFailed, query.ErrSessionLost.Error(), "Run the script again; nothing after the failure ran.")
+		lost := output.NewError(output.CodeConnectionFailed, query.ErrSessionLost.Error(),
+			"Nothing after the failure ran. The statement that was running may have finished, and what the script "+
+				"committed before it is kept: if it writes, check the data before running it again.")
 		for i, e := range res.Errors {
 			if e.Code == output.CodeGeneralError {
 				lost.Message += ": " + e.Message
@@ -763,7 +778,7 @@ func collect(res *output.Result, qr *query.Result, cancelled bool) {
 }
 
 // sqlError is a SQL Server error as the envelope reports it: SQL_ERROR, or
-// PERMISSION_DENIED when the server says the login lacks a permission (D11).
+// PERMISSION_DENIED when the server says the login lacks a permission.
 // A missing object stays SQL_ERROR: NOT_FOUND is for what the command line
 // names.
 func sqlError(se *gosmo.SQLError) *output.Error {

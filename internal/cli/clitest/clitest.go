@@ -327,7 +327,7 @@ func DatabaseFragmentationRow(f *gosmo.DatabaseIndexFragmentation) []any {
 // AvailabilityGroupRow is one row of AvailabilityGroups' select (2017 and
 // later): a WSFC group, id its group_id, this replica its primary.
 func AvailabilityGroupRow(id, name string) []any {
-	return []any{id, name, "", "", "WSFC", "SECONDARY", 3, 30000, 1, false, false, false, false, 0, false, "srv", "ONLINE", "HEALTHY"}
+	return []any{id, name, "", "", "WSFC", "SECONDARY", 3, 30000, 1, false, false, false, false, 0, false, "srv", "ONLINE", "HEALTHY", "srv"}
 }
 
 // AvailabilityDatabaseRow is one row of AvailabilityGroup.Databases'
@@ -560,7 +560,7 @@ func JobStepRow(s *gosmo.JobStep) []any {
 		int(s.LastRunOutcome), date, clock, agentDuration(s.LastRunElapsed),
 		s.RetryAttempts, s.RetryInterval, s.OutputFileName, s.Flags,
 		s.ProxyName, s.AdditionalParameters, s.CmdExecSuccessCode,
-		s.Server, s.DatabaseUserName, s.OSRunPriority}
+		s.Server, s.DatabaseUserName, s.OSRunPriority, s.ProxyID}
 }
 
 // ScheduleRow is one row of a schedule read; a zero ActiveEndDate is msdb's
@@ -573,7 +573,7 @@ func ScheduleRow(s *gosmo.Schedule) []any {
 	}
 	return []any{s.ID, s.Name, s.Enabled, int(s.FreqType), s.FreqInterval, int(s.FreqSubdayType),
 		s.FreqSubdayInterval, s.FreqRelativeInterval, s.FreqRecurrenceFactor, start, end,
-		s.ActiveStartTime, s.ActiveEndTime, s.CreateDate, s.ModifyDate, s.OwnerLoginName}
+		s.ActiveStartTime, s.ActiveEndTime, s.CreateDate, s.ModifyDate, s.OwnerLoginName, s.UID}
 }
 
 // JobHistoryRow is one row of SearchJobHistory's read.

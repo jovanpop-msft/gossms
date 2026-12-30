@@ -7,16 +7,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/vt"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/query"
+	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/controls/editor"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/dialogs"
 	"github.com/radix29/tuikit/theme"
 )
@@ -31,6 +36,252 @@ func newTestResult(sets int, withError bool) *query.Result {
 		r.Messages = append(r.Messages, query.Message{Text: "boom", IsError: true})
 	}
 	return r
+}
+
+// The cell cap must not truncate the last column beside empty grid width.
+func TestQueryResultsLastColumnFillsGrid(t *testing.T) {
+	a := newTestApp()
+	a.cfg.MaxCellLength = config.DefaultMaxCellLength
+	qp := NewQueryPanel(a, "Query 1")
+	qp.SetBounds(0, 0, 100, 30)
+	scr, err := tcell.NewTerminfoScreenFromTty(vt.NewMockTerm(vt.MockOptSize{X: 100, Y: 30}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(scr.Fini)
+	long := strings.Repeat("x", 80)
+	qp.setResult(&query.Result{Sets: []query.ResultSet{{Columns: []string{"id", "xml"}, Rows: [][]string{{"1", long}}}}}, false)
+	qp.Draw(scr) // the grid is sized by the panel's layout in Draw
+	if w, capped := qp.results.ColumnWidth(1), config.DefaultMaxCellLength+2; w <= capped {
+		t.Errorf("last column width = %d, want wider than the %d cap", w, capped)
+	}
+	if w := qp.results.ColumnWidth(0); w > config.DefaultMaxCellLength+2 {
+		t.Errorf("first column width = %d, want within the cap", w)
+	}
+}
+
+func TestQueryResultsTabGroupHostsAllViewsThroughApp(t *testing.T) {
+	saved := *theme.Active()
+	t.Cleanup(func() { theme.SetPalette(saved) })
+	for _, mode := range []ResultsMode{ResultsModeGrid, ResultsModeText} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			a, screen := newStatusTestApp(t, 160, 40)
+			a.cfg.MaxCellLength = config.DefaultMaxCellLength
+			qp := NewQueryPanel(a, "Query")
+			t.Cleanup(qp.Close)
+			a.jumpToPanel(a.panels.AddPanel(qp))
+			a.focusPanels()
+			qp.editor.SetText("SELECT 1\nSELECT 2")
+			res := newTestResult(2, false)
+			res.Sets[0].Rows = [][]string{{"first-result"}, {"first-extra"}}
+			res.Sets[1].Rows = [][]string{{"second-result"}, {"second-extra"}}
+			res.Messages = []query.Message{{Text: "message-marker", Line: 2}}
+			res.PlanXML = []string{testPlanXML}
+			qp.setResult(res, false)
+			qp.SetResultsMode(mode)
+			a.layoutAll()
+			want := []controls.TabContent{qp.results, qp.results, qp.planView, qp.messages}
+			if mode == ResultsModeText {
+				want[0], want[1] = qp.resultsText, qp.resultsText
+			}
+			group := qp.tabs
+			for index, child := range want {
+				if index > 0 {
+					a.handleKey(tcell.NewEventKey(tcell.KeyPgDn, "", tcell.ModCtrl))
+				}
+				a.draw()
+				rects := group.Rects()
+				if qp.tabs != group || group.ActiveIndex() != index || group.ActiveContent() != child ||
+					group.Bounds() != qp.splitter.SecondRect() || child.Bounds() != rects.Content {
+					t.Fatalf("page %d was not the actual retained child in the group's content", index)
+				}
+				if qp.resultsFocused || !qp.editor.Focused() {
+					t.Fatal("editor-focused paging moved the outer focus ring")
+				}
+				if ownStatus := mode == ResultsModeGrid && index < 2; (rects.Footer.H == 0) != ownStatus {
+					t.Fatal("grid and non-grid pages did not use their respective status owners")
+				}
+				if index != 2 {
+					marker := []string{"first-result", "second-result", "", "message-marker"}[index]
+					var body strings.Builder
+					for y := rects.Content.Y; y < rects.Content.Bottom(); y++ {
+						for x := rects.Content.X; x < rects.Content.Right(); x++ {
+							body.WriteRune(screen.RuneAt(x, y))
+						}
+					}
+					if !strings.Contains(body.String(), marker) {
+						t.Fatalf("page %d did not render its own populated body: %s", index, body.String())
+					}
+				}
+				bar := group.BarView()
+				x, y := bar.Segments()[index][0].X+1, bar.Bounds().Y
+				for _, buttons := range []tcell.ButtonMask{tcell.Button1, tcell.ButtonNone} {
+					a.handleMouse(tcell.NewEventMouse(x, y, buttons, 0))
+				}
+				if qp.resultsFocused || group.ActiveIndex() != index {
+					t.Fatal("an active-strip click stole editor focus or changed selection")
+				}
+				x, y = rects.Content.X+5, rects.Content.Y+2+index
+				for _, buttons := range []tcell.ButtonMask{tcell.Button1, tcell.ButtonNone} {
+					a.handleMouse(tcell.NewEventMouse(x, y, buttons, 0))
+				}
+				target := child.(core.ClipboardTarget)
+				if host, ok := child.(core.ClipboardHost); ok {
+					target = host.FocusedClipboardTarget()
+				}
+				if !qp.resultsHasFocus() || !child.(core.Focusable).Focused() ||
+					qp.editor.Focused() || target == nil || a.activeClipboardTarget() != target {
+					t.Fatalf("page %d did not own content focus and the actual clipboard target", index)
+				}
+				x, y = bar.Segments()[index][0].X+1, bar.Bounds().Y
+				for _, buttons := range []tcell.ButtonMask{tcell.Button1, tcell.ButtonNone} {
+					a.handleMouse(tcell.NewEventMouse(x, y, buttons, 0))
+				}
+				if !child.(core.Focusable).Focused() || a.activeClipboardTarget() != target {
+					t.Fatal("an active-strip click introduced a hidden inner focus stop")
+				}
+				if index == 2 {
+					clickPlanViewTab(t, qp.planView, "XML", func(ev *tcell.EventMouse) bool {
+						a.handleMouse(ev)
+						return true
+					})
+					a.draw()
+					if !strings.Contains(screen.Row(group.Rects().Content.Y+2), "<?xml") {
+						t.Fatal("the hosted PlanView did not select or draw XML")
+					}
+				}
+				if index == 3 {
+					a.handleKey(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+					if row, _ := qp.editor.CursorPos(); row != 1 {
+						t.Fatal("hosted Messages Enter did not navigate to the query line")
+					}
+				} else {
+					a.handleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0))
+				}
+				if qp.resultsFocused || !qp.editor.Focused() {
+					t.Fatal("the hosted page did not return focus to the SQL editor")
+				}
+			}
+			theme.SetPalette(theme.MCRetro)
+			screen.SetSize(80, 20)
+			a.layoutAll()
+			a.draw()
+			footer := group.Rects().Footer
+			if group.ActiveContent() != qp.messages || qp.messages.Bounds() != group.Rects().Content ||
+				screen.StyleAt(footer.X, footer.Y) != qp.resultsStatusStyle() {
+				t.Fatal("narrow resize/theme change lost the active child or footer style")
+			}
+			a.handleKey(tcell.NewEventKey(tcell.KeyPgUp, "", tcell.ModCtrl))
+			if group.ActiveContent() != qp.planView || qp.resultsFocused {
+				t.Fatal("narrow editor-focused paging did not reach the hosted plan")
+			}
+		})
+	}
+}
+
+func TestQueryResultsReplacementRetiresHeldPageInput(t *testing.T) {
+	for _, replacement := range []string{"result", "text", "estimated"} {
+		for _, overlay := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/overlay=%v", replacement, overlay), func(t *testing.T) {
+				a, screen := newStatusTestApp(t, 160, 40)
+				a.cfg.MaxCellLength = config.DefaultMaxCellLength
+				qp := NewQueryPanel(a, "Query")
+				t.Cleanup(qp.Close)
+				a.jumpToPanel(a.panels.AddPanel(qp))
+				a.focusPanels()
+				res := newTestResult(1, false)
+				res.Sets[0].Rows = [][]string{{"one"}, {"two"}, {"three"}, {"four"}}
+				qp.setResult(res, false)
+				a.draw()
+				rect := qp.tabs.Rects().Content
+				x, y := rect.X+5, rect.Y+2
+				if overlay {
+					qp.results.ShowText("Value", "query-held-popup")
+					a.draw()
+					y = -1
+					for row := range 40 {
+						if col := strings.Index(screen.Row(row), "query-held-popup"); col >= 0 {
+							x, y = col+1, row
+							break
+						}
+					}
+					if y < 0 {
+						t.Fatal("fixture did not draw the actual result overlay")
+					}
+				}
+				a.handleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+				switch replacement {
+				case "result":
+					next := newTestResult(1, false)
+					next.Sets[0].Rows = res.Sets[0].Rows
+					qp.setResult(next, false)
+				case "text":
+					qp.SetResultsMode(ResultsModeText)
+				case "estimated":
+					qp.setEstimatedPlan(testPlanResult(), false)
+					a.handleKey(tcell.NewEventKey(tcell.KeyRune, "3", 0))
+				}
+				a.draw()
+				beforeX, beforeY, beforeShown := screen.Cursor()
+				rect = qp.tabs.Rects().Content
+				a.handleMouse(tcell.NewEventMouse(rect.X+6, rect.Y+3, tcell.Button1, 0))
+				a.draw()
+				if replacement == "result" {
+					if qp.results.SelectedRow() != 0 {
+						t.Fatal("held input selected a row in the replacement result")
+					}
+				} else if cx, cy, shown := screen.Cursor(); cx != beforeX || cy != beforeY || shown != beforeShown {
+					t.Fatal("held input moved the replacement text/plan caret")
+				}
+				bar := qp.tabs.BarView()
+				last := len(bar.Labels) - 1
+				x, y = bar.Segments()[last][0].X+1, bar.Bounds().Y
+				a.handleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+				if qp.tabs.ActiveIndex() != 0 {
+					t.Fatal("held input activated a replacement tab")
+				}
+				a.handleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+				a.handleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+				a.handleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+				if !qp.onMessagesTab() || qp.tabs.ActiveContent() != qp.messages {
+					t.Fatal("fresh input did not resume after replacement and release")
+				}
+			})
+		}
+	}
+}
+
+func TestQueryResultsTextCompletionRetiresPlaceholderPress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestApp()
+		qp := NewQueryPanel(a, "Query")
+		t.Cleanup(qp.Close)
+		qp.SetBounds(0, 0, 80, 24)
+		qp.SetResultsMode(ResultsModeText)
+		qp.setResult(largeTextResult(1), false)
+		qp.SetActive(true)
+		qp.setResultsFocused(true)
+		rect := qp.resultsText.Bounds()
+		qp.HandleMouse(tcell.NewEventMouse(rect.X+5, rect.Y, tcell.Button1, 0))
+		synctest.Wait()
+		a.drainPending()
+		if qp.textFormatting() || qp.resultsText.Document().Len() < textSyncCells {
+			t.Fatal("the queued formatting completion did not install populated text")
+		}
+		qp.HandleMouse(tcell.NewEventMouse(rect.X+8, rect.Y+3, tcell.Button1, 0))
+		if row, col := qp.resultsText.CursorPos(); row != 0 || col != 0 {
+			t.Fatal("a placeholder's held press moved the completed text caret")
+		}
+		qp.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+		qp.HandleMouse(tcell.NewEventMouse(rect.X+8, rect.Y+3, tcell.Button1, 0))
+		qp.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+		if row, _ := qp.resultsText.CursorPos(); row != 3 {
+			t.Fatal("fresh text input did not resume after completion and physical release")
+		}
+	})
 }
 
 // TestResultsGridKnowsWhichCellsAreNull. The results grid is handed the set
@@ -117,8 +368,8 @@ func TestResultTabsAndInitialSelection(t *testing.T) {
 	if len(tabs) != 2 || tabs[0] != "Results" || tabs[1] != "Messages" {
 		t.Errorf("tabs = %v, want [Results Messages]", tabs)
 	}
-	if qp.activeTab != 0 {
-		t.Errorf("activeTab = %d, want 0 (first grid)", qp.activeTab)
+	if qp.tabs.ActiveIndex() != 0 {
+		t.Errorf("activeTab = %d, want 0 (first grid)", qp.tabs.ActiveIndex())
 	}
 
 	// Multiple result sets: numbered labels.
@@ -130,14 +381,14 @@ func TestResultTabsAndInitialSelection(t *testing.T) {
 
 	// Errors select the Messages tab, like SSMS.
 	qp.setResult(newTestResult(1, true), false)
-	if qp.activeTab != 1 {
-		t.Errorf("activeTab with errors = %d, want 1 (Messages)", qp.activeTab)
+	if qp.tabs.ActiveIndex() != 1 {
+		t.Errorf("activeTab with errors = %d, want 1 (Messages)", qp.tabs.ActiveIndex())
 	}
 
 	// No result sets at all: Messages is the only sensible tab.
 	qp.setResult(newTestResult(0, false), false)
-	if qp.activeTab != 0 || len(qp.resultTabs()) != 1 {
-		t.Errorf("activeTab/tabs with no sets = %d/%v, want 0/[Messages]", qp.activeTab, qp.resultTabs())
+	if qp.tabs.ActiveIndex() != 0 || len(qp.resultTabs()) != 1 {
+		t.Errorf("activeTab/tabs with no sets = %d/%v, want 0/[Messages]", qp.tabs.ActiveIndex(), qp.resultTabs())
 	}
 }
 
@@ -146,17 +397,56 @@ func TestSetActiveTabBounds(t *testing.T) {
 	qp := NewQueryPanel(a, "Query 1")
 	qp.setResult(newTestResult(2, false), false)
 
-	qp.setActiveTab(2) // Messages
-	if qp.activeTab != 2 {
-		t.Errorf("activeTab = %d, want 2", qp.activeTab)
+	qp.tabs.SetActiveIndex(2) // Messages
+	if qp.tabs.ActiveIndex() != 2 {
+		t.Errorf("activeTab = %d, want 2", qp.tabs.ActiveIndex())
 	}
-	qp.setActiveTab(3) // out of range — ignored
-	if qp.activeTab != 2 {
-		t.Errorf("activeTab after out-of-range = %d, want 2", qp.activeTab)
+	qp.tabs.SetActiveIndex(3) // out of range — ignored
+	if qp.tabs.ActiveIndex() != 2 {
+		t.Errorf("activeTab after out-of-range = %d, want 2", qp.tabs.ActiveIndex())
 	}
-	qp.setActiveTab(-1) // out of range — ignored
-	if qp.activeTab != 2 {
-		t.Errorf("activeTab after negative = %d, want 2", qp.activeTab)
+	qp.tabs.SetActiveIndex(-1) // out of range — ignored
+	if qp.tabs.ActiveIndex() != 2 {
+		t.Errorf("activeTab after negative = %d, want 2", qp.tabs.ActiveIndex())
+	}
+}
+
+func TestResultsTabPagingOnlySelectsChangedTabs(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		active, count int
+		key           tcell.Key
+		mod           tcell.ModMask
+		selected      int
+		handled       bool
+	}{
+		{"next", 0, 3, tcell.KeyPgDn, tcell.ModCtrl, 1, true},
+		{"previous", 2, 3, tcell.KeyPgUp, tcell.ModCtrl, 1, true},
+		{"combined modifiers", 1, 3, tcell.KeyPgDn, tcell.ModCtrl | tcell.ModShift | tcell.ModAlt, 2, true},
+		{"first boundary", 0, 3, tcell.KeyPgUp, tcell.ModCtrl, -1, true},
+		{"last boundary", 2, 3, tcell.KeyPgDn, tcell.ModCtrl, -1, true},
+		{"single tab", 0, 1, tcell.KeyPgDn, tcell.ModCtrl, -1, true},
+		{"plain paging reaches editor", 0, 3, tcell.KeyPgDn, 0, -1, true},
+		{"empty reaches editor", 0, 0, tcell.KeyPgDn, tcell.ModCtrl, -1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qp := NewQueryPanel(newTestApp(), "Query")
+			if tc.count > 0 {
+				qp.setResult(newTestResult(tc.count-1, false), false)
+				qp.tabs.SetActiveIndex(tc.active)
+			}
+			selected, calls := -1, 0
+			bind := qp.tabs.OnSelect
+			qp.tabs.OnSelect = func(i int) {
+				selected, calls = i, calls+1
+				bind(i)
+			}
+			handled := qp.HandleKey(tcell.NewEventKey(tc.key, "", tc.mod))
+			if handled != tc.handled || selected != tc.selected || calls > 1 || (calls == 1) != (tc.selected >= 0) {
+				t.Fatalf("handled %v, selected %d (%d calls); want %v, %d",
+					handled, selected, calls, tc.handled, tc.selected)
+			}
+		})
 	}
 }
 
@@ -203,7 +493,7 @@ func TestQueryPanelCtrlUpDownResizesWhenResultsFocused(t *testing.T) {
 		t.Fatalf("Ctrl+Up not consumed while results focused")
 	}
 	if got := qp.splitter.Ratio(); got >= before {
-		t.Errorf("splitter ratio = %v, want less than %v (Ctrl+Up should shrink the results pane)", got, before)
+		t.Errorf("splitter ratio = %v, want less than %v (Ctrl+Up should shrink the editor pane)", got, before)
 	}
 }
 
@@ -221,6 +511,65 @@ func TestQueryPanelEscapeReturnsFocusToEditor(t *testing.T) {
 	}
 	if qp.resultsFocused {
 		t.Errorf("resultsFocused still true after Escape")
+	}
+}
+
+// TestQueryPanelBlockClickSelectsStatement: a gutter double-click or a
+// triple-click in the query editor selects the statement there, as Ctrl+Enter
+// does; a single gutter click selects the line, and single and double clicks on
+// the text keep caret and word.
+func TestQueryPanelBlockClickSelectsStatement(t *testing.T) {
+	qp := NewQueryPanel(newTestApp(), "Query 1")
+	qp.SetBounds(0, 0, 80, 24)
+	qp.editor.SetText("SELECT 1;\nSELECT name\nFROM sys.objects;")
+	r := qp.editor.Bounds()
+	click := func(x, y int) {
+		qp.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
+		qp.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone))
+	}
+	const want = "SELECT name\nFROM sys.objects;"
+
+	click(r.X, r.Y+1) // gutter
+	if got := qp.editor.SelectedText(); got != "SELECT name\n" {
+		t.Fatalf("gutter click selected %q, want the line", got)
+	}
+	click(r.X, r.Y+1)
+	if got := qp.editor.SelectedText(); got != want {
+		t.Fatalf("gutter double-click selected %q, want %q", got, want)
+	}
+	x := r.X + 10 // inside "sys" on row 2
+	click(x, r.Y+2)
+	if qp.editor.HasSelection() {
+		t.Fatalf("single click selected %q", qp.editor.SelectedText())
+	}
+	click(x, r.Y+2)
+	if got := qp.editor.SelectedText(); got != "sys" {
+		t.Fatalf("double-click selected %q, want the word", got)
+	}
+	click(x, r.Y+2)
+	if got := qp.editor.SelectedText(); got != want {
+		t.Fatalf("triple-click selected %q, want %q", got, want)
+	}
+
+	// An indented statement with no ';' before it: its line number, not the
+	// statement above.
+	qp.editor.SetText("SELECT 1\n    SELECT 2")
+	click(r.X, r.Y+1)
+	click(r.X, r.Y+1)
+	if got := qp.editor.SelectedText(); got != "SELECT 2" {
+		t.Fatalf("gutter double-click on an indented line selected %q, want %q", got, "SELECT 2")
+	}
+
+	// No statement on the line: the triple-click stays a plain press, whose
+	// drag selects as usual.
+	qp.editor.SetText("SELECT 1\nGO\n\nGO\nSELECT 2")
+	click(x, r.Y+2)
+	click(x, r.Y+2)
+	qp.HandleMouse(tcell.NewEventMouse(x, r.Y+2, tcell.Button1, tcell.ModNone))
+	qp.HandleMouse(tcell.NewEventMouse(x, r.Y+4, tcell.Button1, tcell.ModNone))
+	qp.HandleMouse(tcell.NewEventMouse(x, r.Y+4, tcell.ButtonNone, tcell.ModNone))
+	if !qp.editor.HasSelection() {
+		t.Fatal("a triple-click with no statement under it swallowed the press's drag")
 	}
 }
 
@@ -258,6 +607,58 @@ func TestQueryPanelClickRoutesFocusBetweenEditorAndResults(t *testing.T) {
 	}
 }
 
+func TestQueryPanelPlanPlaceholderClickFocusesResults(t *testing.T) {
+	for _, mode := range []string{"waiting", "parse-error"} {
+		for _, button := range []tcell.ButtonMask{tcell.Button1, tcell.Button2} {
+			t.Run(fmt.Sprintf("%s/%d", mode, button), func(t *testing.T) {
+				qp := NewQueryPanel(newTestApp(), "Query 1")
+				qp.SetBounds(0, 0, 80, 24)
+				qp.editor.SetText("SELECT 1")
+				qp.planView = qp.newPlanView()
+				if mode == "waiting" {
+					qp.planView.SetLive(nil, nil)
+				} else if err := qp.planView.SetPlanXML("bad"); err == nil {
+					t.Fatal("invalid XML was accepted")
+				}
+				qp.resultsShown = true
+				qp.bindResultTabs(0)
+				r := qp.splitter.SecondRect()
+				if !qp.HandleMouse(tcell.NewEventMouse(r.X+4, r.Y+4, button, tcell.ModNone)) || !qp.resultsFocused {
+					t.Fatal("clicking the plan placeholder did not focus results")
+				}
+				qp.HandleMouse(tcell.NewEventMouse(r.X+4, r.Y+4, tcell.ButtonNone, tcell.ModNone))
+				qp.HandleKey(tcell.NewEventKey(tcell.KeyRune, "2", tcell.ModNone))
+				if qp.editor.Text() != "SELECT 1" {
+					t.Fatal("plan navigation edited SQL after clicking the placeholder")
+				}
+			})
+		}
+	}
+}
+
+func TestQueryPanelShortSummaryClickFocusesResults(t *testing.T) {
+	for _, button := range []tcell.ButtonMask{tcell.Button1, tcell.Button2} {
+		t.Run(fmt.Sprint(button), func(t *testing.T) {
+			qp := NewQueryPanel(newTestApp(), "Query 1")
+			qp.SetBounds(0, 0, 80, 24)
+			qp.editor.SetText("SELECT 1")
+			qp.setEstimatedPlan(testPlanResult(), false)
+			for _, key := range []string{"2", "o", "o"} {
+				qp.planView.HandleKey(tcell.NewEventKey(tcell.KeyRune, key, tcell.ModNone))
+			}
+			qp.setResultsFocused(false)
+			if !qp.HandleMouse(tcell.NewEventMouse(2, 20, button, tcell.ModNone)) || !qp.resultsFocused {
+				t.Fatal("clicking the shortened Summary header did not focus results")
+			}
+			qp.HandleMouse(tcell.NewEventMouse(2, 20, tcell.ButtonNone, tcell.ModNone))
+			qp.HandleKey(tcell.NewEventKey(tcell.KeyRune, "1", tcell.ModNone))
+			if qp.editor.Text() != "SELECT 1" || qp.planView.OverlayActive() {
+				t.Fatal("short Summary click edited SQL or opened an invisible overlay")
+			}
+		})
+	}
+}
+
 // TestQueryPanelEditorDragDoesNotStealSplitterOrTabs pins down the gesture
 // ownership QueryPanel.dragZone establishes: a text-selection drag started
 // in the editor keeps every event until the button comes back up, even
@@ -272,7 +673,7 @@ func TestQueryPanelEditorDragDoesNotStealSplitterOrTabs(t *testing.T) {
 	qp.editor.SetText("SELECT 1\nSELECT 2\nSELECT 3\n")
 	// Two result sets, so there is more than one tab to switch between.
 	qp.setResult(newTestResult(2, false), false)
-	qp.setActiveTab(0)
+	qp.tabs.SetActiveIndex(0)
 
 	ratioBefore := qp.splitter.Ratio()
 	editorRect := qp.splitter.FirstRect()
@@ -283,16 +684,16 @@ func TestQueryPanelEditorDragDoesNotStealSplitterOrTabs(t *testing.T) {
 		t.Fatalf("dragZone = %v (held %v) after pressing in the editor, want qZoneEditor", z, held)
 	}
 	// Drag on down across the splitter bar and the tab row below it.
-	for _, y := range []int{barY - 1, barY, qp.tabRect.Y, qp.tabRect.Y + 2} {
+	for _, y := range []int{barY - 1, barY, qp.tabs.Rects().Tabs.Y, qp.tabs.Rects().Tabs.Y + 2} {
 		qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, y, tcell.Button1, tcell.ModNone))
 	}
-	qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, qp.tabRect.Y+2, tcell.ButtonNone, tcell.ModNone))
+	qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, qp.tabs.Rects().Tabs.Y+2, tcell.ButtonNone, tcell.ModNone))
 
 	if got := qp.splitter.Ratio(); got != ratioBefore {
 		t.Errorf("splitter ratio = %v after an editor drag crossing the bar, want %v", got, ratioBefore)
 	}
-	if qp.activeTab != 0 {
-		t.Errorf("activeTab = %d after an editor drag crossing the tab row, want 0", qp.activeTab)
+	if qp.tabs.ActiveIndex() != 0 {
+		t.Errorf("activeTab = %d after an editor drag crossing the tab row, want 0", qp.tabs.ActiveIndex())
 	}
 	if qp.resultsFocused {
 		t.Errorf("resultsFocused = true after a drag that started in the editor, want false")
@@ -324,7 +725,7 @@ func TestQueryPanelSwallowsWheelDuringADrag(t *testing.T) {
 		big.Sets[0].Rows = append(big.Sets[0].Rows, []string{"v"})
 	}
 	qp.setResult(big, false)
-	qp.setActiveTab(0)
+	qp.tabs.SetActiveIndex(0)
 
 	editorRect := qp.splitter.FirstRect()
 	qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, editorRect.Y, tcell.Button1, tcell.ModNone))
@@ -336,7 +737,7 @@ func TestQueryPanelSwallowsWheelDuringADrag(t *testing.T) {
 	// Wheel, mid-drag, down over the results grid. Several ticks, so the
 	// assertion doesn't depend on one being enough to move a short grid.
 	for range 5 {
-		if !qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, qp.tabRect.Y+3, tcell.WheelDown, tcell.ModNone)) {
+		if !qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, qp.tabs.Rects().Tabs.Y+3, tcell.WheelDown, tcell.ModNone)) {
 			t.Fatal("HandleMouse returned false for a wheel tick during a drag; it must consume it")
 		}
 	}
@@ -348,7 +749,7 @@ func TestQueryPanelSwallowsWheelDuringADrag(t *testing.T) {
 	}
 
 	// The release ends the gesture, so the swallow is scoped to it.
-	qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, qp.tabRect.Y+3, tcell.ButtonNone, tcell.ModNone))
+	qp.HandleMouse(tcell.NewEventMouse(editorRect.X+10, qp.tabs.Rects().Tabs.Y+3, tcell.ButtonNone, tcell.ModNone))
 	if z, held := qp.dragZone.Owner(); held {
 		t.Errorf("dragZone = %v after the release, want none held", z)
 	}
@@ -518,14 +919,12 @@ func TestResultsToTextMemo(t *testing.T) {
 		t.Fatalf("same set re-rendered: %q, want the memoised text", got)
 	}
 
-	qp.activeTab = 1
-	qp.renderActiveTab()
+	qp.tabs.SetActiveIndex(1)
 	if got := qp.resultsText.Text(); !strings.Contains(got, "second") {
 		t.Fatalf("second tab shows %q, want its own set", got)
 	}
 
-	qp.activeTab = 0
-	qp.renderActiveTab()
+	qp.tabs.SetActiveIndex(0)
 	a.cfg.MaxTextColumnLength = 3 // same result, same tab
 	qp.renderActiveTab()
 	if got, want := qp.resultsText.Text(), "A  \n---\ncha"; got != want {
@@ -590,7 +989,7 @@ func TestResultsToTextDropsASupersededRendering(t *testing.T) {
 	qp.SetBounds(0, 0, 80, 24)
 	qp.resultsMode = ResultsModeText
 	qp.setResult(largeTextResult(2), false)
-	qp.setActiveTab(1)
+	qp.tabs.SetActiveIndex(1)
 	drainUntil(t, a, func() bool { return !qp.textFormatting() }, "the second set's rendering")
 	a.drainPending()
 
@@ -942,7 +1341,7 @@ func TestExecuteDisconnectedOpensConnectDialog(t *testing.T) {
 	}
 }
 
-// TestExecuteWhileConnectingSaysConnecting: an F5 in the seconds a new
+// TestExecuteWhileConnectingSaysConnecting: Execute in the seconds a new
 // window's connect is still in flight (an Entra token fetch makes them
 // noticeable) used to report "No active connection — use File > Connect",
 // and a Reconnect in that gap started a second dial. Both now say the
@@ -961,8 +1360,9 @@ func TestExecuteWhileConnectingSaysConnecting(t *testing.T) {
 	if qp.results.ColumnIndex("Message") >= 0 {
 		t.Error(`results grid replaced with "No active connection" while connecting`)
 	}
-	if got := qp.connInfoText(); got != "Connecting to t-qmi-01..." {
-		t.Errorf("connInfoText() = %q, want the connecting notice", got)
+	qp.updateConnectionHeader()
+	if h := qp.connectionHeader; h.Left != "Connecting to t-qmi-01..." || h.ActionLabel != "" || h.Badge != "" {
+		t.Errorf("header = %+v, want only the connecting notice", h)
 	}
 
 	sc := &db.ServerConn{Opts: config.Connection{Server: "t-qmi-01"}}
@@ -988,23 +1388,23 @@ func TestResultsStatusTextOnEveryTab(t *testing.T) {
 	qp.setResult(newTestResult(1, false), false)
 
 	// Results grid.
-	qp.setActiveTab(0)
+	qp.tabs.SetActiveIndex(0)
 	if got := qp.resultsStatusText(); !strings.Contains(got, "1 rows") || !strings.Contains(got, "Row: 1") {
 		t.Errorf("grid tab status = %q, want the row/column position and row count", got)
 	}
 
 	// Results To Text renders the same set through the editor instead.
-	qp.resultsMode = ResultsModeText
+	qp.SetResultsMode(ResultsModeText)
 	if !qp.textTabActive() {
 		t.Fatal("textTabActive() = false after switching to Results To Text")
 	}
 	if got := qp.resultsStatusText(); !strings.Contains(got, "1 rows") {
 		t.Errorf("text tab status = %q, want the row count", got)
 	}
-	qp.resultsMode = ResultsModeGrid
+	qp.SetResultsMode(ResultsModeGrid)
 
 	// Messages.
-	qp.setActiveTab(qp.messagesTabIndex())
+	qp.tabs.SetActiveIndex(qp.messagesTabIndex())
 	if got := qp.resultsStatusText(); !strings.Contains(got, "message") {
 		t.Errorf("messages tab status = %q, want a message count", got)
 	}
@@ -1024,21 +1424,21 @@ func TestResultsStatusShoutsTruncatedSet(t *testing.T) {
 	qp.setResult(res, false)
 	const shout = "MORE ROWS NOT FETCHED - MAX FETCH ROWS IS 2"
 
-	qp.setActiveTab(0)
+	qp.tabs.SetActiveIndex(0)
 	if got := qp.resultsStatusText(); !strings.HasPrefix(got, shout) || !strings.Contains(got, "2 rows") {
 		t.Errorf("truncated set's status = %q, want it to lead with %q", got, shout)
 	}
 	if qp.resultsStatusStyle() == theme.StyleGridStatus() {
 		t.Error("truncated set's status kept the routine style")
 	}
-	qp.setActiveTab(1)
+	qp.tabs.SetActiveIndex(1)
 	if got := qp.resultsStatusText(); strings.Contains(got, "MORE ROWS") {
 		t.Errorf("complete set's status = %q, want no notice", got)
 	}
 	if qp.resultsStatusStyle() != theme.StyleGridStatus() {
 		t.Error("complete set's status took the alert style")
 	}
-	qp.setActiveTab(qp.messagesTabIndex())
+	qp.tabs.SetActiveIndex(qp.messagesTabIndex())
 	if got := qp.resultsStatusText(); !strings.HasPrefix(got, shout) {
 		t.Errorf("messages tab status = %q, want it to lead with %q", got, shout)
 	}
@@ -1063,7 +1463,7 @@ func TestResultsStatusTextWhileExecuting(t *testing.T) {
 	qp := NewQueryPanel(a, "Query 1")
 	qp.SetBounds(0, 0, 80, 24)
 	qp.setResult(newTestResult(1, false), false)
-	qp.resultsMode = ResultsModeText
+	qp.SetResultsMode(ResultsModeText)
 	qp.executing = true
 	qp.execStart = time.Now()
 
@@ -1129,16 +1529,20 @@ func TestNonGridTabsReserveTheStatusRow(t *testing.T) {
 	qp.SetBounds(0, 0, 80, 24)
 
 	bottom := qp.splitter.SecondRect()
-	if qp.statusRect.H != 1 {
-		t.Fatalf("statusRect.H = %d, want 1", qp.statusRect.H)
+	if qp.tabs.Rects().Footer.H != 0 || qp.results.Bounds().Bottom() != bottom.Bottom() {
+		t.Fatal("the grid lost its own status row to a second container footer")
 	}
-	if want := bottom.Bottom() - 1; qp.statusRect.Y != want {
+	qp.tabs.SetActiveIndex(qp.messagesTabIndex())
+	if qp.tabs.Rects().Footer.H != 1 {
+		t.Fatalf("statusRect.H = %d, want 1", qp.tabs.Rects().Footer.H)
+	}
+	if want := bottom.Bottom() - 1; qp.tabs.Rects().Footer.Y != want {
 		t.Errorf("statusRect.Y = %d, want %d — the results area's own bottom row, the same one the grid puts its status on",
-			qp.statusRect.Y, want)
+			qp.tabs.Rects().Footer.Y, want)
 	}
-	if qp.statusRect.X != bottom.X || qp.statusRect.W != bottom.W {
+	if qp.tabs.Rects().Footer.X != bottom.X || qp.tabs.Rects().Footer.W != bottom.W {
 		t.Errorf("statusRect spans %d..%d, want the full results width %d..%d",
-			qp.statusRect.X, qp.statusRect.X+qp.statusRect.W, bottom.X, bottom.X+bottom.W)
+			qp.tabs.Rects().Footer.X, qp.tabs.Rects().Footer.X+qp.tabs.Rects().Footer.W, bottom.X, bottom.X+bottom.W)
 	}
 }
 
@@ -1148,13 +1552,13 @@ func TestNoStatusRowWhenResultsAreaIsTiny(t *testing.T) {
 	a := newTestApp()
 	qp := NewQueryPanel(a, "Query 1")
 	qp.setResult(newTestResult(1, false), false)
-	qp.SetBounds(0, 0, 80, 5)
-
-	if qp.splitter.SecondRect().H > 1 {
-		t.Skip("results area still has room to spare at this size")
+	qp.tabs.SetActiveIndex(qp.messagesTabIndex())
+	qp.SetBounds(0, 0, 80, 3)
+	if qp.tabs.Rects().Footer.H != 0 {
+		t.Errorf("statusRect = %+v, want the zero rect in a results area with no row to spare", qp.tabs.Rects().Footer)
 	}
-	if qp.statusRect.H != 0 {
-		t.Errorf("statusRect = %+v, want the zero rect in a results area with no row to spare", qp.statusRect)
+	if qp.tabs.Rects().Tabs.H != 0 || qp.messages.Bounds().H != qp.splitter.SecondRect().H {
+		t.Fatal("tiny results chrome took the Messages content row")
 	}
 }
 
@@ -1166,7 +1570,7 @@ func TestClearResultsEmptiesPreviousRun(t *testing.T) {
 	qp := NewQueryPanel(a, "Query 1")
 	qp.SetBounds(0, 0, 80, 24)
 	qp.setResult(newTestResult(1, false), false)
-	qp.setActiveTab(0)
+	qp.tabs.SetActiveIndex(0)
 	if qp.results.Row(0) == nil {
 		t.Fatalf("grid has no rows after setResult, nothing for clearResults to clear")
 	}
@@ -1193,7 +1597,7 @@ func TestClearResultsEmptiesPreviousRun(t *testing.T) {
 	}
 }
 
-// Dirty is cached per document version (B10), so it must still answer right
+// Dirty is cached per document version, so it must still answer right
 // through typing, undo back to the saved text, and a save — and must not
 // re-read the text while the version stands still.
 func TestQueryPanelDirtyCachesPerVersion(t *testing.T) {
@@ -1230,6 +1634,14 @@ func TestQueryPanelDirtyCachesPerVersion(t *testing.T) {
 	qp.markSaved()
 	if qp.Dirty() {
 		t.Error("Dirty after a save at the same version; markSaved didn't clear the cache")
+	}
+
+	// A save in the middle of a word is a stop for Undo: the word typed on after
+	// it must not take the saved half back with it.
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone))
+	qp.editor.Undo()
+	if qp.Dirty() {
+		t.Errorf("undo after a save mid-word left %q, want the saved %q", qp.editor.Text(), qp.savedText)
 	}
 }
 
@@ -1333,6 +1745,43 @@ func TestScriptToRunStartsOnTheSelectionsLine(t *testing.T) {
 	qp.editor.HandleKey(shiftUp) // select upwards to row 2
 	if text, first := qp.scriptToRun(); first != 2 || text != "select 3\n" {
 		t.Errorf("backward selection: scriptToRun = %q, %d; want %q, 2", text, first, "select 3\n")
+	}
+}
+
+// Running a column selection reads it without copying it: a column copied before
+// the run must still paste as a column, not as plain lines.
+func TestRunningAColumnSelectionKeepsAColumnCopy(t *testing.T) {
+	for name, run := range map[string]func(*QueryPanel){
+		"execute or estimated plan": func(qp *QueryPanel) { qp.scriptToRun() },
+		"execute selection":         (*QueryPanel).ExecuteSelection,
+	} {
+		t.Run(name, func(t *testing.T) {
+			qp := NewQueryPanel(newTestApp(), "Query 1")
+			qp.SetBounds(0, 0, 80, 24)
+			qp.editor.SetText("ab\ncd")
+			block := tcell.ModAlt | tcell.ModShift
+			selectColumn := func() {
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", block))
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRight, "", block))
+			}
+			selectColumn()
+			clip := qp.editor.SelectedText()
+			if clip != "a\nc" {
+				t.Fatalf("setup: column copy %q", clip)
+			}
+			qp.editor.GoToLine(0)
+			qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
+			selectColumn()
+			if !qp.editor.HasBlockSelection() {
+				t.Fatal("setup: no second column selected")
+			}
+			run(qp)
+			qp.editor.GoToLine(0)
+			qp.editor.Paste(clip)
+			if got := qp.editor.Text(); got != "aab\nccd" {
+				t.Errorf("Text() = %q, want the first column pasted as a column", got)
+			}
+		})
 	}
 }
 
@@ -1505,5 +1954,162 @@ func TestCSVSinkMatchesCommandLineOutFile(t *testing.T) {
 	cliData, _ := os.ReadFile(cliPath)
 	if len(tuiData) == 0 || string(tuiData) != string(cliData) {
 		t.Errorf("Results To File %q\n--out-file      %q", tuiData, cliData)
+	}
+}
+
+// The query panel's editors sit against the panel frame's side (and the SQL
+// editor above the results bar or the frame's bottom): a │ or ─ scrollbar
+// track there drew a second line beside the border (docs/ui-rules.md §
+// Panels). The results views keep a ─ track, since the status row is below.
+func TestQueryPanelEditorsShadeTracksAgainstTheFrame(t *testing.T) {
+	a := newTestApp()
+	qp := NewQueryPanel(a, "Query 1")
+	text := strings.Repeat("wide ", 20) + strings.Repeat("\nx", 30)
+	for _, tc := range []struct {
+		name           string
+		ed             *editor.Editor
+		vTrack, hTrack string
+	}{
+		{"editor", qp.editor, "░", "░"},
+		{"messages", qp.messages, "░", "─"},
+		{"resultsText", qp.resultsText, "░", "─"},
+	} {
+		const w, h = 30, 8
+		tc.ed.SetBounds(0, 0, w, h)
+		tc.ed.SetText(text)
+		b := core.NewBuffer(w, h)
+		tc.ed.Draw(b)
+		if got, _, _ := b.Get(w-1, h-2); got != tc.vTrack {
+			t.Errorf("%s: vertical track = %q, want %q", tc.name, got, tc.vTrack)
+		}
+		if got, _, _ := b.Get(w-2, h-1); got != tc.hTrack {
+			t.Errorf("%s: horizontal track = %q, want %q", tc.name, got, tc.hTrack)
+		}
+	}
+}
+
+// The results grid's last row is the frame's bottom border's neighbour: its
+// horizontal scrollbar drew a ─ track directly above that border.
+func TestResultsGridHorizontalTrackIsShadedAboveTheFrame(t *testing.T) {
+	a := newTestApp()
+	qp := NewQueryPanel(a, "Query 1")
+	var cols, row []string
+	for i := range 12 {
+		cols = append(cols, fmt.Sprintf("Column%02d", i))
+		row = append(row, "value")
+	}
+	const w, h = 40, 6
+	qp.results.SetBounds(0, 0, w, h)
+	qp.results.SetData(cols, [][]string{row})
+	b := core.NewBuffer(w, h)
+	qp.results.Draw(b)
+	// The track runs left from the status text; its thumb starts at the left.
+	line := b.Row(h - 1)
+	if !strings.Contains(line, "░") || strings.Contains(line, "─") {
+		t.Errorf("results status row %q: want a ░ track, no ─", line)
+	}
+}
+
+// F5, Ctrl+Enter and Ctrl+R are the panel's even with suggestions showing: the
+// editor has no use for them, and Ctrl+Enter there would type a line break.
+func TestQueryPanelRunKeysPassTheCompletionPopup(t *testing.T) {
+	for name, ev := range map[string]*tcell.EventKey{
+		"F5":               tcell.NewEventKey(tcell.KeyF5, "", tcell.ModNone),
+		"Ctrl+R":           tcell.NewEventKey(tcell.KeyCtrlR, "", tcell.ModCtrl),
+		"Ctrl+Enter":       tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModCtrl),
+		"Ctrl+Enter (VTE)": tcell.NewEventKey(tcell.KeyCtrlJ, "", tcell.ModCtrl),
+	} {
+		qp := NewQueryPanel(newTestApp(), "Query 1")
+		qp.SetBounds(0, 0, 80, 24)
+		qp.editor.SetCompletionProvider(func(editor.CompletionRequest) ([]editor.CompletionItem, int) {
+			return []editor.CompletionItem{{Text: "select", Label: "select"}}, 0
+		})
+		qp.HandleKey(tcell.NewEventKey(tcell.KeyRune, "s", tcell.ModNone))
+		if !qp.editor.OverlayActive() {
+			t.Fatalf("%s: completion popup did not open", name)
+		}
+		if !qp.HandleKey(ev) {
+			t.Errorf("%s not handled with the popup open", name)
+		}
+		if qp.editor.OverlayActive() {
+			t.Errorf("%s left the popup open", name)
+		}
+		if got := qp.editor.Text(); got != "s" {
+			t.Errorf("%s changed the text to %q", name, got)
+		}
+		if core.IsCtrlEnter(ev) && qp.editor.SelectedText() != "s" {
+			t.Errorf("%s selected %q, want the statement", name, qp.editor.SelectedText())
+		}
+	}
+}
+
+// Classic's Messages pane is plain text, as SSMS's is: no line-number gutter.
+// Default keeps its gutter.
+func TestMessagesGutterFollowsPalette(t *testing.T) {
+	saved := *theme.Active()
+	t.Cleanup(func() { theme.SetPalette(saved) })
+	for _, p := range []theme.Palette{theme.Default, theme.Classic} {
+		theme.SetPalette(p)
+		a, screen := newStatusTestApp(t, 120, 30)
+		qp := NewQueryPanel(a, "Query")
+		a.panels.SetActiveIndex(a.panels.AddPanel(qp))
+		qp.setEstimatedPlan(&query.Result{Messages: []query.Message{{Text: "Commands completed successfully."}}}, false)
+		a.draw()
+		if !qp.onMessagesTab() {
+			t.Fatal("fixture did not select Messages")
+		}
+		x, _, ok := screen.Find("Commands completed")
+		if !ok {
+			t.Fatal("message not drawn")
+		}
+		if indented := x > qp.messages.Bounds().X; indented == p.HideOutputLineNumbers {
+			t.Errorf("HideOutputLineNumbers=%v: message at x=%d, pane at x=%d", p.HideOutputLineNumbers, x, qp.messages.Bounds().X)
+		}
+	}
+}
+
+// A theme switch reaches the Messages pane of a query already open, before the
+// next draw.
+func TestThemeSwitchUpdatesOpenMessagesGutter(t *testing.T) {
+	saved := *theme.Active()
+	t.Cleanup(func() { theme.SetPalette(saved) })
+	theme.SetPalette(theme.Default)
+	a, screen := newStatusTestApp(t, 120, 30)
+	qp := NewQueryPanel(a, "Query")
+	a.panels.SetActiveIndex(a.panels.AddPanel(qp))
+	qp.setEstimatedPlan(&query.Result{Messages: []query.Message{{Text: "Commands completed successfully."}}}, false)
+	for _, tc := range []struct {
+		theme  config.ColorTheme
+		gutter bool
+	}{{config.ThemeClassic, false}, {config.ThemeDark, true}} {
+		a.setColorTheme(tc.theme)
+		a.draw()
+		x, _, ok := screen.Find("Commands completed")
+		if !ok {
+			t.Fatal("message not drawn")
+		}
+		if got := x > qp.messages.Bounds().X; got != tc.gutter {
+			t.Errorf("theme %v: gutter = %v, want %v", tc.theme, got, tc.gutter)
+		}
+	}
+}
+
+// The editor ends a line at a lone CR and a CRLF too: split at LF alone, the
+// error colour and go-to-line maps fell behind the text after PRINT
+// 'a'+CHAR(13)+'b'.
+func TestMessageLineMapsFollowEveryLineEnding(t *testing.T) {
+	qp := NewQueryPanel(newTestApp(), "Query 1")
+	qp.setMessages([]query.Message{
+		{Text: "a\rb\r\nc\nd"},
+		{Text: "boom", IsError: true, Line: 7},
+	})
+	if got, want := qp.messages.Text(), "a\nb\nc\nd\nboom"; got != want {
+		t.Fatalf("text = %q, want %q", got, want)
+	}
+	if got, want := qp.messageErrorLines, []bool{false, false, false, false, true}; !slices.Equal(got, want) {
+		t.Errorf("messageErrorLines = %v, want %v", got, want)
+	}
+	if got, want := qp.messageLines, []int{0, 0, 0, 0, 7}; !slices.Equal(got, want) {
+		t.Errorf("messageLines = %v, want %v", got, want)
 	}
 }

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -156,11 +157,11 @@ func TestSQLExpressionCompletionAccepts(t *testing.T) {
 		{"SELECT * FROM dbo.Customers WHERE ", "subs", "", "SELECT * FROM dbo.Customers WHERE SUBSTRING(|)"},
 		{"SELECT * FROM dbo.Customers WHERE Id IS DISTINCT FROM ", "nu", "", "SELECT * FROM dbo.Customers WHERE Id IS DISTINCT FROM NULL|"},
 		{"SELECT * FROM dbo.Customers WHERE ", "subs", " /* keep */ (Name, 1, 2) = 'ab'", "SELECT * FROM dbo.Customers WHERE SUBSTRING /* keep */ (|Name, 1, 2) = 'ab'"},
-		{"SELECT * FROM dbo.Customers WHERE ", "exi", "", "SELECT * FROM dbo.Customers WHERE EXISTS (|)"},
+		{"SELECT * FROM dbo.Customers WHERE ", "exi", "", "SELECT * FROM dbo.Customers WHERE EXISTS (SELECT 1 FROM |)"},
 		{"SELECT * FROM dbo.Customers WHERE ", "exi", " (SELECT 1 FROM dbo.Orders)", "SELECT * FROM dbo.Customers WHERE EXISTS (|SELECT 1 FROM dbo.Orders)"},
-		{"SELECT * FROM dbo.Customers WHERE NOT ", "exi", "", "SELECT * FROM dbo.Customers WHERE NOT EXISTS (|)"},
+		{"SELECT * FROM dbo.Customers WHERE NOT ", "exi", "", "SELECT * FROM dbo.Customers WHERE NOT EXISTS (SELECT 1 FROM |)"},
 		{"SELECT * FROM dbo.Customers WHERE ", "not", " /* keep */ EXISTS (SELECT 1)", "SELECT * FROM dbo.Customers WHERE NOT /* keep */ EXISTS (|SELECT 1)"},
-		{"SELECT * FROM dbo.Customers WHERE ", "not", " /* keep */ EXISTS", "SELECT * FROM dbo.Customers WHERE NOT /* keep */ EXISTS (|)"},
+		{"SELECT * FROM dbo.Customers WHERE ", "not", " /* keep */ EXISTS", "SELECT * FROM dbo.Customers WHERE NOT /* keep */ EXISTS (SELECT 1 FROM |)"},
 		{"SELECT * FROM dbo.Customers WHERE ", "not", " /* keep */ EXISTS (SELECT", "SELECT * FROM dbo.Customers WHERE NOT /* keep */ EXISTS (|SELECT"},
 		{"SELECT * FROM dbo.Customers WHERE ", "conta", "", "SELECT * FROM dbo.Customers WHERE CONTAINS(|)"},
 		{"SELECT * FROM dbo.Customers WHERE ", "freet", "", "SELECT * FROM dbo.Customers WHERE FREETEXT(|)"},
@@ -202,6 +203,11 @@ func TestSQLExpressionCompletionAccepts(t *testing.T) {
 		{"SELECT PARSE(Name AS ", "dateti", ")", "SELECT PARSE(Name AS DATETIME2|)"},
 		{"SELECT TRY_PARSE(Name AS ", "int", ")", "SELECT TRY_PARSE(Name AS INT|)"},
 		{"SELECT * FROM ", "generate_s", "", "SELECT * FROM GENERATE_SERIES(|)"},
+		{"SELECT ", "cast", "", "SELECT CAST(| AS )"},
+		{"SELECT ", "try_cas", " FROM dbo.Customers", "SELECT TRY_CAST(| AS ) FROM dbo.Customers"},
+		{"SELECT ", "try_conv", "", "SELECT TRY_CONVERT(|, )"},
+		{"SELECT ", "try_pars", "", "SELECT TRY_PARSE(| AS )"},
+		{"SELECT ", "cast", "(Id AS INT)", "SELECT CAST(|Id AS INT)"},
 		{"SELECT * FROM ", "openr", "", "SELECT * FROM OPENROWSET(BULK '|')"},
 		{"SELECT * FROM ", "openr", " AS src", "SELECT * FROM OPENROWSET(BULK '|') AS src"},
 		{"SELECT N'\u4e2d' AS [Name]\nFROM ", "openr", "", "SELECT N'\u4e2d' AS [Name]\nFROM OPENROWSET(BULK '|')"},
@@ -215,7 +221,10 @@ func TestSQLExpressionCompletionAccepts(t *testing.T) {
 		{"SELECT DATEADD(", "da", ", 1, GETDATE())", "SELECT DATEADD(DAY|, 1, GETDATE())"},
 		{"SELECT ", "datefromp", "", "SELECT DATEFROMPARTS(|)"},
 		{"SELECT * FROM dbo.Customers CROSS APPLY ", "regexp_m", "", "SELECT * FROM dbo.Customers CROSS APPLY REGEXP_MATCHES(|)"},
-		{"SELECT * FROM dbo.Customers CROSS APPLY ", "val", "", "SELECT * FROM dbo.Customers CROSS APPLY (VALUES (|))"},
+		{"SELECT * FROM dbo.Customers CROSS APPLY ", "val", "", "SELECT * FROM dbo.Customers CROSS APPLY (VALUES (|, , ), (, , ), (, , )) AS v(a, b, c)"},
+		{"SELECT * FROM ", "val", "", "SELECT * FROM (VALUES (|, , ), (, , ), (, , )) AS v(a, b, c)"},
+		{"SELECT * FROM dbo.Customers c JOIN ", "val", "", "SELECT * FROM dbo.Customers c JOIN (VALUES (|, , ), (, , ), (, , )) AS v(a, b, c)"},
+		{"MERGE dbo.Customers AS t USING ", "val", "", "MERGE dbo.Customers AS t USING (VALUES (|, , ), (, , ), (, , )) AS v(a, b, c)"},
 		{"SELECT * FROM sys.", "dm_ex", "", "SELECT * FROM sys.dm_exec_sql_text(|)"},
 		{"SELECT * FROM sys.", "dm_ex", "(0x1234) AS s", "SELECT * FROM sys.dm_exec_sql_text(|0x1234) AS s"},
 		{"SELECT * FROM ", "fnOrders", "", "SELECT * FROM dbo.fnOrdersFor(|)"},
@@ -338,6 +347,46 @@ func TestSQLCompletionWindowCallContinuationContexts(t *testing.T) {
 	}
 }
 
+// An expression offers a string literal to start, the cursor between its
+// quotes; a table name position does not.
+func TestSQLCompletionStringLiterals(t *testing.T) {
+	for _, tt := range []struct {
+		sql  string
+		want bool
+	}{
+		{"SELECT * FROM dbo.Customers WHERE Name = |", true},
+		{"SELECT |", true},
+		{"UPDATE dbo.Customers SET Name = |", true},
+		{"INSERT INTO dbo.Customers (Name) VALUES (|", true},
+		{"SELECT * FROM |", false},
+		{"SELECT Name FROM dbo.Customers ORDER BY |", false},
+		{"SELECT Name FROM dbo.Customers GROUP BY |", false},
+		{"SELECT ROW_NUMBER() OVER (ORDER BY |", false},
+		{"SELECT Name FROM dbo.Customers ORDER BY CASE WHEN Name = |", true},
+	} {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		lines, row, col := linesAndCursor(t, tt.sql)
+		items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		if containsLabel(items, "''") != tt.want || containsLabel(items, "N''") != tt.want {
+			t.Errorf("%s: string literals present, want %v in %q", tt.sql, tt.want, labels(items))
+		}
+		if l := labels(items); tt.want && slices.Index(l, "N''") != slices.Index(l, "''")+1 {
+			t.Errorf("%s: '' and N'' apart in %q", tt.sql, l)
+		}
+		for _, it := range items {
+			if (it.Label == "''" || it.Label == "N''") && (it.Text != it.Label || it.CursorOffset != -1) {
+				t.Errorf("%s: %s inserts %q with the cursor at %d, want between the quotes", tt.sql, it.Label, it.Text, it.CursorOffset)
+			}
+		}
+	}
+	// Typing N narrows to the Unicode literal.
+	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+	lines, row, col := linesAndCursor(t, "SELECT * FROM dbo.Customers WHERE Name = n|")
+	if items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col)); !containsLabel(items, "N''") || containsLabel(items, "''") {
+		t.Errorf("n|: items = %q, want N'' and not ''", labels(items))
+	}
+}
+
 func TestSQLCompletionWindowClauseAccepts(t *testing.T) {
 	for _, tt := range []struct{ before, after, want string }{
 		{"SELECT ANY_VALUE(Name) ", "", "SELECT ANY_VALUE(Name) OVER (|)"},
@@ -354,6 +403,8 @@ func TestSQLCompletionWindowClauseAccepts(t *testing.T) {
 		{"SELECT AVG(Id) ", "", "SELECT AVG(Id) OVER (|)"},
 		{"SELECT COUNT(Id) ", "", "SELECT COUNT(Id) OVER (|)"},
 		{"SELECT MEDIAN(Id) ", "", "SELECT MEDIAN(Id) OVER (|)"},
+		{"SELECT CORR(Id, Id) ", "", "SELECT CORR(Id, Id) OVER (|)"},
+		{"SELECT MIN_BY(Name, Id, 2) ", "", "SELECT MIN_BY(Name, Id, 2) OVER (|)"},
 		{"SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY Id) ", "", "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY Id) OVER (|)"},
 		{"SELECT LAG(Id) IGNORE NULLS ", "", "SELECT LAG(Id) IGNORE NULLS OVER (ORDER BY |)"},
 		{"SELECT SUM(Id)", "", "SELECT SUM(Id) OVER (|)"},
@@ -811,6 +862,10 @@ func TestSQLRestoredBuiltinFamilies(t *testing.T) {
 		{"SELECT median|", "MEDIAN", false, false},
 		{"SELECT any_v|", "ANY_VALUE", true, true},
 		{"SELECT median|", "MEDIAN", true, true},
+		{"SELECT corr|", "CORR", false, false},
+		{"SELECT corr|", "CORR", true, true},
+		{"SELECT Name FROM dbo.Customers GROUP BY Name HAVING kurt|", "KURTOSIS", true, true},
+		{"SELECT max_b|", "MAX_BY", true, true},
 		{"SELECT Name FROM dbo.Customers GROUP BY Name HAVING median|", "MEDIAN", true, true},
 		{"SELECT Name FROM dbo.Customers GROUP BY Name HAVING percentile_c|", "PERCENTILE_CONT", false, false},
 		{"SELECT Name FROM dbo.Customers GROUP BY Name HAVING percentile_c|", "PERCENTILE_CONT", true, true},
@@ -908,8 +963,103 @@ func FuzzSQLExpressionCompletion(f *testing.F) {
 		"SELECT JSON_ARRAYAGG(Name ORDER BY Id DESC, Name ASC ABSENT ON NULL RETURNING JSON)",
 		"SELECT JSON_QUERY(Name, '$.x[*]' WITH ARRAY WRAPPER), JSON_VALUE(Name, '$.x' RETURNING NVARCHAR(MAX))",
 		"SELECT TRY_PARSE(Name AS DECIMAL(18,2) USING 'en-US')",
+		"SELECT * FROM dbo.Customers GROUP BY Sca",
+		"SELECT * FROM dbo.Customers GROUP BY ROLLUP(HW",
+		"SELECT * FROM dbo.fnOrdersFor(Sca",
+		"SELECT * FROM dbo.Customers GROUP BY dbo.ScalarValue(Sca",
+		"SELECT * FROM dbo.Customers GROUP BY dbo.ScalarValue(Name) db",
+		"SELECT ) + dbo.ScalarValue(1 Sca",
+		"SELECT ) + dbo.HW3(1 HW",
+		"SELECT [odd schema].[tw",
+		"SELECT dbo.GETDATE(1)",
+		"CREATE PROCEDURE dbo.p AS BEGIN SELECT dbo.Sca| FROM dbo.Customers; END",
+		"CREATE PROCEDURE dbo.p AS BEGIN DECLARE @v int; SET @v = dbo.Sca|; EXEC dbo.GetCustomers @value = @v; END",
+		"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN dbo.Sca|; END",
+		"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN Sca|; END",
+		"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN 1 + dbo.Sca|; END",
+		"DECLARE @id int = 1; SELECT * FROM dbo.Customers WHERE Id = @i|",
+		"CREATE PROCEDURE dbo.p @id int, @t dbo.Ids READONLY AS SELECT * FROM @|",
 	} {
-		f.Add(sql, len([]rune(sql)))
+		cursor := len([]rune(sql))
+		if at := strings.IndexByte(sql, '|'); at >= 0 {
+			cursor = len([]rune(sql[:at]))
+			sql = strings.Replace(sql, "|", "", 1)
+		}
+		f.Add(sql, cursor)
+	}
+	functionSeeds := []struct {
+		sql            string
+		scalar, source bool
+	}{
+		{"SELECT dbo.|", true, false},
+		{"SELECT | FROM dbo.Customers", true, false},
+		{"SELECT 1 + dbo.|", true, false},
+		{"SELECT (dbo.|)", true, false},
+		{"SELECT * FROM dbo.Customers WHERE Id = dbo.|", true, false},
+		{"SELECT * FROM dbo.Customers WHERE Id = |", true, false},
+		{"SELECT c.Id FROM dbo.Customers c JOIN dbo.Orders o ON c.Id = dbo.|", true, false},
+		{"SELECT CustomerId FROM dbo.Orders GROUP BY CustomerId HAVING SUM(Total) > dbo.|", true, false},
+		{"SELECT * FROM dbo.Customers ORDER BY dbo.|", true, false},
+		{"SELECT * FROM dbo.Customers GROUP BY dbo.|", true, false},
+		{"SELECT * FROM dbo.Customers GROUP BY |", true, false},
+		{"SELECT * FROM dbo.Customers GROUP BY ROLLUP(dbo.|)", true, false},
+		{"SELECT * FROM dbo.Customers GROUP BY ROLLUP(|)", true, false},
+		{"SELECT * FROM dbo.Customers GROUP BY dbo.ScalarValue(dbo.|)", true, false},
+		{"SELECT * FROM dbo.Customers GROUP BY dbo.ScalarValue(|)", true, false},
+		{"SELECT SUM(Id) OVER (PARTITION BY dbo.|) FROM dbo.Customers", true, false},
+		{"SELECT SUM(Id) OVER (ORDER BY dbo.|) FROM dbo.Customers", true, false},
+		{"SELECT CASE WHEN dbo.| > 0 THEN 1 ELSE 0 END", true, false},
+		{"SELECT CASE WHEN Id = 1 THEN dbo.| ELSE 0 END FROM dbo.Customers", true, false},
+		{"SELECT CASE WHEN Id = 1 THEN 0 ELSE dbo.| END FROM dbo.Customers", true, false},
+		{"SELECT COUNT(dbo.|) FROM dbo.Customers", true, false},
+		{"SELECT COALESCE(Name, dbo.|) FROM dbo.Customers", true, false},
+		{"SELECT CONVERT(int, COALESCE(dbo.|, 0))", true, false},
+		{"SELECT DATEADD(day, dbo.|, GETDATE())", true, false},
+		{"SELECT dbo.ScalarValue(dbo.|)", true, false},
+		{"SELECT dbo.ClrValue(dbo.|)", true, false},
+		{"SELECT dbo.HW3(dbo.|)", true, false},
+		{"SELECT * FROM dbo.fnOrdersFor(|)", true, false},
+		{"SELECT * FROM dbo.fnOrdersFor(dbo.|)", true, false},
+		{"WITH q AS (SELECT * FROM dbo.Customers) SELECT dbo.| FROM q", true, false},
+		{"SELECT c.Id FROM dbo.Customers c WHERE EXISTS (SELECT 1 FROM dbo.Orders o WHERE o.CustomerId = dbo.|)", true, false},
+		{"SELECT (SELECT dbo.|)", true, false},
+		{"SELECT 1 UNION ALL SELECT dbo.|", true, false},
+		{"UPDATE dbo.Customers SET Name = dbo.|", true, false},
+		{"DELETE FROM dbo.Customers WHERE Id = dbo.|", true, false},
+		{"INSERT INTO dbo.Customers (Name) VALUES (dbo.|)", true, false},
+		{"SELECT * FROM dbo.|", false, true},
+		{"SELECT * FROM dbo.Customers c JOIN dbo.|", false, true},
+		{"SELECT * FROM dbo.Customers CROSS APPLY dbo.|", false, true},
+		{"EXEC dbo.|", false, false},
+		{"EXEC @rc = dbo.|", false, false},
+		{"EXEC dbo.GetCustomers @value = dbo.|", false, false},
+		{"CREATE PROCEDURE dbo.p @value dbo.| AS BEGIN SELECT 1; END", false, false},
+		{"SELECT CAST(Name AS dbo.|) FROM dbo.Customers", false, false},
+		{"SELECT DATEPART(dbo.|, GETDATE())", false, false},
+		{"CREATE FUNCTION dbo.f() RETURNS dbo.| AS BEGIN RETURN 1; END", false, false},
+		{"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN 1 dbo.|; END", false, false},
+		{"CREATE PROCEDURE dbo.p AS BEGIN SELECT dbo.| FROM dbo.Customers; END", true, false},
+		{"CREATE PROCEDURE dbo.p AS BEGIN DECLARE @v int; SET @v = dbo.|; END", true, false},
+		{"CREATE PROCEDURE dbo.p AS SELECT CHAR(dbo.|)", true, false},
+		{"CREATE PROCEDURE dbo.p AS SELECT * FROM dbo.|", false, true},
+		{"CREATE PROCEDURE dbo.p AS BEGIN SELECT CAST(1 AS dbo.|); END", false, false},
+		{"CREATE PROCEDURE dbo.p AS BEGIN DECLARE @v dbo.|; END", false, false},
+		{"CREATE FUNCTION dbo.f(@a dbo.|) RETURNS int AS BEGIN RETURN 1; END", false, false},
+		{"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN |; END", true, false},
+		{"CREATE FUNCTION dbo.f() RETURNS char(10) AS BEGIN RETURN dbo.|; END", true, false},
+		{"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN 1 + dbo.|; END", true, false},
+		{"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN ABS(dbo.|); END", true, false},
+		{"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN CASE WHEN 1 = 1 THEN dbo.| END; END", true, false},
+		{"CREATE FUNCTION dbo.f() RETURNS int AS BEGIN SELECT * FROM dbo.Customers RETURN dbo.|; END", true, false},
+		{"CREATE FUNCTION dbo.f() RETURNS @r TABLE (Id int) AS BEGIN RETURN dbo.|; END", false, false},
+		{"SELECT 1 AS dbo.|", false, false},
+		{"SELECT Name COLLATE dbo.| FROM dbo.Customers", false, false},
+		{"SELECT * FROM dbo.Customers GROUP BY Name dbo.|", false, false},
+		{"SELECT dbo.| FROM dbo.Unavailable dbo", false, false},
+	}
+	for _, seed := range functionSeeds {
+		at := strings.IndexByte(seed.sql, '|')
+		f.Add(strings.Replace(seed.sql, "|", "", 1), len([]rune(seed.sql[:at])))
 	}
 	f.Fuzz(func(t *testing.T, sql string, cursor int) {
 		if len(sql) > 1024 || strings.ContainsRune(sql, '|') {
@@ -918,14 +1068,48 @@ func FuzzSQLExpressionCompletion(f *testing.F) {
 		buf := []rune(sql)
 		cursor = max(0, min(cursor, len(buf)))
 		lines, row, col := linesAndCursor(t, string(buf[:cursor])+"|"+string(buf[cursor:]))
-		qp := newTestQueryPanelWithFunctions(t)
-		items, from := qp.sqlCompletionCandidates(completionReq(lines, row, col))
-		if from < 0 || from > col {
-			t.Fatalf("invalid replacement column %d at %d", from, col)
-		}
-		for _, item := range items {
-			if !item.Placeholder && item.Text == "" {
-				t.Fatalf("empty completion %+v", item)
+		for _, fabric := range []bool{false, true} {
+			qp := newTestQueryPanelWithFunctions(t)
+			functions := []*gosmo.UserDefinedFunction{
+				{Schema: "dbo", Name: "ScalarValue", FuncType: "FN"},
+				{Schema: "dbo", Name: "ClrValue", FuncType: "FS"},
+				{Schema: "dbo", Name: "GETDATE", FuncType: "FN"},
+				{Schema: "odd schema", Name: "two words", FuncType: "FN"},
+			}
+			if fabric {
+				qp.conn.Server = fabricConn(t).Server
+				functions = append(functions, &gosmo.UserDefinedFunction{Schema: "dbo", Name: "HW3", FuncType: "XF"})
+			}
+			qp.currentInventory().setScalarFunctions(functions)
+			// Seeded, or a call to it starts a load the test server cannot answer.
+			seedParameters(qp.currentInventory(), "dbo", "GetCustomers", &gosmo.Parameter{Name: "@value", DataType: "int"})
+			items, from := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+			if from < 0 || from > col {
+				t.Fatalf("fabric=%v: invalid replacement column %d at %d", fabric, from, col)
+			}
+			for _, item := range items {
+				if !item.Placeholder && item.Text == "" {
+					t.Fatalf("fabric=%v: empty completion %+v", fabric, item)
+				}
+			}
+			for _, seed := range functionSeeds {
+				at := strings.IndexByte(seed.sql, '|')
+				if sql != strings.Replace(seed.sql, "|", "", 1) || cursor != len([]rune(seed.sql[:at])) {
+					continue
+				}
+				for _, label := range []string{"dbo.ScalarValue", "dbo.ClrValue", "dbo.HW3"} {
+					want := seed.scalar && (label != "dbo.HW3" || fabric)
+					if containsLabel(items, label) != want {
+						t.Fatalf("fabric=%v: %s: %q present != %v: %v", fabric, seed.sql, label, want, labels(items))
+					}
+				}
+				if containsLabel(items, "dbo.fnOrdersFor") != seed.source {
+					t.Fatalf("fabric=%v: %s: TVF present != %v: %v", fabric, seed.sql, seed.source, labels(items))
+				}
+				wantProcedure := seed.sql == "EXEC dbo.|" || seed.sql == "EXEC @rc = dbo.|"
+				if containsLabel(items, "dbo.GetCustomers") != wantProcedure {
+					t.Fatalf("fabric=%v: %s: procedure present != %v: %v", fabric, seed.sql, wantProcedure, labels(items))
+				}
 			}
 		}
 	})

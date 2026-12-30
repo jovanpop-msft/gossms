@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -148,11 +149,9 @@ func (d *AGAddListenerDialog) buildPages(pf *aglistenerPrefetch) {
 func (d *AGAddListenerDialog) addressRows(ipRow, maskRow *propsheet.TextRow) (propsheet.Row, propsheet.Row) {
 	headers := []string{"IP address", "Subnet mask"}
 	rowsFor := func() [][]string {
-		rows := make([][]string, len(d.addrs))
-		for i, a := range d.addrs {
-			rows[i] = []string{a.IPAddress, orDefault(a.SubnetMask, "(IPv6 — none)")}
-		}
-		return rows
+		return slicex.Map(d.addrs, func(a gosmo.AvailabilityListenerIPSpec) []string {
+			return []string{a.IPAddress, orDefault(a.SubnetMask, "(IPv6 — none)")}
+		})
 	}
 	grid := controls.NewDataGrid()
 	grid.SetData(headers, rowsFor())

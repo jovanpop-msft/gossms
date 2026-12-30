@@ -90,10 +90,10 @@ func TestExtendedEventsHangsUnderManagement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := labelsOfNodes(children); !slices.Equal(got, []string{"Resource Governor", "Extended Events", "SQL Server Logs", "Database Mail"}) {
-		t.Errorf("Management's children are %v, want Resource Governor, Extended Events, SQL Server Logs, Database Mail (SSMS's order)", got)
+	if got := labelsOfNodes(children); !slices.Equal(got, []string{"Policy Management", "Resource Governor", "Extended Events", "SQL Server Logs", "Database Mail"}) {
+		t.Errorf("Management's children are %v, want Policy Management, Resource Governor, Extended Events, SQL Server Logs, Database Mail (SSMS's order)", got)
 	}
-	sub, _ := loadExtendedEventsChildren(loaderCtx{}, children[1])
+	sub, _ := loadExtendedEventsChildren(loaderCtx{}, children[2])
 	if len(sub) != 2 || sub[0].data.Type != NodeEventSessions || sub[0].label != "Sessions" ||
 		sub[1].data.Type != NodeXEventProfiler || sub[1].label != "XEvent Profiler" {
 		t.Errorf("Extended Events' children are %v", labelsOfNodes(sub))
@@ -396,13 +396,16 @@ func TestDetailsEventTargetsHaveTypedNavigationWithoutNavigatingEvents(t *testin
 	pane := a.newDetailBrowser()
 	pane.currentNode = session
 	pane.showRows(cols, rows, objects)
-	pane.setSort(detailSort{col: "Name"})
+	pane.grid.SetSort(controls.GridSort{Column: "Name"})
 	a.panels.SetBounds(0, 0, 120, 40)
 	a.panels.AddPanel(pane)
 	for row := range pane.rowObjs {
 		a.panels.SetActiveIndex(0)
 		pane.grid.SetSelectedCell(row, 0)
-		obj := pane.rowObjs[row]
+		obj, ok := pane.rowObject(row)
+		if !ok {
+			t.Fatal("displayed row lost its event/target identity")
+		}
 		if obj.Type != NodeEventTarget {
 			before := a.explorer.Selected()
 			if pane.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone)) ||

@@ -9,8 +9,10 @@ import (
 
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/dialogs"
 	"github.com/radix29/tuikit/loop"
-	"github.com/radix29/tuikit/widgets"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // loadHistoryDatabases fetches the server's database list for the history
@@ -32,16 +34,8 @@ func (d *RestoreDialog) loadHistoryDatabases() {
 				return
 			}
 			cur := d.ddHistDB.Value()
-			dd := widgets.NewDropDown("Database:   ", names, 40)
-			for i, n := range names {
-				if n == cur {
-					dd.SetSelected(i)
-					break
-				}
-			}
-			d.ddHistDB = dd
-			d.rebuildFocusable()
-			d.setFocus(d.focusIdx)
+			d.historyDBChoice.SetValues(names)
+			d.historyDBChoice.Select(cur)
 			d.prevHistDB = d.ddHistDB.Value()
 			d.loadHistory(d.prevHistDB)
 			d.autoFillTarget(d.prevHistDB)
@@ -52,9 +46,9 @@ func (d *RestoreDialog) loadHistoryDatabases() {
 // loadHistory fetches dbName's msdb backup history into the Backup Set
 // dropdown, most recent first, capped at maxHistorySets.
 func (d *RestoreDialog) loadHistory(dbName string) {
-	d.history, d.allHistory, d.planOffered = nil, nil, false
-	d.ddHistSet = widgets.NewDropDown("Backup Set: ", nil, histSetWidth)
-	d.rebuildFocusable()
+	d.allHistory = nil
+	d.historyChoice.SetValues(nil)
+	d.setFormRows()
 	if dbName == "" {
 		return
 	}
@@ -73,22 +67,15 @@ func (d *RestoreDialog) loadHistory(dbName string) {
 			}
 			hist, deviceless := restorableHistory(hist)
 			d.allHistory = hist
-			d.planOffered = slices.ContainsFunc(hist, func(b *gosmo.BackupInfo) bool { return b.SetType == gosmo.BackupSetDatabase })
 			if len(hist) > maxHistorySets {
 				hist = hist[:maxHistorySets]
 			}
-			d.history = hist
-			var labels []string
-			if d.planOffered {
-				labels = append(labels, planEntryLabel)
+			choices := hist
+			if slices.ContainsFunc(d.allHistory, func(b *gosmo.BackupInfo) bool { return b.SetType == gosmo.BackupSetDatabase }) {
+				choices = append([]*gosmo.BackupInfo{nil}, choices...)
 			}
-			for _, b := range hist {
-				labels = append(labels, b.BackupFinish.Format("2006-01-02 15:04")+"  "+
-					core.PadRight(backupSetLabel(b.SetType), 15)+" "+historyDeviceLabel(historyDevices(b)))
-			}
-			d.ddHistSet = widgets.NewDropDown("Backup Set: ", labels, histSetWidth)
-			d.rebuildFocusable()
-			d.setFocus(d.focusIdx)
+			d.historyChoice.SetValues(choices)
+			d.setFormRows()
 			if len(hist) == 0 && deviceless > 0 {
 				// Form mode wraps the status to two lines; keep it inside them.
 				d.setStatusMsg(fmt.Sprintf("No restorable backups for %s — its %d are automated (no device); "+
@@ -100,6 +87,14 @@ func (d *RestoreDialog) loadHistory(dbName string) {
 			}
 		})
 	})
+}
+
+func restoreHistoryLabel(backup *gosmo.BackupInfo) string {
+	if backup == nil {
+		return planEntryLabel
+	}
+	return backup.BackupFinish.Format("2006-01-02 15:04") + "  " +
+		core.PadRight(backupSetLabel(backup.SetType), 15) + " " + historyDeviceLabel(historyDevices(backup))
 }
 
 // restorableHistory drops the history entries no RESTORE can name
@@ -146,11 +141,7 @@ func (s restoreSource) first() string {
 
 // targets is the source as RESTORE's FROM list.
 func (s restoreSource) targets() []gosmo.BackupTarget {
-	t := make([]gosmo.BackupTarget, len(s.devices))
-	for i, dev := range s.devices {
-		t[i] = gosmo.DiskTarget(dev)
-	}
-	return t
+	return slicex.Map(s.devices, gosmo.DiskTarget)
 }
 
 // sourceLabel names devices for display: the first one's file name, and how
@@ -193,7 +184,7 @@ func historyDevices(b *gosmo.BackupInfo) []string {
 // is the previewed plan's full backup, the set Analyze and Files show — the only
 // one that places the database's files — and nothing when there is no plan.
 func (d *RestoreDialog) sourceForRestore() restoreSource {
-	if d.rbSource.Selected() == 0 {
+	if !d.fromHistory() {
 		if dev := strings.TrimSpace(d.fFile.Value()); dev != "" {
 			return restoreSource{devices: []string{dev}}
 		}
@@ -366,7 +357,7 @@ func (d *RestoreDialog) loadBackupInfo(next int) {
 				return
 			}
 			d.mode = restoreModeInspect
-			d.btnFocus = 0
+			d.setModeButtons()
 			d.SetTitle("Backup Information")
 		})
 	})
@@ -390,6 +381,7 @@ func (d *RestoreDialog) startRestore() {
 		return
 	}
 
+	req := d.restoreRequest(src, target)
 	d.setStatusMsg("Checking target database...", false)
 	app, sc := d.app, d.sc
 	ctx, seq := d.checkRun.BeginTimeout(sc.Server.Context(), childFetchTimeout)
@@ -409,10 +401,14 @@ func (d *RestoreDialog) startRestore() {
 				existing.Add(dbo.Name)
 			}
 			if existing.Has(target) {
-				d.confirmOverwrite(target, func() { d.beginRestore(src, target) })
+				d.confirmOverwrite(target, func() {
+					if d.Visible() && d.checkRun.Current(seq) {
+						d.beginRestore(req)
+					}
+				})
 				return
 			}
-			d.beginRestore(src, target)
+			d.beginRestore(req)
 		})
 	})
 }
@@ -442,23 +438,14 @@ func (d *RestoreDialog) confirmOverwrite(target string, proceed func()) {
 // beginRestore switches to the progress view and runs the restore as a background
 // Task: startRestore's working half, run immediately for a new target or after
 // confirmOverwrite for an existing one.
-func (d *RestoreDialog) beginRestore(src restoreSource, target string) {
-	// Snapshotted on the UI goroutine: runRestore reads them from a background one,
-	// where the dialog's state must not be touched.
-	req := d.restoreRequest(src, target)
-	req.verify = d.cbVerify.Checked()
-
+func (d *RestoreDialog) beginRestore(req restoreRequest) {
 	app, sc := d.app, d.sc
-	task, ctx := app.tasks.Start(sc.Server.Context(), "Restore "+target)
-	d.task = task
-	d.taskTarget = target
-	d.taskSource = sourceLabel(src.devices)
+	task, ctx := app.tasks.Start(sc.Server.Context(), "Restore "+req.target)
+	source := sourceLabel(req.src.devices)
 	if req.plan != nil {
-		d.taskSource = "restore plan from " + req.plan.database + "'s backup history"
+		source = "restore plan from " + req.plan.database + "'s backup history"
 	}
-	d.mode = restoreModeProgress
-	d.btnFocus = 0
-	d.SetTitle("Restore Database - Progress")
+	d.showProgress(task, req.target, source)
 
 	// safegoRepair for the same reason as startBackup's.
 	app.safegoRepair("the restore", func() { app.tasks.Finish(task, loop.ErrTaskPanicked) }, func() {
@@ -473,6 +460,17 @@ func (d *RestoreDialog) beginRestore(src restoreSource, target string) {
 		}
 		app.tasks.Done(task, err)
 	})
+}
+
+func (d *RestoreDialog) showProgress(task *Task, target, source string) {
+	// A queued Analyze or Files result must not replace the running view.
+	d.abandonLoads()
+	d.mode = restoreModeProgress
+	d.SetTitle("Restore Database - Progress")
+	d.ShowTaskProgress(dialogs.NewTaskProgress(task, dialogs.TaskProgressView{
+		Header:  []string{"Database : " + target, "Source   : " + source},
+		Message: taskProgressMessage("Restore"),
+	}, "Cancel"))
 }
 
 // restoreRequest is everything a restore reads off the form, snapshotted on the
@@ -496,15 +494,15 @@ type restoreRequest struct {
 }
 
 // restoreRequest snapshots the form for a restore or script of src into target.
-// verify is left for the caller: only a real restore verifies. The recovery
-// fields are checkRecoveryFields', already passed: an unparsable point in time
-// cannot reach here.
+// Only a real restore uses verify. The recovery fields have already passed
+// checkRecoveryFields: an unparsable point in time cannot reach here.
 func (d *RestoreDialog) restoreRequest(src restoreSource, target string) restoreRequest {
 	req := restoreRequest{
 		src:        src,
 		target:     target,
-		recovery:   recoveryStates[d.rbRecovery.Selected()],
+		recovery:   d.selectedRecovery(),
 		replace:    d.cbReplace.Checked(),
+		verify:     d.cbVerify.Checked(),
 		closeConns: d.cbClose.Checked(),
 		fileNumber: d.fileNumberFor(src),
 		reloc:      d.relocation(),
@@ -652,7 +650,7 @@ func (d *RestoreDialog) script() {
 	if !d.checkRecoveryFields() || d.planPicked() && !d.checkPlanFields(target) {
 		return
 	}
-	req := d.restoreRequest(src, target) // snapshots on the UI goroutine — see beginRestore
+	req := d.restoreRequest(src, target)
 
 	d.setStatusMsg("Building script...", false)
 	app, sc := d.app, d.sc

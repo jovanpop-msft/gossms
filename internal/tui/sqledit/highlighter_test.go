@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/tuikit/controls/editor"
 	"github.com/radix29/tuikit/theme"
 )
@@ -106,6 +107,33 @@ func TestSQLHighlighterRecognizesNewKeywordCategories(t *testing.T) {
 	}
 }
 
+func TestSQLHighlighterStarModifiers(t *testing.T) {
+	keywordStyle := theme.On(theme.Default.EditorBg, theme.Default.EditorKeyword).Bold(true)
+	for _, tt := range []struct {
+		sql, word string
+		keyword   bool
+	}{
+		{"SELECT * EXCLUDE(Id) FROM t", "EXCLUDE", true},
+		{"from t select * exclude(Id, Name)", "EXCLUDE", true},
+		{"SELECT [EXCLUDE], 'EXCLUDE' FROM t /* EXCLUDE */", "EXCLUDE", false},
+		{"SELECT * RENAME(Id AS I) FROM t", "RENAME", true},
+	} {
+		t.Run(tt.sql, func(t *testing.T) {
+			doc := docOf([][]rune{[]rune(tt.sql)})
+			found := false
+			for _, run := range Highlighter(&theme.Default)(doc, 0) {
+				text := string(doc.Line(0)[run.Start : run.Start+run.Len])
+				if strings.EqualFold(text, tt.word) && run.Style == keywordStyle {
+					found = true
+				}
+			}
+			if found != tt.keyword {
+				t.Fatalf("%s keyword highlight = %v, want %v", tt.word, found, tt.keyword)
+			}
+		})
+	}
+}
+
 // TestSQLHighlighterBlockCommentSingleLine confirms a /* ... */ comment
 // that opens and closes on the same line is colored as one run, and that
 // code after the closing "*/" is highlighted normally again.
@@ -127,6 +155,8 @@ func TestSQLHighlighterFabricAggregatesAndOrderByAll(t *testing.T) {
 	for _, fn := range []struct{ name, args string }{
 		{"MEDIAN", "x"}, {"QUANTILE", "0.5, x"},
 		{"APPROX_MEDIAN", "x"}, {"APPROX_QUANTILE", "0.5, x"},
+		{"CORR", "x, y"}, {"COVAR", "x, y"}, {"COVARP", "x, y"}, {"KURTOSIS", "x"}, {"SKEWNESS", "x"},
+		{"MIN_BY", "x, y, 2"}, {"MAX_BY", "x, y"},
 	} {
 		for _, over := range []string{"", " OVER (PARTITION BY k)"} {
 			sql := "SELECT " + fn.name + "(" + fn.args + ")" + over + " FROM t"
@@ -419,12 +449,12 @@ func TestSQLHighlighterRealBlockCommentStillSwallowsFollowingLines(t *testing.T)
 	}
 }
 
-// Review plan T44: the highlighter lexes what the executor and Ctrl+Enter
-// lex. A keyword inside a [bracketed] or "quoted" identifier is a name, not a
-// keyword; a "/*" inside one opens no comment; and a literal or identifier
-// left open at the end of a line carries onto the next, as it does for the
-// server. Before sqltext.Next, "[a/*b]" commented out the rest of the document,
-// and a string ended at its line's end.
+// The highlighter lexes what the executor and Ctrl+Enter lex. A keyword inside
+// a [bracketed] or "quoted" identifier is a name, not a keyword; a "/*" inside
+// one opens no comment; and a literal or identifier left open at the end of a
+// line carries onto the next, as it does for the server. Before sqltext.Next,
+// "[a/*b]" commented out the rest of the document, and a string ended at its
+// line's end.
 func TestSQLHighlighterLexesQuotedIdentifiersAndCarriesLiterals(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -473,7 +503,7 @@ func TestSQLKeywordsFitTheFoldBuffer(t *testing.T) {
 	}
 }
 
-// T55: colouring a line allocates its run slice and nothing per word.
+// Colouring a line allocates its run slice and nothing per word.
 func TestSQLHighlighterDoesNotAllocatePerWord(t *testing.T) {
 	hl := Highlighter(&theme.Default)
 	doc := docOf([][]rune{[]rune("SELECT a, b, c FROM dbo.T WHERE x = 1 AND y IN (SELECT z FROM u) ORDER BY a DESC")})
@@ -503,5 +533,178 @@ func TestHighlighterFollowsAPaletteSwitch(t *testing.T) {
 	}
 	if bg := after[0].Style.GetBackground(); bg != theme.Light.EditorBg {
 		t.Errorf("after switching to Light the first run's background is %v, want %v", bg, theme.Light.EditorBg)
+	}
+}
+
+// runStyleAt is the style of the run covering rune col of line, under hl, and
+// whether any run covers it.
+func runStyleAt(hl editor.Highlighter, line string, col int) (tcell.Style, bool) {
+	var st tcell.Style
+	found := false
+	for _, r := range hl(docOf([][]rune{[]rune(line)}), 0) {
+		if col >= r.Start && col < r.Start+r.Len {
+			st, found = r.Style, true
+		}
+	}
+	return st, found
+}
+
+// Classic colours as SSMS does: the DBCC command name after DBCC teal
+// (EditorBuiltin), punctuation and logical operator words grey
+// (EditorOperator, regular weight). Default, whose palette sets both roles to
+// Text, colours none of them, as before.
+func TestSQLHighlighterOperatorAndDBCCCommandRoles(t *testing.T) {
+	const line = "DBCC /* c */ CHECKDB(N'x'); SELECT checkdb WHERE a = 1 AND b IS NULL"
+	at := func(word string, nth int) int {
+		i := -1
+		for range nth + 1 {
+			i += 1 + strings.Index(line[i+1:], word)
+		}
+		return i
+	}
+	classic := Highlighter(&theme.Classic)
+	op := theme.On(theme.Classic.EditorBg, theme.Classic.EditorOperator)
+	cases := []struct {
+		name string
+		col  int
+		want tcell.Style
+	}{
+		{"DBCC command after DBCC and a comment", at("CHECKDB", 0), theme.On(theme.Classic.EditorBg, theme.Classic.EditorBuiltin)},
+		{"opening parenthesis", at("(", 0), op},
+		{"semicolon", at(";", 0), op},
+		{"equals", at("=", 0), op},
+		{"AND", at("AND", 0), op},
+		{"NULL", at("NULL", 0), op},
+	}
+	for _, tc := range cases {
+		if got, ok := runStyleAt(classic, line, tc.col); !ok || got != tc.want {
+			t.Errorf("Classic %s: style = %v (run %v), want %v", tc.name, got, ok, tc.want)
+		}
+	}
+	if _, ok := runStyleAt(classic, line, at("checkdb", 0)); ok {
+		t.Error("Classic: checkdb not after DBCC is coloured, want plain text")
+	}
+	if got, _ := runStyleAt(classic, line, at("SELECT", 0)); got.GetForeground() != theme.Classic.EditorKeyword {
+		t.Errorf("Classic SELECT foreground = %v, want the keyword colour", got.GetForeground())
+	}
+
+	def := Highlighter(&theme.Default)
+	for _, col := range []int{at("CHECKDB", 0), at("(", 0), at(";", 0), at("=", 0)} {
+		if st, ok := runStyleAt(def, line, col); ok {
+			t.Errorf("Default colours %q at %d (%v), want plain text as before", line[col:col+1], col, st)
+		}
+	}
+	kw := theme.On(theme.Default.EditorBg, theme.Default.EditorKeyword).Bold(true)
+	for _, word := range []string{"AND", "NULL"} {
+		if got, ok := runStyleAt(def, line, at(word, 0)); !ok || got != kw {
+			t.Errorf("Default %s style = %v, want the bold keyword style as before", word, got)
+		}
+	}
+}
+
+// Classic colours built-in and @@ functions magenta (EditorSystemFunction) and
+// a reserved word that is also a function (CONVERT) as a keyword; Default,
+// whose EditorSystemFunction is its keyword colour, keeps the bold keyword.
+func TestSQLHighlighterSystemFunctionRole(t *testing.T) {
+	const line = "SELECT GETDATE(), @@SPID, CONVERT(int, 1)"
+	at := func(w string) int { return strings.Index(line, w) }
+	classic := Highlighter(&theme.Classic)
+	fn := theme.On(theme.Classic.EditorBg, theme.Classic.EditorSystemFunction).Bold(!theme.Classic.EditorKeywordPlain)
+	for _, w := range []string{"GETDATE", "@@SPID"} {
+		if got, ok := runStyleAt(classic, line, at(w)); !ok || got != fn {
+			t.Errorf("Classic %s style = %v, want the system-function style", w, got)
+		}
+	}
+	if got, _ := runStyleAt(classic, line, at("CONVERT")); got.GetForeground() != theme.Classic.EditorKeyword {
+		t.Errorf("Classic CONVERT foreground = %v, want the keyword colour", got.GetForeground())
+	}
+	kw := theme.On(theme.Default.EditorBg, theme.Default.EditorKeyword).Bold(true)
+	def := Highlighter(&theme.Default)
+	for _, w := range []string{"GETDATE", "@@SPID", "CONVERT"} {
+		if got, ok := runStyleAt(def, line, at(w)); !ok || got != kw {
+			t.Errorf("Default %s style = %v, want the bold keyword style as before", w, got)
+		}
+	}
+}
+
+// Every theme colours system catalog objects green, as SSMS: the
+// schema, the dot and the object name of sys.* and INFORMATION_SCHEMA.*, never a
+// user schema. A palette whose EditorSystemObject is Text leaves them plain.
+func TestSQLHighlighterSystemObjects(t *testing.T) {
+	const line = "SELECT * FROM sys.all_columns JOIN INFORMATION_SCHEMA.TABLES ON dbo.t.x = sys"
+	for name, p := range map[string]*theme.Palette{
+		"Classic": &theme.Classic, "Dark": &theme.Default, "Light": &theme.Light,
+		"MC": &theme.MC, "MCRetro": &theme.MCRetro, "Norton": &theme.Norton,
+	} {
+		hl := Highlighter(p)
+		green := theme.On(p.EditorBg, p.EditorSystemObject)
+		for _, col := range []int{
+			strings.Index(line, "sys."), strings.Index(line, ".all_columns"), strings.Index(line, "all_columns"),
+			strings.Index(line, "INFORMATION_SCHEMA"), strings.Index(line, "TABLES"),
+		} {
+			if got, ok := runStyleAt(hl, line, col); !ok || got != green {
+				t.Errorf("%s %q: style = %v (run %v), want system-object green", name, line[col:], got, ok)
+			}
+		}
+		for _, col := range []int{strings.Index(line, "dbo"), strings.Index(line, "t.x") + 2, strings.LastIndex(line, "sys")} {
+			if got, ok := runStyleAt(hl, line, col); ok && got == green {
+				t.Errorf("%s %q is system-object green, want not", name, line[col:])
+			}
+		}
+	}
+	plain := theme.Default
+	plain.EditorSystemObject = plain.Text
+	if st, ok := runStyleAt(Highlighter(&plain), line, strings.Index(line, "all_columns")); ok {
+		t.Errorf("a palette without a system-object colour styles one (%v), want plain text", st)
+	}
+}
+
+// Classic colours system stored procedures maroon, as SSMS, also after sys.;
+// a user procedure after EXEC stays plain text.
+func TestSQLHighlighterSystemProcs(t *testing.T) {
+	const line = "EXEC sp_who2; EXEC sys.sp_executesql N'x'; EXEC dbo.usp_load; exec XP_CMDSHELL 'dir'"
+	classic := Highlighter(&theme.Classic)
+	maroon := theme.On(theme.Classic.EditorBg, theme.Classic.EditorStoredProc)
+	for _, w := range []string{"sp_who2", "sp_executesql", "XP_CMDSHELL"} {
+		if got, ok := runStyleAt(classic, line, strings.Index(line, w)); !ok || got != maroon {
+			t.Errorf("Classic %s: style = %v (run %v), want maroon", w, got, ok)
+		}
+	}
+	if got, ok := runStyleAt(classic, line, strings.Index(line, "usp_load")); ok && got == maroon {
+		t.Error("Classic colours a user procedure maroon")
+	}
+	if st, ok := runStyleAt(Highlighter(&theme.Default), line, strings.Index(line, "sp_who2")); ok {
+		t.Errorf("Default colours a system procedure (%v), want plain text as before", st)
+	}
+}
+
+// A line break between DBCC and its command, or after "sys.", is white space
+// like any other; a statement's end or another word is not.
+func TestSQLHighlighterWordPairsCrossLineBreaks(t *testing.T) {
+	var lines [][]rune
+	for _, l := range []string{"DBCC -- c", "", "CHECKDB;", "SELECT * FROM sys.", "  objects", "CHECKDB objects"} {
+		lines = append(lines, []rune(l))
+	}
+	doc := docOf(lines)
+	bg := theme.Classic.EditorBg
+	hl := Highlighter(&theme.Classic)
+	styleAt := func(row, col int) (tcell.Style, bool) {
+		for _, r := range hl(doc, row) {
+			if col >= r.Start && col < r.Start+r.Len {
+				return r.Style, true
+			}
+		}
+		return tcell.Style{}, false
+	}
+	if got, _ := styleAt(2, 0); got != theme.On(bg, theme.Classic.EditorBuiltin) {
+		t.Errorf("CHECKDB two lines under DBCC: style %v, want the DBCC command's", got)
+	}
+	if got, _ := styleAt(4, 2); got != theme.On(bg, theme.Classic.EditorSystemObject) {
+		t.Errorf("objects under sys.: style %v, want the system object's", got)
+	}
+	for _, col := range []int{0, 8} {
+		if got, ok := styleAt(5, col); ok {
+			t.Errorf("column %d of the last line: style %v, want plain text", col, got)
+		}
 	}
 }

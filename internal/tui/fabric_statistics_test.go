@@ -72,7 +72,7 @@ func TestFabricDWStatisticsFolderAndGeneral(t *testing.T) {
 					t.Errorf("%s = %q, want %q", label, got, value)
 				}
 			}
-			// AUTO_DROP and the persisted sample (B1, 2026-12-04).
+			// AUTO_DROP and the persisted sample.
 			autoDrop, persisted := "True", "24.68 %"
 			if fabric {
 				autoDrop, persisted = "False", "n/a"
@@ -220,11 +220,11 @@ func TestStatisticsFolderDetailsUseOnlyCatalogReads(t *testing.T) {
 				if result.err != nil || !reflect.DeepEqual(result.rows, want) {
 					t.Fatalf("statistics details = %v, %v; want %v", result.rows, result.err, want)
 				}
-				db.sortByColumn(0)
+				db.grid.SortByColumn(0)
 				for i := range want {
 					row := db.grid.Row(i)
-					obj := db.rowObjs[i]
-					if obj.Type != NodeStatistic || obj.Name != row[0] || obj.TableName != name ||
+					obj, ok := db.rowObject(i)
+					if !ok || obj.Type != NodeStatistic || obj.Name != row[0] || obj.TableName != name ||
 						obj.OnView != onView || obj.DBName != idxDatabase || obj.Schema != idxSchema {
 						t.Fatalf("sort lost statistic identity: %v, %+v", row, obj)
 					}
@@ -329,7 +329,7 @@ func TestFabricDWStatisticSelectionShowsHeaderInDetails(t *testing.T) {
 			if a.panels.Count() != 2 || a.queryPanelCnt != 0 || a.panels.ActivePanel() != a.detailBrowser {
 				t.Fatal("selection must show Explorer Details without adding a query tab")
 			}
-			if a.focus != focusOnExplorer || a.detailBrowser.active {
+			if a.panels.Focused() || a.detailBrowser.active {
 				t.Fatal("showing the header stole keyboard focus from Object Explorer")
 			}
 			if original.editor.Text() != "SELECT 42;" {

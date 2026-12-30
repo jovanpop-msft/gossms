@@ -14,6 +14,9 @@ import (
 // is disabled and why, and the labels naming the file(s) on screen (shared with
 // the grid's File column and summary line).
 
+// logIDRefresh is the Refresh cell's ID, which F5 and the status menu run.
+const logIDRefresh = "refresh"
+
 // Toolbar cell indexes, in buildTools' layout order. popMenu anchors a
 // selector's list under its cell, and HandleKey runs the Refresh cell for F5.
 const (
@@ -28,15 +31,18 @@ const (
 // buildTools defines the toolbar: the two selectors, then the buttons, in
 // logTool* order. refreshToolLabels rebuilds labels every draw.
 func (lv *LogViewer) buildTools() {
-	lv.tools.Cells = []controls.ToolCell{
+	lv.Tools.Cells = []controls.ToolCell{
 		{Action: lv.showLogTypeMenu},
-		{Action: lv.showLogFileMenu},
-		{Label: "Refresh", Action: lv.Refresh},
+		{LiveID: func() string { return "file:" + lv.logType.String() }, Action: lv.showLogFileMenu},
+		{ID: logIDRefresh, Label: "Refresh", Action: lv.Refresh},
 		{Label: "Search...", Action: lv.showSearch},
-		{Label: "Recycle...", Action: lv.recycleOrDelete},
+		// The ID lets an open More item name the live refusal, and the family in
+		// it keeps an item or painted cell off another family's log
+		// (ToolCell.LiveID).
+		{LiveID: func() string { return "recycle:" + lv.logType.String() }, Label: "Recycle...", Action: lv.recycleOrDelete},
 		{Label: "Export...", Action: lv.export},
 	}
-	lv.tools.Disabled, lv.tools.Reason, lv.tools.Status = lv.toolDisabled, lv.toolReason, lv.setStatus
+	lv.Tools.Disabled, lv.Tools.Reason, lv.Tools.Status = lv.toolDisabled, lv.toolReason, lv.setStatus
 	lv.refreshToolLabels()
 	// The filter box on the same row re-filters on every edit, a paste or cut
 	// included (InputField.OnChange); SetValue does not fire it.
@@ -68,7 +74,7 @@ func (lv *LogViewer) recycleDenied() bool {
 // login is refused by sp_cycle_errorlog (Msg 15247) and sp_cycle_agent_errorlog
 // (Msg 14260), as is the Agent reload (gate.Sysadmin; probed on 13 and 17).
 // sysmail_delete_log_sp is plain msdb permission, which db_owner in msdb has
-// without any server right (W8).
+// without any server right.
 func (lv *LogViewer) recycleRights() []gate.Right {
 	if lv.logType == gosmo.ErrorLogDatabaseMail {
 		return mailLogDeleteRights
@@ -114,11 +120,11 @@ func (lv *LogViewer) toolReason(i int) string {
 // refreshToolLabels updates the selectors' labels from the current selection,
 // and the Recycle cell's from the family it acts on.
 func (lv *LogViewer) refreshToolLabels() {
-	lv.tools.Cells[logToolLogType].Label = "Log: " + lv.logType.String() + " ▾"
-	lv.tools.Cells[logToolFile].Label = "File: " + lv.selectionLabel() + " ▾"
-	lv.tools.Cells[logToolRecycle].Label = "Recycle..."
+	lv.Tools.Cells[logToolLogType].Label = "Log: " + lv.logType.String() + " ▾"
+	lv.Tools.Cells[logToolFile].Label = "File: " + lv.selectionLabel() + " ▾"
+	lv.Tools.Cells[logToolRecycle].Label = "Recycle..."
 	if lv.logType == gosmo.ErrorLogDatabaseMail {
-		lv.tools.Cells[logToolRecycle].Label = "Delete..."
+		lv.Tools.Cells[logToolRecycle].Label = "Delete..."
 	}
 }
 
@@ -126,7 +132,7 @@ func (lv *LogViewer) refreshToolLabels() {
 // the archive number alone (the selector draws before the first enumeration).
 func (lv *LogViewer) fileLabel(ref logFileRef) string {
 	for _, f := range lv.files[ref.Type] {
-		if f.Number == ref.Num {
+		if f.Number == ref.Num && (ref.Stamp == "" || ref.Stamp == logFileStamp(f)) {
 			return errorLogFileLabel(f)
 		}
 	}
@@ -180,12 +186,7 @@ func (lv *LogViewer) multiFile() bool { return len(lv.sel) > 1 }
 // multiFamily reports whether the selection spans more than one log family,
 // which puts the family into every file label. Nothing else turns on it.
 func (lv *LogViewer) multiFamily() bool {
-	for _, r := range lv.sel {
-		if r.Type != lv.sel[0].Type {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(lv.sel, func(r logFileRef) bool { return r.Type != lv.sel[0].Type })
 }
 
 // selectionFamily is the one family every ref belongs to, or fallback when the

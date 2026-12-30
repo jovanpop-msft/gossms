@@ -4,26 +4,40 @@ import (
 	"fmt"
 
 	"github.com/gdamore/tcell/v3"
-	"github.com/radix29/gossms/internal/fileutil"
+	"github.com/radix29/gokit/fileutil"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 )
 
 // picture_panel_input.go is PicturePanel's toolbar, keys, mouse and Save.
 
+// Cell IDs the keys run, so a key follows its command wherever the cell is.
+const (
+	picIDFit          = "fit"
+	picIDActual       = "actual"
+	picIDZoomIn       = "zoom-in"
+	picIDZoomOut      = "zoom-out"
+	picIDMode         = "mode"
+	picIDBrighter     = "brighter"
+	picIDDarker       = "darker"
+	picIDMoreContrast = "more-contrast"
+	picIDLessContrast = "less-contrast"
+	picIDResetTone    = "reset-tone"
+)
+
 // buildTools defines the toolbar, in picTool* order.
 func (pp *PicturePanel) buildTools() {
 	pp.tools.Cells = []controls.ToolCell{
-		{Label: "Fit", Action: func() { pp.setZoom(0) }},
-		{Label: "1:1", Action: pp.zoomActual},
-		{Label: "Zoom +", Action: func() { pp.zoomBy(1) }},
-		{Label: "Zoom -", Action: func() { pp.zoomBy(-1) }},
-		{Action: pp.toggleMode},
-		{Label: "Bright +", Action: func() { pp.adjustTone(1, 0) }},
-		{Label: "Bright -", Action: func() { pp.adjustTone(-1, 0) }},
-		{Label: "Contrast +", Action: func() { pp.adjustTone(0, 1) }},
-		{Label: "Contrast -", Action: func() { pp.adjustTone(0, -1) }},
-		{Label: "Reset", Action: pp.resetTone},
+		{ID: picIDFit, Label: "Fit", Action: func() { pp.setZoom(0) }},
+		{ID: picIDActual, Label: "1:1", Action: pp.zoomActual},
+		{ID: picIDZoomIn, Label: "Zoom +", Action: func() { pp.zoomBy(1) }},
+		{ID: picIDZoomOut, Label: "Zoom -", Action: func() { pp.zoomBy(-1) }},
+		{ID: picIDMode, Action: pp.toggleMode},
+		{ID: picIDBrighter, Label: "Bright +", Action: func() { pp.adjustTone(1, 0) }},
+		{ID: picIDDarker, Label: "Bright -", Action: func() { pp.adjustTone(-1, 0) }},
+		{ID: picIDMoreContrast, Label: "Contrast +", Action: func() { pp.adjustTone(0, 1) }},
+		{ID: picIDLessContrast, Label: "Contrast -", Action: func() { pp.adjustTone(0, -1) }},
+		{ID: picIDResetTone, Label: "Reset", Action: pp.resetTone},
 		{Label: "Save As...", Action: func() { pp.app.savePicturePanel(pp, true) }},
 	}
 	pp.tools.Disabled, pp.tools.Reason, pp.tools.Status = pp.toolDisabled, pp.toolReason, pp.app.setStatus
@@ -81,25 +95,25 @@ func (pp *PicturePanel) HandleKey(ev *tcell.EventKey) bool {
 		}
 		switch ev.Str() {
 		case "+", "=":
-			pp.tools.RunCell(picToolZoomIn)
+			pp.tools.RunID(picIDZoomIn)
 		case "-", "_":
-			pp.tools.RunCell(picToolZoomOut)
+			pp.tools.RunID(picIDZoomOut)
 		case "0", "f", "F":
-			pp.tools.RunCell(picToolFit)
+			pp.tools.RunID(picIDFit)
 		case "1":
-			pp.tools.RunCell(picToolActual)
+			pp.tools.RunID(picIDActual)
 		case "m", "M":
-			pp.tools.RunCell(picToolMode)
+			pp.tools.RunID(picIDMode)
 		case "b":
-			pp.tools.RunCell(picToolBrighter)
+			pp.tools.RunID(picIDBrighter)
 		case "B":
-			pp.tools.RunCell(picToolDarker)
+			pp.tools.RunID(picIDDarker)
 		case "c":
-			pp.tools.RunCell(picToolMoreContrast)
+			pp.tools.RunID(picIDMoreContrast)
 		case "C":
-			pp.tools.RunCell(picToolLessContrast)
+			pp.tools.RunID(picIDLessContrast)
 		case "r", "R":
-			pp.tools.RunCell(picToolResetTone)
+			pp.tools.RunID(picIDResetTone)
 		default:
 			return false
 		}
@@ -109,23 +123,27 @@ func (pp *PicturePanel) HandleKey(ev *tcell.EventKey) bool {
 	return true
 }
 
-// HandleMouse: toolbar clicks, a Button1 drag in the view pans, the
-// scrollbars drag, and the wheel scrolls (Shift or a horizontal wheel
-// sideways).
+// HandleMouse routes through the toolbar/view regions (ReportRegions), which
+// keep a held gesture with the region that took its press. A press on the
+// title row is the panel's and goes no further.
 func (pp *PicturePanel) HandleMouse(ev *tcell.EventMouse) bool {
+	if pp.regions.HandleMouse(ev) {
+		return true
+	}
+	mx, my := ev.Position()
+	return ev.Buttons() == tcell.Button1 && pp.frame.Bounds().Contains(mx, my)
+}
+
+// handleViewMouse is the view region's mouse: the wheel scrolls (Shift or a
+// horizontal wheel sideways), the scrollbars drag, and a Button1 drag pans.
+// ReportRegions gives it the press and then the held repeats.
+func (pp *PicturePanel) handleViewMouse(ev *tcell.EventMouse) bool {
 	mx, my := ev.Position()
 	if ev.Buttons() == tcell.ButtonNone {
 		bars := pp.vp.Release()
 		held := pp.dragging || bars
 		pp.dragging = false
-		pp.dragZone.Release()
 		return held
-	}
-	if pp.dragZone.Route(ev, pp.routeDrag) {
-		return true
-	}
-	if !pp.rect.Contains(mx, my) {
-		return false
 	}
 	// Three rows a tick, six columns sideways (Shift turns the wheel too).
 	if wheel, _ := pp.viewport().Wheel(ev, 6, 3); wheel {
@@ -134,44 +152,23 @@ func (pp *PicturePanel) HandleMouse(ev *tcell.EventMouse) bool {
 	if ev.Buttons() != tcell.Button1 {
 		return false
 	}
-	// The action runs on the press; pzToolbar swallows the repeats.
-	if pp.tools.Press(pp.toolRect, mx, my, pp.app.contextMenu, pp.rect) {
-		pp.dragZone.Arm(ev, pzToolbar)
-		return true
-	}
-	// The bars are drawn only while zoomed (picture_panel_draw.go).
-	if pp.zoomed() && pp.art != nil && pp.viewport().HandleScrollbars(ev, true) {
-		pp.dragZone.Arm(ev, pzBar)
-		return true
-	}
-	if pp.viewRect.Contains(mx, my) {
-		pp.dragZone.Arm(ev, pzView)
-		pp.dragging = true
-		pp.dragFrom = [2]int{mx, my}
-		return true
-	}
-	pp.dragZone.Arm(ev, pzNone)
-	return true
-}
-
-// routeDrag delivers a held Button1 to the zone that claimed the press.
-func (pp *PicturePanel) routeDrag(ev *tcell.EventMouse, z pictureZone) {
-	if pp.art == nil {
-		return
-	}
-	mx, my := ev.Position()
-	switch z {
-	case pzView:
-		if !pp.dragging {
-			return
-		}
-		// Grab-and-drag: the picture follows the pointer.
-		pp.scrollBy(pp.dragFrom[0]-mx, pp.dragFrom[1]-my)
-		pp.dragFrom = [2]int{mx, my}
-	case pzBar:
+	switch {
+	case pp.vp.Dragging():
 		// The bar latched on the press keeps the drag (core.Viewport).
 		pp.viewport().HandleScrollbars(ev, false)
+	case pp.dragging:
+		if pp.art != nil {
+			// Grab-and-drag: the picture follows the pointer.
+			pp.scrollBy(pp.dragFrom[0]-mx, pp.dragFrom[1]-my)
+			pp.dragFrom = [2]int{mx, my}
+		}
+	case pp.zoomed() && pp.art != nil && pp.viewport().HandleScrollbars(ev, true):
+		// The bars are drawn only while zoomed (picture_panel_draw.go).
+	default:
+		pp.dragging = true
+		pp.dragFrom = [2]int{mx, my}
 	}
+	return true
 }
 
 // savePicturePanel runs File > Save / Save As... for a picture panel, writing
@@ -202,5 +199,9 @@ func (a *App) savePicturePanel(pp *PicturePanel, saveAs bool) {
 			initial += ext
 		}
 	}
-	a.fileDialog().ShowSave("Save Picture", initial, write)
+	a.chooseSaveFile("Save Picture", initial, func(path string) {
+		if !a.refuseSaveOverOpenFile(path, pp) {
+			write(path)
+		}
+	}, nil)
 }

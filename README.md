@@ -10,7 +10,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/radix29/gossms.svg)](https://pkg.go.dev/github.com/radix29/gossms)
 [![Minimum Go version](https://img.shields.io/github/go-mod/go-version/radix29/gossms?label=Go%20%E2%89%A5)](go.mod)
 [![Latest release](https://img.shields.io/github/v/release/radix29/gossms?sort=semver)](https://github.com/radix29/gossms/releases)
-[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat&logo=discord&logoColor=white)](https://discord.gg/7YVKzB3vZ)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat&logo=discord&logoColor=white)](https://discord.gg/JKdf7NQucR)
 
 
 goSSMS is a terminal-based SQL Server management application. It is distributed
@@ -24,10 +24,15 @@ separate database drivers.
 ```bash
 brew install radix29/tap/gossms          # macOS, Linux
 winget install 9N8KB271SVXK --source msstore   # Windows (Microsoft Store)
-```
 
-**APT (Debian/Ubuntu, amd64/arm64):** see
-[radix29.github.io/apt](https://radix29.github.io/apt) for the repository setup.
+# Debian/Ubuntu (amd64, arm64): add the signed APT repository once, then install
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://radix29.github.io/apt/gossms.asc \
+  | sudo tee /etc/apt/keyrings/gossms.asc > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/gossms.asc] https://radix29.github.io/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/gossms.list > /dev/null
+sudo apt-get update && sudo apt-get install gossms
+```
 
 **Direct download:** Windows, Linux and macOS archives (amd64 and arm64) at
 **https://github.com/radix29/gossms/releases/latest**. Extract and run
@@ -53,48 +58,52 @@ Integrated or Microsoft Entra ID authentication), then press **F1** for the
 keyboard reference. Connection options, Entra methods, encryption and Fabric
 specifics are in the wiki.
 
+Highlights: query editor with context-aware IntelliSense (including scalar UDFs)
+and results grid, Object Explorer,
+Activity Monitor (including blocking trees and Kill Process), a deadlock viewer
+(**Tools > Deadlocks**), reports, table data import and export, data scripting, read-only
+object, schema, login, user, database role and server role details, and Microsoft Fabric
+Data Warehouse support. A footer
+function-key bar (**Alt+1..9**, **Alt+0**) follows the focused pane. A query
+window marks its open transactions; **Query > Commit/Rollback Transaction** end
+them. An option asks before a destructive statement runs. Details are in the wiki.
+
+Execution plans offer Plan, Tree, XML and Summary views with shared operator
+properties ([UI rules](docs/ui-rules.md)).
+**Show Value** on a JSON or XML cell opens it as an expandable tree (up to 100 KB),
+with **Open in New Window** for the text (F1).
+
 ## Object Explorer
 
-The **mc** and **mc - retro** themes draw classic tree branches, aligned with
-Estimated Plan's Tree tab. Child connectors start beneath the parent's first
-content character, without extra expansion markers. Every profile root starts
-with `/ Profile (server)` in all icon styles, with its child stem beneath `/`.
-Symbols uses `/Name` for fixed folders and the original glyphs for objects.
-Portable keeps `/Name` for expandable rows without icons; None shows names only,
-and Emoji keeps its existing child icons.
-Selection, expansion and activation policies are unchanged. In mc themes,
-click an expandable child's own connector to toggle it; roots have no
-single-click expander and still toggle by double-click or keyboard.
-Stopped event sessions keep a `(Stopped)` suffix in MC Portable.
-
-In Object Explorer Details, Enter opens the selected child or folder, using the
-same navigation as double-click. Property rows do not navigate on Enter.
-Children with a default tree action also use it: Query Store reports open their
-full chart/report panel, log files open Log Viewer, and Extended Events targets
-open View Target Data when supported. XEvent Profiler templates use the same
-permission-gated Launch Session action as the tree. Event rows are not tree children.
-MC Retro prefixes fixed UI folders with `/` (`/Tables`, `/Views`, `/Security`);
-database objects and schema groups keep their names. Other themes omit the prefix.
-MC Retro also emphasizes the names and values of key `Name` and size properties
-in orange. Other themes retain ordinary text; this is independent of selection.
-Tables, Views and Stored Procedures include their supported fixed subfolders
-in Details, also when grouped by schema. Query Store report names use the same
-emphasis color without a folder prefix; its seven reports remain listed even
-when optional state metadata cannot be read.
-
-MC Retro's Object Explorer Details has a fixed `/..` parent row below the
-headings. Double-click its first cell, or press Up from the first data row and
-then Enter, to select the parent in Object Explorer and update Details. Down
-returns to the first data row; at the server root, navigation is inert.
-The parent row is never copied or counted as data. Other built-in themes keep
-the header separator without parent-row keyboard navigation.
-When the parent row is enabled, an empty Details table selects `/..` automatically
-so Enter returns immediately; a newly opened nonempty table selects its first row.
+Browse servers, databases and their objects as a tree. **View > Search Objects**
+(**Ctrl+P**) finds one by name, column or definition and goes to it, or opens
+its definition at the text found. **Tools > Options >
+Tree style** switches between **[+]** boxes and classic **lines**, per theme.
+The Details pane lists the selected node's children and properties; Enter
+opens the selected item; the Classic theme puts each object's tree icon before
+its name, as SSMS 2012 does. **Databases** lists each database's state, recovery
+model and allocated sizes. Fabric Warehouse databases show **Query Insights** in
+place of **Query Store**. Tables, views, procedures and functions have a
+read-only **Used by** folder listing referencing objects.
+An **External Data Source** whose Location is a folder on the SQL Server host or in Azure Storage (ADLS Gen2/OneLake) lists it in Details: Enter opens a subfolder, **/..** or Up goes up one, and right-click **Query** on a file opens an OPENROWSET over it (Azure Storage: Fabric DW only) ([limits](docs/decisions.md#accepted-limitations)).
+Table and Schema Details show full-width Properties above folder tabs ([layout](docs/ui-rules.md)).
+Principal General and Login Status tabs use property readouts; list tabs retain grids ([UI rules](docs/ui-rules.md)).
+View, procedure and function Details show full-width SQL above lower results
+tabs: **Columns** or Fabric external-function **Parameters**, then **Used by**.
+Fabric external-function headings include **RETURNING** and the return type.
+**Ctrl+PgUp/PgDn** switches tabs. **Management > Policy Management** covers
+policies, conditions, facets, categories, history, and SSMS's policy files;
+Evaluate covers the database, login, server and naming facets and changes
+nothing ([details](docs/policy-management.md)).
+**Integration Services Catalogs** creates, deploys to, configures, runs and
+monitors SSISDB; its contents change only under a Windows login (F1).
+Other procedures and functions initially
+show only SQL and add **Used by** when dependencies are found.
 
 ## Supported SQL Server versions
 
 goSSMS supports **SQL Server 2016 SP1 (13.0.4001) and later** on Windows and
-Linux, and **Azure SQL Managed Instance**. Features unavailable on the connected
+Linux, **Azure SQL Database** and **Azure SQL Managed Instance**. Features unavailable on the connected
 version or engine edition are hidden or disabled. An older instance still
 connects, with a warning that some folders and dialogs will fail.
 
@@ -121,8 +130,10 @@ Settings and the 30 most recent connections are saved automatically:
 - Windows: `%APPDATA%\gossms\config.json` (the Store build keeps its own copy
   under `%LOCALAPPDATA%\Packages\radix29.goSSMS_<id>\`)
 
-Tools > Options sets theme, SQL format style, column widths, max fetch rows,
-IntelliSense and more. Saved passwords are encrypted with AES-256-GCM using
+Classic is the default theme. Change it in Tools > Options or on the Connect
+dialog. Options also sets SQL format style, column widths, max fetch rows,
+IntelliSense and the SQL script folder for Open and first Save (blank uses the
+working directory). Saved passwords are encrypted with AES-256-GCM using
 `gossms.key` beside the config.
 
 ## Documentation
@@ -135,12 +146,18 @@ screenshots: **[the wiki](https://github.com/radix29/gossms/wiki)**.
 - [Releases and downloads](https://github.com/radix29/gossms/releases)
 - [Release notes](https://github.com/radix29/gossms/blob/main/RELEASE.md)
 - [Report an issue](https://github.com/radix29/gossms/issues)
-- [Discord server](https://discord.gg/7YVKzB3vZ)
+- [Discord server](https://discord.gg/JKdf7NQucR)
+
+## Co-Author
+
+- [Jovan Popovic](https://www.linkedin.com/in/jovan-popovic/) — co-author of
+  goSSMS, [gosmo](https://github.com/radix29/gosmo) and
+  [tuikit](https://github.com/radix29/tuikit); main author of the Microsoft
+  Fabric Data Warehouse support
 
 ## Contributors
 
-- [Jovan Popovic](https://www.linkedin.com/in/jovan-popovic/) — Microsoft
-  Fabric Data Warehouse support
+- [Claudio Ferrari](https://github.com/cferr72)
 
 ## License
 

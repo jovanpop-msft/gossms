@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
@@ -16,9 +17,9 @@ import (
 )
 
 // maint index-fragmentation (read), index-rebuild and update-stats (ddl, as
-// query run classes ALTER INDEX, UPDATE STATISTICS and sp_updatestats: D1),
-// D7. Each works in the connection's database (-d): a --database option
-// would clash with it, as phase 7 found.
+// query run classes ALTER INDEX, UPDATE STATISTICS and sp_updatestats).
+// Each works in the connection's database (-d): a --database option
+// would clash with it.
 
 const (
 	optMinPercent    = "min-percent"
@@ -262,7 +263,7 @@ func resolveTableOrView(ctx context.Context, srv *gosmo.Server, arg string, res 
 	if err != nil {
 		return nil, tableOrView{}, err
 	}
-	n, err := parseObjectName(arg, dbase.Name)
+	n, err := parseObjectName(arg, dbase.Name, serverCollation(srv))
 	if err != nil {
 		return nil, tableOrView{}, err
 	}
@@ -442,10 +443,7 @@ func (d Deps) maintIndexRebuild(ctx context.Context, inv *spec.Invocation) (*out
 			i = slices.IndexFunc(all, func(i *gosmo.Index) bool { return strings.EqualFold(i.Name, r.index) })
 		}
 		if i < 0 {
-			names := make([]string, len(all))
-			for j, x := range all {
-				names[j] = x.Name
-			}
+			names := slicex.Map(all, func(x *gosmo.Index) string { return x.Name })
 			return res, output.NewError(output.CodeNotFound, fmt.Sprintf("no index %s on %s", gosmo.QuoteName(r.index), name),
 				"Its indexes: "+strings.Join(names, ", ")+".")
 		}
@@ -681,10 +679,7 @@ func (d Deps) maintUpdateStats(ctx context.Context, inv *spec.Invocation) (*outp
 			i = slices.IndexFunc(before, func(st *gosmo.Statistic) bool { return strings.EqualFold(st.Name, r.statistic) })
 		}
 		if i < 0 {
-			names := make([]string, len(before))
-			for j, st := range before {
-				names[j] = st.Name
-			}
+			names := slicex.Map(before, func(st *gosmo.Statistic) string { return st.Name })
 			hint := "It has no statistics yet."
 			if len(names) > 0 {
 				hint = "Its statistics: " + strings.Join(names, ", ") + "."

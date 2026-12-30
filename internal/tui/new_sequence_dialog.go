@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -67,10 +68,7 @@ func schemaObjectKeys[T any](list func(*gosmo.Database, context.Context) ([]T, e
 		if err != nil {
 			return nil, err
 		}
-		keys := make([]string, len(objs))
-		for i, o := range objs {
-			keys[i] = sequenceKey(names(o))
-		}
+		keys := slicex.Map(objs, func(o T) string { return sequenceKey(names(o)) })
 		return keys, nil
 	}
 }
@@ -175,10 +173,7 @@ func (d *NewSequenceDialog) buildPages(pf *schemaObjectPrefetch) {
 	sc := d.sc
 	dbName := d.dbName
 
-	typeItems := make([]string, len(nseqTypes))
-	for i, t := range nseqTypes {
-		typeItems[i] = string(t)
-	}
+	typeItems := slicex.Map(nseqTypes, func(t gosmo.DataType) string { return string(t) })
 	schema := 0
 	for i, s := range pf.schemas {
 		if s == "dbo" {

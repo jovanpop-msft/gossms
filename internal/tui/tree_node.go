@@ -43,6 +43,8 @@ const (
 	NodeIndex
 	NodeStatistics
 	NodeStatistic
+	NodeUsedBy
+	NodeUsedByObject
 	NodeViews
 	NodeView
 	NodeSystemViews
@@ -116,6 +118,7 @@ const (
 	NodeApplicationRole
 	NodeSchemas
 	NodeSchema
+	NodeSchemaPermissions
 	NodeTriggers
 	NodeTrigger
 	NodeProgrammability
@@ -208,6 +211,26 @@ const (
 	NodeExternalResourcePools
 	NodeExternalResourcePool
 	NodeDatabaseMail
+	// The Policy Management block is contiguous: isPolicyNode tests its range.
+	NodePolicyManagement
+	NodePolicies
+	NodeSystemPolicies
+	NodePolicy
+	NodePolicyConditions
+	NodeSystemPolicyConditions
+	NodePolicyCondition
+	NodePolicyFacets
+	NodePolicyFacet
+	// Integration Services Catalogs: SSISDB, its folders, and in each a Projects
+	// and an Environments folder.
+	NodeSSISCatalogs
+	NodeSSISCatalog
+	NodeSSISFolder
+	NodeSSISProjects
+	NodeSSISProject
+	NodeSSISPackage
+	NodeSSISEnvironments
+	NodeSSISEnvironment
 	NodeReplication
 	NodeLocalPublications
 	NodePublication
@@ -233,6 +256,30 @@ const (
 	NodeLoading
 	NodeError
 
+	NodeQueryInsights
+	NodeQueryInsightsView
+	NodeUserMembership
+	NodeUserPermissions
+	NodeUserOwnership
+	NodeRoleMembers
+	NodeRoleMembership
+	NodeRolePermissions
+	NodeRoleOwnership
+	NodeLoginServerRoles
+	NodeLoginUserMapping
+	NodeLoginPermissions
+	NodeLoginStatus
+	NodeServerRoleMembers
+	NodeServerRoleMembership
+	NodeServerRolePermissions
+	NodeServerRoleOwnership
+	NodeFunctionParameters
+	// NodeOneLakeFiles is the Files node first under every Fabric DW
+	// database's External Data Sources (onelake_files.go): a leaf whose
+	// Details list its Lakehouse's OneLake Files folder like a storage data
+	// source's, or say why there is none (a Warehouse).
+	NodeOneLakeFiles
+
 	// nodeTypeCount is the number of NodeTypes, for tests that must cover every
 	// one (a hand-written list silently misses a new type; 0..nodeTypeCount can't).
 	// Keep it last.
@@ -257,6 +304,8 @@ type nodeData struct {
 	Name      string
 	TableName string
 	DBName    string
+	// DependencyType is a Used by leaf's sys.objects type_desc.
+	DependencyType string
 	// OnView marks a view's Indexes and Statistics folders and their leaves,
 	// where TableName (or the folder's Name) is the view's: what an index or
 	// statistic is on decides the extended-property level (VIEW, not TABLE)
@@ -287,21 +336,36 @@ type nodeData struct {
 	IsDistributor bool
 	// IsEnabled mirrors the object's own enabled flag: an Agent job, schedule,
 	// alert or operator, a server trigger, a server audit or audit specification,
-	// a security policy, an endpoint (STARTED), and an event session (running;
+	// a security policy, a Policy Management policy, an endpoint (STARTED), and an event session (running;
 	// nodeIcon draws a stopped one hollow). Set at load time so the context menu
 	// can offer a single "Enable"/"Disable" toggle (IsOffline is the same
 	// one-flag idiom for a database). A NodeIndex sets it when the index is not
 	// disabled.
 	IsEnabled bool
+	// PolicyMode is a NodePolicy's evaluation mode: one evaluated on demand
+	// cannot be enabled, so its menu withholds Enable.
+	PolicyMode gosmo.PolicyEvaluationMode
 	// LoginDisabled is a NodeLogin's ALTER LOGIN … DISABLE state (gosmo
 	// Login.IsDisabled); see dimmed.
 	LoginDisabled bool
+	// LocalFolder marks a NodeExternalDataSource whose Details list its
+	// Location's folder, on the server host or in Azure Storage (listingRoot),
+	// and every NodeOneLakeFiles; nodeIcon draws it as a folder.
+	LocalFolder bool
+	// StorageRoot is the https OneLake folder a NodeOneLakeFiles's listing
+	// looked up (set on its snapshot, for cannotList).
+	StorageRoot string
 
 	// IndexType and IsHypothetical are a NodeIndex's kind as read: a clustered
 	// index's Disable takes its data offline, and a hypothetical or hash index
 	// is offered no maintenance (indexMenuItems).
 	IndexType      gosmo.IndexType
 	IsHypothetical bool
+
+	// IndexOwned is whether a NodeStatistic is the one an index keeps for itself,
+	// which the server neither creates nor drops without the index: Delete and
+	// the CREATE and DROP scripts are withheld (withholdIndexOwned).
+	IndexOwned bool
 
 	// HasPrivateKey is whether a NodeCertificate or NodeAsymmetricKey holds its
 	// private key, read at load time: Remove Private Key is withheld without one,
@@ -331,14 +395,19 @@ type nodeData struct {
 	// the group would be lost once the folder above is flattened away.
 	AGName string
 
+	// AGDistributed is set beside AGName under a distributed group, whose
+	// "replicas" are availability groups and which the tree only shows (agItem).
+	AGDistributed bool
+
 	// UnregisteredPeer is, on a NodeError note, the instance a read could not
 	// follow to because it has no registered connection (agView.unregistered).
 	// Activating the note offers the Connect prompt for it.
 	UnregisteredPeer string
 
 	// AGSuspended and AGIsPrimary carry the two pieces of availability state the
-	// Always On context menus gate on: whether this database's data movement is
-	// suspended, and whether this replica is currently the primary. Both are known
+	// Always On context menus gate on: whether the connected instance's own copy
+	// of this database is suspended (another replica's is only in the label, as
+	// neither SUSPEND nor RESUME here reaches it), and whether this replica is currently the primary. Both are known
 	// when the node is built and not recoverable from the rendered label.
 	AGSuspended bool
 	AGIsPrimary bool
@@ -375,9 +444,11 @@ type nodeData struct {
 	// LogType and LogNumber address the error-log file a NodeSQLServerLog or
 	// NodeAgentErrorLog leaf stands for: which family, and which archive number.
 	// Both are needed to open the viewer and neither is recoverable from the label,
-	// which is a rendered date.
+	// which is a rendered date. LogStamp says which file the number was when listed
+	// (logFileStamp).
 	LogType   gosmo.ErrorLogType
 	LogNumber int
+	LogStamp  string
 
 	// AgentScheduleID is a NodeAgentSchedule's msdb schedule_id. Schedule names are
 	// not unique (SSMS's New Job > Schedules makes one schedule per job, so several
@@ -411,6 +482,14 @@ type nodeData struct {
 	// nothing.
 	MailState      gosmo.MailState
 	MailStateKnown bool
+
+	// SSISFolder and SSISProject are the catalog folder and the project a node
+	// under them is in: names are unique only within those.
+	SSISFolder, SSISProject string
+	// SSISSQLLogin is set on every node of the catalog when this session signed in
+	// with SQL Server authentication, which the catalog refuses for every change to
+	// its contents (ssisItem).
+	SSISSQLLogin bool
 
 	// ReplPubType is the kind of publication a NodePublication is, or a
 	// NodeLocalSubscription subscribes to; a publication's icon shows it, as

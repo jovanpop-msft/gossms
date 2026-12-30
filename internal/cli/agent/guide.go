@@ -2,12 +2,13 @@ package agent
 
 import (
 	"embed"
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
+	"github.com/radix29/gokit/textutil"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
 )
@@ -193,10 +194,7 @@ func groupBody(tree *spec.Tree, group *spec.Command, brief bool) string {
 	var b strings.Builder
 	b.WriteString(group.Summary + ".")
 	if len(conn) > 0 {
-		var names []string
-		for _, o := range conn {
-			names = append(names, "`"+optionSpelling(o)+"`")
-		}
+		names := slicex.Map(conn, func(o spec.Option) string { return "`" + o.Spelling() + "`" })
 		b.WriteString("\n\nA command that connects also takes the connection options: " + strings.Join(names, ", ") +
 			". `gossms <command> --help` describes them.")
 	}
@@ -235,7 +233,7 @@ func groupBody(tree *spec.Tree, group *spec.Command, brief bool) string {
 			if len(own) > 0 {
 				b.WriteString("\n")
 				for _, o := range own {
-					fmt.Fprintf(&b, "\n- `%s` — %s", optionSpelling(o), optionHelp(o))
+					fmt.Fprintf(&b, "\n- `%s` — %s", o.Spelling(), optionHelp(o))
 				}
 			}
 		}
@@ -287,30 +285,6 @@ func usageLine(c *spec.Command) string {
 	return s
 }
 
-// optionSpelling is how an option is typed: "-o, --output <a|b>".
-func optionSpelling(o spec.Option) string {
-	s := "--" + o.Name
-	if o.Short != "" {
-		s = "-" + o.Short + ", " + s
-	}
-	switch o.Type {
-	case spec.TypeBool:
-	case spec.TypeEnum:
-		s += " <" + strings.Join(o.Enum, "|") + ">"
-	case spec.TypeInt:
-		s += " <n>"
-	case spec.TypeList:
-		if len(o.Enum) > 0 {
-			s += " <" + strings.Join(o.Enum, "|") + ">,..."
-		} else {
-			s += " <a,b,...>"
-		}
-	default:
-		s += " <value>"
-	}
-	return s
-}
-
 func optionHelp(o spec.Option) string {
 	h := o.Help
 	if o.Default != "" && o.Type != spec.TypeBool {
@@ -335,6 +309,10 @@ const briefRows = 15
 // answer, its record as a list and each result set as a table, so the
 // section says what that command says. A failed answer is its error, so the
 // guide still prints with the reason the environment is missing.
+//
+// Every value is one line, as in text output: a database's name can hold line
+// breaks, and written as they are they would end its row and add headings and
+// text of their own to the instructions the agent reads.
 func Environment(res *output.Result, profile string, brief bool) Section {
 	s := Section{ID: EnvironmentID, Title: "Your environment"}
 	if profile != "" {
@@ -343,9 +321,9 @@ func Environment(res *output.Result, profile string, brief bool) Section {
 	var b strings.Builder
 	if len(res.Errors) > 0 {
 		e := res.Errors[0]
-		fmt.Fprintf(&b, "Not available: `%s` — %s", e.Code, e.Message)
+		fmt.Fprintf(&b, "Not available: `%s` — %s", e.Code, textutil.OneLine(e.Message))
 		if e.Hint != "" {
-			b.WriteString("\n\n" + e.Hint)
+			b.WriteString("\n\n" + textutil.OneLine(e.Hint))
 		}
 		s.Body = b.String()
 		return s
@@ -358,7 +336,7 @@ func Environment(res *output.Result, profile string, brief bool) Section {
 		case v == "":
 			v = "(none)"
 		}
-		fmt.Fprintf(&b, "- %s: %s\n", f.Key, v)
+		fmt.Fprintf(&b, "- %s: %s\n", f.Key, textutil.OneLine(v))
 	}
 	for _, set := range res.Sets {
 		fmt.Fprintf(&b, "\n### %s\n\n", set.Name)
@@ -380,7 +358,7 @@ func Environment(res *output.Result, profile string, brief bool) Section {
 			for _, cell := range r {
 				v := "NULL"
 				if cell != nil {
-					v = escapeCell(*cell)
+					v = escapeCell(textutil.OneLine(*cell))
 				}
 				b.WriteString(" " + v + " |")
 			}
@@ -393,7 +371,7 @@ func Environment(res *output.Result, profile string, brief bool) Section {
 	if len(res.Warnings) > 0 {
 		b.WriteString("\nWarnings:\n\n")
 		for _, w := range res.Warnings {
-			b.WriteString("- " + w + "\n")
+			b.WriteString("- " + textutil.OneLine(w) + "\n")
 		}
 	}
 	s.Body = strings.TrimSpace(b.String())
@@ -419,9 +397,4 @@ func (g *Guide) Markdown() string {
 func (g *Guide) Text() string { return Plain(g.Markdown()) }
 
 // WriteJSON prints g as indented JSON, as the schema is.
-func (g *Guide) WriteJSON(w io.Writer) error {
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	return enc.Encode(g)
-}
+func (g *Guide) WriteJSON(w io.Writer) error { return writeJSON(w, g) }

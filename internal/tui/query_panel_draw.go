@@ -1,83 +1,201 @@
 package tui
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/query"
 	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/layout"
 	"github.com/radix29/tuikit/theme"
 )
 
 // Draw renders the title bar, editor, splitter, results tab bar, and grid.
 func (p *QueryPanel) Draw(s tcell.Screen) {
-	layout.DrawTitleBar(s, p.rect, p.connInfoText(), p.editorHasFocus(), "")
-
-	p.editor.Draw(s)
-	if !p.resultsShown {
-		p.editor.DrawOverlay(s)
-		return
-	}
-	p.splitter.Focus(p.resultsHasFocus())
-	p.splitter.Draw(s)
-	p.drawTabBar(s)
-	p.updateResultsStatus()
-	switch {
-	case p.onMessagesTab():
-		p.messages.Draw(s)
-		p.drawResultsStatus(s)
-	case p.planTabActive():
-		p.planView.Draw(s)
-		p.drawResultsStatus(s)
-		p.planView.DrawOverlay(s)
-	case p.textTabActive():
-		p.resultsText.Draw(s)
-		p.drawResultsStatus(s)
-	default:
-		p.results.Draw(s)
-		p.results.DrawOverlay(s)
-	}
-	// Drawn last, after the results grid's own overlay; see the "overlays drawn last"
-	// rule in ~/go/tuikit/ARCHITECTURE.md § Overlays.
-	p.editor.DrawOverlay(s)
+	p.DrawContent(s)
+	p.DrawOverlay(s)
 }
 
-// connInfoText builds the bar above the editor: "server | user (spid) | db"
-// (server is the profile name when the connection is saved under one), as
-// SSMS's connection status bar: the one place in the panel that says what this
-// query is actually running against, distinct from the tab bar's title. An open
-// transaction is called out at the end: it holds locks, and closing the window
-// rolls it back.
-func (p *QueryPanel) connInfoText() string {
+func (p *QueryPanel) DrawContent(s tcell.Screen) {
+	p.updateConnectionHeader()
+	p.scanTableNames()
+	p.frame.DrawContent(s, "")
+}
+
+// syncMessagesGutter shows Messages' line numbers unless the palette hides
+// them. Run when the panel is built and on a theme change (App.setColorTheme),
+// not in Draw: clicks are hit-tested against the gutter.
+func (p *QueryPanel) syncMessagesGutter() {
+	p.messages.SetGutterVisible(!theme.Active().HideOutputLineNumbers)
+}
+
+func (p *QueryPanel) DrawOverlay(s tcell.Screen) { p.frame.DrawOverlay(s) }
+
+func (p *QueryPanel) updateConnectionHeader() {
+	header := p.connectionHeader
+	header.Left, header.ActionLabel = p.connInfoParts()
+	header.ActionDisabled = !p.canChangeDatabase()
+	// The connection bar marks where keys go: lit only while the editor, not the
+	// results, holds the panel's focus.
+	header.Active = p.editorHasFocus()
+	header.Badge = p.tranMark()
+}
+
+// tranMark is the open-transaction mark of the connection row and the tab
+// drop-down: "TRAN 2" (@@TRANCOUNT), "TRAN ?" when the last run's state read
+// failed, "" with none open and while connecting or disconnected.
+func (p *QueryPanel) tranMark() string {
+	switch {
+	case p.connectingTo != "" || !p.connected():
+		return ""
+	case p.tranUnknown:
+		return "TRAN ?"
+	case p.tranCount > 0:
+		return fmt.Sprintf("TRAN %d", p.tranCount)
+	}
+	return ""
+}
+
+// connInfoParts builds the single connection row above the editor. The database
+// is the picker action only on engines where this session can change it with USE.
+func (p *QueryPanel) connInfoParts() (text, action string) {
 	if p.connectingTo != "" {
 		if p.connectingDB != "" {
-			return fmt.Sprintf("Connecting to %s | %s...", p.connectingTo, p.connectingDB)
+			return fmt.Sprintf("Connecting to %s | %s...", p.connectingTo, p.connectingDB), ""
 		}
-		return fmt.Sprintf("Connecting to %s...", p.connectingTo)
+		return fmt.Sprintf("Connecting to %s...", p.connectingTo), ""
 	}
 	if p.conn == nil {
-		return "(not connected)"
+		return "(not connected)", ""
 	}
 	user := p.conn.Opts.User
+	if (user == "" || config.IsEntraMethod(p.conn.Opts.AuthMethod)) &&
+		p.conn.Server != nil && p.conn.Server.Info() != nil && p.conn.Server.Info().Login != "" {
+		// An Entra or Windows sign-in's user field is empty, a client id or
+		// only a hint: the login the server authenticated is the one to show.
+		user = p.conn.Server.Info().Login
+	}
 	if user == "" {
 		user = config.AuthMethodName(p.conn.Opts.AuthMethod)
 	}
 	if p.session != nil {
 		user += fmt.Sprintf(" (%d)", p.session.SPID())
 	}
-	text := fmt.Sprintf("%s | %s | %s", cmp.Or(p.profile, p.conn.Opts.Server), user, p.database)
+	prefix := fmt.Sprintf("%s | %s |", p.shortServerName(headerProfileMax), user)
 	if !p.connected() {
-		return text + " (disconnected)"
+		return prefix + " " + p.database + " (disconnected)", ""
 	}
-	if p.tranCount > 0 {
-		text += fmt.Sprintf(" | %d open transaction%s", p.tranCount, pluralSuffix(p.tranCount))
+	if databaseChangeRequiresConnection(p.conn.Server.Info()) {
+		return prefix + " " + p.database, ""
 	}
-	return text
+	return prefix, p.database + " ▾"
+}
+
+func (p *QueryPanel) statusConnection() string {
+	var server, database string
+	switch {
+	case p.connectingTo != "":
+		server, database = "Connecting to "+p.connectingTo, p.connectingDB
+	case p.connected():
+		server, database = p.shortServerName(headerProfileMax), p.database
+	default:
+		return "Not connected"
+	}
+	if database != "" {
+		return server + " / " + database
+	}
+	return server
+}
+
+// headerProfileMax caps the profile (or server) name on the connection row, so a
+// long one cannot push the user and database picker off it.
+const headerProfileMax = 20
+
+// shortServerName is the panel's profile, or its server when it has none, in at
+// most limit columns. The address is ConnectionAddress, not Opts.Server: the
+// Connect dialog keeps the port in Opts.Port.
+func (p *QueryPanel) shortServerName(limit int) string {
+	if p.profile != "" {
+		return shortName(p.profile, limit)
+	}
+	return shortAddress(config.ConnectionAddress(p.conn.Opts), limit)
+}
+
+// shortAddress is shortName for a server address: it cuts the host and keeps
+// the "\instance" or port after it, which is all that tells two instances on one
+// host apart. The end is itself cut, from the front, only when it alone is wider
+// than limit.
+func shortAddress(server string, limit int) string {
+	if core.DisplayWidth(server) <= limit {
+		return server
+	}
+	end := len(server)
+	if i := strings.IndexByte(server, '\\'); i >= 0 {
+		end = i
+	} else if _, _, port := gosmo.ParseServerAddress(server); port != 0 {
+		end = strings.LastIndexAny(server, ",:")
+	}
+	host, tail := server[:end], server[end:]
+	tailW := core.DisplayWidth(tail)
+	switch {
+	case tailW > limit:
+		return "..." + strings.TrimPrefix(core.TruncateLeft(tail, limit-2), "…")
+	case tailW+len("...") > limit:
+		return tail
+	}
+	return shortName(host, limit-tailW) + tail
+}
+
+// shortName is name, or its first limit-3 columns and "..." when it is wider
+// than limit.
+func shortName(name string, limit int) string {
+	if core.DisplayWidth(name) <= limit {
+		return name
+	}
+	return strings.TrimSuffix(core.Truncate(name, limit-2), "…") + "..."
+}
+
+// listProfileMax caps the profile (or server) in the tab drop-down's label.
+// The tab title is never cut here: files that differ only near the end of a
+// long name must stay apart, so the list widens for it, and where it cannot,
+// the session and profile are what get cut off.
+const listProfileMax = 14
+
+// ListTitle is the panel's label in the tab bar's drop-down (layout.ListTitled):
+// its short tab title alone says nothing there, so it adds what the connection
+// header shows first — the session id and the profile or server, shortened. An
+// open transaction's mark goes before the server, which is cut off first.
+func (p *QueryPanel) ListTitle() string {
+	if p.conn == nil {
+		return ""
+	}
+	title := p.Title()
+	if p.session != nil {
+		title += fmt.Sprintf(" (%d)", p.session.SPID())
+	}
+	if mark := p.tranMark(); mark != "" {
+		title += " " + mark
+	}
+	return title + " " + p.shortServerName(listProfileMax)
+}
+
+// ListPreview is the start of the panel's query, shown while the mouse
+// hovers its row in the tab bar's drop-down (layout.ListPreviewer). The list
+// shows ten lines of fifty columns, so only that much is read: a minified
+// one-line script must not be copied whole on every frame of a hover.
+func (p *QueryPanel) ListPreview() string {
+	const lines, runes = 10, 200
+	doc := p.editor.Document()
+	out := make([]string, 0, lines)
+	for i := range min(lines, doc.Len()) {
+		l := doc.Line(i)
+		out = append(out, string(l[:min(len(l), runes)]))
+	}
+	return strings.Join(out, "\n")
 }
 
 // notConnectedMessage is runQuery/runEstimatedPlan's resultsNotice when
@@ -99,9 +217,12 @@ func (p *QueryPanel) notConnectedMessage() string {
 // updateResultsStatus pushes the current status line into the results grid,
 // recomputed on every Draw so it tracks row/column navigation and, while a query
 // is executing, ticks live off execStart (the launch ticker repaints). The other
-// three tabs get the same line from drawResultsStatus.
+// three tabs get the same line through TabGroup's footer.
 func (p *QueryPanel) updateResultsStatus() {
-	p.results.SetStatus(p.resultsStatusText())
+	text := p.resultsStatusText()
+	p.results.SetStatus(text)
+	p.tabs.FooterText = text
+	p.tabs.FooterStyle = p.resultsStatusStyle()
 }
 
 // resultsStatusStyle is the status line's style: the usual one, or a bold alert
@@ -137,21 +258,6 @@ func (p *QueryPanel) truncatedNotice() string {
 		return ""
 	}
 	return fmt.Sprintf("MORE ROWS NOT FETCHED - MAX FETCH ROWS IS %d", cut)
-}
-
-// drawResultsStatus paints the status line for a tab the results grid isn't
-// drawing (Messages, Results To Text, Execution Plan). The line lives on the
-// DataGrid, which isn't on screen for any of them, so without this elapsed time,
-// row counts and the live "Executing..." counter all vanished when the tab
-// changed.
-func (p *QueryPanel) drawResultsStatus(s tcell.Screen) {
-	if p.statusRect.H != 1 {
-		return
-	}
-	style := p.resultsStatusStyle()
-	core.FillRect(s, p.statusRect, ' ', style)
-	core.DrawTextRight(s, p.statusRect.X+1, p.statusRect.Y, p.statusRect.W-2,
-		style, p.resultsStatusText())
 }
 
 // resultsStatusText builds the results area's status line for the active tab,

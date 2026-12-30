@@ -9,7 +9,9 @@ import (
 	"unicode"
 
 	"github.com/clipperhouse/displaywidth"
-	"github.com/radix29/gossms/internal/textutil"
+	"github.com/radix29/gokit/textutil"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // renderText writes the text format: KEY: value header lines, a blank line
@@ -19,7 +21,7 @@ import (
 //	COMMAND: version
 //	DURATION_MS: 0
 //
-//	VERSION: v1.0.0          Fields, as KEY: value
+//	VERSION: v1.0.2          Fields, as KEY: value
 //
 //	=== DEFINITION (3 lines) ===   a Verbatim field, its lines as they are
 //	CREATE VIEW …
@@ -170,7 +172,7 @@ func setMarker(n int, s Set) string {
 	}
 	rows := rowCount(len(s.Rows))
 	if s.Truncated {
-		rows = fmt.Sprintf("%s of %s rows", thousands(len(s.Rows)), thousands(s.TotalRowCount))
+		rows = fmt.Sprintf("%s of %s rows", textutil.Thousands(len(s.Rows)), textutil.Thousands(s.TotalRowCount))
 	}
 	truncated := "no"
 	if s.Truncated {
@@ -191,7 +193,7 @@ func rowCount(n int) string {
 	if n == 1 {
 		return "1 row"
 	}
-	return thousands(n) + " rows"
+	return textutil.Thousands(n) + " rows"
 }
 
 // truncationNote says which limit cut a set and how to get every row; empty
@@ -271,20 +273,17 @@ func alignedTable(head []string, rows [][]string, ncols int) []string {
 					b.WriteByte(' ')
 				}
 			}
-			b.WriteString(c)
 			if i < len(line)-1 {
-				b.WriteString(strings.Repeat(" ", widths[i]-displaywidth.String(c)))
+				c = padCell(c, widths[i])
 			}
+			b.WriteString(c)
 		}
 		return b.String()
 	}
 	var out []string
 	if head != nil {
 		out = append(out, join(head))
-		rule := make([]string, len(widths))
-		for i, wd := range widths {
-			rule[i] = strings.Repeat("-", wd)
-		}
+		rule := slicex.Map(widths, func(wd int) string { return strings.Repeat("-", wd) })
 		out = append(out, strings.Join(rule, "-+-"))
 	}
 	for _, line := range rows {
@@ -304,6 +303,27 @@ func columnWidths(head []string, rows [][]string, ncols int) []int {
 	return widths
 }
 
+// padCell is c padded with spaces to w display columns (c is never wider).
+// A cell ending in a Unicode Prepend character (U+0600–U+0605, U+06DD END OF
+// AYAH, …) joins whatever follows (UAX #29 GB9b): the first pad space, or
+// the separator after an exact-width cell, vanished into its cluster and
+// shifted every later column on the row. One more space closes the cluster
+// at no width, so the cell is still w columns and ends in a space. tuikit's
+// core.PadRight does the same; core is not imported here (it pulls tcell).
+func padCell(c string, w int) string {
+	if c != "" {
+		g := displaywidth.StringGraphemes(c + " ")
+		last := ""
+		for g.Next() {
+			last = g.Value()
+		}
+		if last != " " {
+			c += " "
+		}
+	}
+	return c + strings.Repeat(" ", max(w-displaywidth.String(c), 0))
+}
+
 // keyValue is one "KEY: value" line; "KEY:" alone for an empty value, so no
 // line ends in a space.
 func keyValue(key, value string) string {
@@ -314,11 +334,7 @@ func keyValue(key, value string) string {
 }
 
 func mapLines(ss []string) []string {
-	out := make([]string, len(ss))
-	for i, s := range ss {
-		out[i] = textutil.OneLine(s)
-	}
-	return out
+	return slicex.Map(ss, textutil.OneLine)
 }
 
 // upperSnake is a camelCase JSON key as a text key: "cliSchema" ->
@@ -332,14 +348,4 @@ func upperSnake(key string) string {
 		b.WriteRune(unicode.ToUpper(r))
 	}
 	return b.String()
-}
-
-// thousands formats n with comma separators: 18432 -> "18,432". Only counts
-// in a marker line use it; cell values never get separators.
-func thousands(n int) string {
-	s := strconv.Itoa(n)
-	for i := len(s) - 3; i > 0 && s[i-1] != '-'; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	return s
 }

@@ -2,12 +2,12 @@ package tui
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/tui/planview"
-	"github.com/radix29/tuikit/dialogs"
 )
 
 // menuState is the open context menu's entries, label → enabled, and their
@@ -39,7 +39,7 @@ func connectDialogOnStack(t *testing.T) (*App, *ConnectDialog) {
 
 func rightPress(a *App, x, y int) {
 	a.handleMouse(tcell.NewEventMouse(x, y, tcell.Button2, tcell.ModNone))
-	a.lastButtons = tcell.Button2
+	a.events.SetLastButtons(tcell.Button2)
 }
 
 // A right-click on any dialog text field is one route (App.openDialogClipboardMenu
@@ -77,7 +77,7 @@ func TestRightClickOnADialogFieldFocusesItAndOpensTheClipboardMenu(t *testing.T)
 
 	// A password field gives nothing to the clipboard, so Copy and Cut stay grey.
 	a.contextMenu.Hide()
-	a.lastButtons = tcell.ButtonNone
+	a.events.SetLastButtons(tcell.ButtonNone)
 	d.fPassword.SetValue("hunter2")
 	d.fPassword.SelectAll()
 	rightPress(a, d.fPassword.InputX()+1, d.fPassword.Bounds().Y)
@@ -86,12 +86,53 @@ func TestRightClickOnADialogFieldFocusesItAndOpensTheClipboardMenu(t *testing.T)
 	}
 }
 
+func TestConnectHiddenFormDoesNotInterceptSharedEditorClipboardMenu(t *testing.T) {
+	a, screen := newStatusTestApp(t, 120, 24)
+	a.setScreen(&reviewResizeScreen{screen})
+	d := withScreen(NewConnectDialog(a), a.screen)
+	d.Show()
+	installDialog(a, d)
+	a.modals.Register(d)
+	a.modals.Sync()
+	resize := func(height int) {
+		screen.SetSize(120, height)
+		a.handleEvent(tcell.NewEventResize(120, height))
+		a.modals.Sync()
+		d.Draw(screen)
+	}
+	resize(24)
+	if d.properties.Bounds().H <= 0 {
+		t.Fatal("fixture did not draw the connection properties form")
+	}
+	x, y := d.fServer.InputX()+1, d.fServer.Bounds().Y
+	resize(11)
+	if d.properties.Bounds().H != 0 || !d.fExtraProps.Bounds().Contains(x, y) {
+		t.Fatal("fixture did not place the shared editor over the hidden field")
+	}
+	rightPress(a, x, y)
+	if !a.contextMenu.OverlayActive() || !d.fExtraProps.Focused() ||
+		a.activeClipboardTarget() != clipboardTarget(d.fExtraProps) {
+		t.Fatal("hidden form intercepted the shared editor's clipboard menu")
+	}
+	if order, _ := menuState(a); !slices.Equal(order, []string{"Cut", "Copy", "Paste", "-", "Select All"}) {
+		t.Fatalf("shared editor clipboard menu = %v", order)
+	}
+	a.contextMenu.Hide()
+	a.handleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+	a.events.SetLastButtons(tcell.ButtonNone)
+	resize(24)
+	rightPress(a, d.fServer.InputX()+1, d.fServer.Bounds().Y)
+	if !a.contextMenu.OverlayActive() || a.activeClipboardTarget() != clipboardTarget(d.fServer) {
+		t.Fatal("restored form field did not open its clipboard menu")
+	}
+}
+
 // The preview keeps its own menu (Copy Connection String): the generic route
 // declines it, so the dialog's right-click handler still runs.
 func TestConnectPreviewKeepsItsOwnRightClickMenu(t *testing.T) {
 	a, d := connectDialogOnStack(t)
 	d.fServer.SetValue("myhost")
-	d.setTab(connectTabString)
+	d.tabs.SetActiveIndex(connectTabString)
 	d.layoutFields()
 	r := d.fConnStrPreview.Bounds()
 	rightPress(a, r.X+2, r.Y)
@@ -123,23 +164,23 @@ func TestRightClickOnADisabledFieldOpensNoClipboardMenu(t *testing.T) {
 	}
 }
 
-// FilterDialog's hit test (dialogs.ClipboardFieldAt, through its FieldRing)
-// skips a disabled value field.
+// FilterDialog's hit test (propsheet.FieldsRow.FocusClipboardTargetAt) skips
+// a disabled value field.
 func TestFilterDialogRightClickSkipsADisabledValueField(t *testing.T) {
 	d := showTestFilterDialogOnScreen(t, 120, 30)
 	v := d.rows[1].value
 	v.SetEnabled(false)
-	before := d.ring.FocusIdx
+	before := filterFocusStop(d)
 	r := v.Bounds()
 	if d.FocusClipboardTargetAt(v.InputX()+1, r.Y) {
 		t.Error("a right-click on a disabled value field was taken for the clipboard")
 	}
-	if d.ring.FocusIdx != before {
-		t.Errorf("focusIdx = %d, want %d unchanged", d.ring.FocusIdx, before)
+	if filterFocusStop(d) != before {
+		t.Errorf("focus stop = %d, want %d unchanged", filterFocusStop(d), before)
 	}
 	v.SetEnabled(true)
-	if !d.FocusClipboardTargetAt(v.InputX()+1, r.Y) || d.ring.FocusIdx != 3 {
-		t.Errorf("an enabled value field: focusIdx = %d, want 3", d.ring.FocusIdx)
+	if !d.FocusClipboardTargetAt(v.InputX()+1, r.Y) || filterFocusStop(d) != 3 {
+		t.Errorf("an enabled value field: focus stop = %d, want 3", filterFocusStop(d))
 	}
 }
 
@@ -148,7 +189,7 @@ func TestFilterDialogRightClickSkipsADisabledValueField(t *testing.T) {
 // over the still-open list.
 func TestRightClickOnAnOpenDropdownListOpensNoClipboardMenu(t *testing.T) {
 	a, d := connectDialogOnStack(t)
-	d.setFocus(dialogs.IndexOfFocusable(d.focusable, d.ddAuth))
+	d.focusWidget(d.ddAuth)
 	d.ddAuth.HandleKey(tcell.NewEventKey(tcell.KeyF4, "", tcell.ModNone))
 	if !d.ddAuth.OverlayActive() {
 		t.Fatal("setup: F4 did not open the Authentication list")
@@ -164,11 +205,11 @@ func TestRightClickOnAnOpenDropdownListOpensNoClipboardMenu(t *testing.T) {
 	}
 }
 
-// FilterDialog's hit test (its FieldRing's) refuses too while an operator list
-// is open over the value fields of the rows below.
+// FilterDialog's hit test (propsheet.Form.FocusCopyableAt) refuses too while
+// an operator list is open over the value fields of the rows below.
 func TestFilterDialogRightClickIgnoredWhileAnOperatorListIsOpen(t *testing.T) {
 	d := showTestFilterDialogOnScreen(t, 120, 30)
-	d.ring.SetFocus(0)
+	focusFilterStop(d, 0)
 	d.rows[0].op.HandleKey(tcell.NewEventKey(tcell.KeyF4, "", tcell.ModNone))
 	if !d.rows[0].op.OverlayActive() {
 		t.Fatal("setup: F4 did not open the operator list")
@@ -177,8 +218,8 @@ func TestFilterDialogRightClickIgnoredWhileAnOperatorListIsOpen(t *testing.T) {
 	if d.FocusClipboardTargetAt(v.InputX()+1, v.Bounds().Y) {
 		t.Error("a right-click through the open operator list focused a value field")
 	}
-	if d.ring.FocusIdx != 0 {
-		t.Errorf("focusIdx = %d, want 0 unchanged", d.ring.FocusIdx)
+	if filterFocusStop(d) != 0 {
+		t.Errorf("focus stop = %d, want 0 unchanged", filterFocusStop(d))
 	}
 }
 
@@ -201,8 +242,12 @@ func TestReadOnlyViewsGetACopyOnlyMenu(t *testing.T) {
 	// through core.ClipboardTarget's Can* methods. The panels used to lack
 	// them and were taken as editable, so their menu offered Cut and Paste.
 	a := newClipboardTestApp()
+	plan := NewPlanPanel(a, "Plan", loadTestPlan(t))
+	plan.SetBounds(0, 0, 100, 30)
+	plan.planView.SetActive(true)
+	plan.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
 	for _, target := range []clipboardTarget{&DeviceCodeDialog{}, planview.New(),
-		NewPlanPanel(a, "Plan", loadTestPlan(t)).FocusedClipboardTarget(), a.newDetailBrowser().grid} {
+		plan.FocusedClipboardTarget(), a.newDetailBrowser().grid} {
 		if target.CanCut() || target.CanPaste() {
 			t.Errorf("%T: CanCut=%v CanPaste=%v, want both false", target, target.CanCut(), target.CanPaste())
 		}
@@ -230,13 +275,12 @@ func TestLogViewerFilterIsAClipboardTarget(t *testing.T) {
 	lv := newTestLogViewer()
 	lv.app = a
 	a.panels.AddPanel(lv)
-	a.focus = focusOnPanels
-	a.syncActivePanelFocus()
+	a.focusPanels()
 	lv.SetBounds(0, 1, 140, 30)
-	if !lv.filterVisible() {
+	if !lv.FieldVisible() {
 		t.Fatal("setup: the filter box is not laid out")
 	}
-	lv.setFilterFocused(true)
+	lv.SetFieldFocused(true)
 	if got := a.activeClipboardTarget(); got != clipboardTarget(lv.filter) {
 		t.Fatalf("target = %T, want the filter box", got)
 	}
@@ -244,21 +288,110 @@ func TestLogViewerFilterIsAClipboardTarget(t *testing.T) {
 	if lv.filter.Value() != "error" {
 		t.Errorf("filter = %q after a terminal paste, want %q", lv.filter.Value(), "error")
 	}
-	lv.setFilterFocused(false)
+	lv.SetFieldFocused(false)
 	if got := a.activeClipboardTarget(); got != nil {
 		t.Errorf("target = %T with the grid focused, want nil", got)
 	}
 }
 
-// A panel answering core.ClipboardHost (Plan, Query Store, …) is asked, and
-// its answer is the widget itself: Ctrl+C there used to reach nothing.
+func TestLogViewerFocusLossDropsClipboardDelivery(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "terminal paste", true: "late native paste"}[pending], func(t *testing.T) {
+			a := newClipboardTestApp()
+			lv := newTestLogViewer()
+			lv.app = a
+			a.panels.AddPanel(lv)
+			a.focusPanels()
+			lv.SetBounds(0, 1, 240, 30)
+			lv.SetFieldFocused(true)
+			lv.filter.SetValue("kept")
+			target := a.activeClipboardTarget()
+			if target != clipboardTarget(lv.filter) {
+				t.Fatal("setup did not focus the actual filter clipboard target")
+			}
+			a.focusExplorer()
+			if lv.filter.Focused() {
+				t.Fatal("setup did not transfer actual keyboard focus to Explorer")
+			}
+			if pending {
+				a.clip().Deliver(target, nil, "foreign")
+			} else {
+				bracketedPaste(a, "foreign")
+			}
+			if got := lv.filter.Value(); got != "kept" {
+				t.Fatalf("paste changed the inactive filter to %q", got)
+			}
+			a.focusPanels()
+			bracketedPaste(a, "fresh")
+			if !strings.Contains(lv.filter.Value(), "fresh") {
+				t.Fatal("returning focus did not restore the first fresh filter paste")
+			}
+		})
+	}
+}
+
+func TestClipboardMenuDetachedActionDoesNotTargetAReplacementLogPanel(t *testing.T) {
+	a := newClipboardTestApp()
+	old := newTestLogViewer()
+	old.app = a
+	oldIndex := a.panels.AddPanel(old)
+	a.focusPanels()
+	old.SetBounds(0, 1, 240, 30)
+	old.SetFieldFocused(true)
+	old.filter.SetValue("old filter")
+	a.showClipboardMenu(old.filter, 100, 2)
+	selectAllAction := func() func() {
+		for _, item := range a.contextMenu.Items() {
+			if item.Label == "Select All" {
+				return item.Action
+			}
+		}
+		t.Fatal("setup did not create the actual clipboard Select All action")
+		return nil
+	}
+	detached := selectAllAction()
+	a.handleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0))
+	if a.contextMenu.OverlayActive() || a.clipboardMenuTarget != nil ||
+		len(a.clipboardMenuItems) != 0 || len(a.contextMenu.Items()) != 0 {
+		t.Fatal("dismissed clipboard menu retained its captured field or actions")
+	}
+	a.closePanelAt(oldIndex)
+
+	current := newTestLogViewer()
+	current.app = a
+	a.panels.AddPanel(current)
+	a.focusPanels()
+	current.SetBounds(0, 1, 240, 30)
+	current.SetFieldFocused(true)
+	current.filter.SetValue("replacement filter")
+	if a.activeClipboardTarget() != clipboardTarget(current.filter) {
+		t.Fatal("setup did not focus the replacement panel's actual native field")
+	}
+	detached()
+	if current.filter.HasSelection() {
+		t.Fatal("detached clipboard action selected text in a replacement panel")
+	}
+	if old.filter.HasSelection() {
+		t.Fatal("detached clipboard action selected text in the closed panel")
+	}
+	a.showClipboardMenu(current.filter, 100, 2)
+	selectAllAction()()
+	if !current.filter.HasSelection() {
+		t.Fatal("the current clipboard action did not select the replacement field")
+	}
+}
+
+// A panel answering core.ClipboardHost names the actual focused child.
 func TestAPanelThatIsAClipboardHostIsAsked(t *testing.T) {
 	a := newClipboardTestApp()
 	pp := NewPlanPanel(a, "Plan", loadTestPlan(t))
 	a.panels.AddPanel(pp)
-	a.focus = focusOnPanels
-	if got := a.activeClipboardTarget(); got != clipboardTarget(pp.planView) {
-		t.Errorf("target = %T, want the plan panel's PlanView", got)
+	pp.SetBounds(0, 0, 100, 30)
+	a.focusPanels()
+	pp.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	want := pp.planView.FocusedClipboardTarget()
+	if got := a.activeClipboardTarget(); got == nil || got != want || !got.CanCopy() {
+		t.Errorf("target = %T, want the focused operator child with copyable content", got)
 	}
 }
 
@@ -267,36 +400,39 @@ func TestAPanelThatIsAClipboardHostIsAsked(t *testing.T) {
 // one grid that arrives after focus moved to the other, with no
 // core.ClipboardTargetTokener; a panel answering with itself would need one.
 // The target being the grid itself also gives Ctrl+C there the results grid's
-// behaviour: with no viewer open it copies the cell under the cursor
-// (copySelection's DataGrid branch), where the forwarding panel copied nothing.
+// behaviour: its native clipboard capability copies the cell under the cursor
+// without a viewer, where the forwarding panel copied nothing.
 func TestAGridPanelNamesItsFocusedGrid(t *testing.T) {
 	a := newClipboardTestApp()
 	plan := mustParsePlan(t, comparePlanXML("IX_date", 10, 1))
 	p := NewPlanComparePanel(a, "Compare", plan, plan)
 	a.panels.AddPanel(p)
-	a.focus = focusOnPanels
+	p.SetBounds(0, 0, 100, 30)
+	a.focusPanels()
 
-	p.setFocus(true)
+	p.regions.Select(true)
 	if got := a.activeClipboardTarget(); got != clipboardTarget(p.ops) {
 		t.Errorf("operators focused: target = %T, want the operators grid", got)
 	}
-	p.setFocus(false)
+	p.regions.Select(false)
 	if got := a.activeClipboardTarget(); got != clipboardTarget(p.props) {
 		t.Errorf("properties focused: target = %T, want the properties grid", got)
 	}
 
 	qs, _, _ := newQSPanel(t, "Top Resource Consuming Queries")
-	qs.setFocus(qsFocusPlans)
+	qs.regions.Select(qsFocusPlans)
 	if got := qs.FocusedClipboardTarget(); got != clipboardTarget(qs.plansGrid) {
 		t.Errorf("Query Store plans focused: target = %T, want the plans grid", got)
 	}
-	qs.setFocus(qsFocusReport)
+	qs.regions.Select(qsFocusReport)
 	if got := qs.FocusedClipboardTarget(); got != clipboardTarget(qs.grid) {
 		t.Errorf("Query Store report focused: target = %T, want the report grid", got)
 	}
 
 	rm := NewReplicationMonitorPanel(newTestApp(), nil)
-	if got := rm.FocusedClipboardTarget(); got == nil || got != clipboardTarget(rm.focusedGrid()) {
+	rm.SetBounds(0, 0, 100, 60)
+	rm.SetActive(true)
+	if got := rm.FocusedClipboardTarget(); got == nil || got != clipboardTarget(rm.pubsGrid) {
 		t.Errorf("Replication Monitor: target = %T, want its focused grid", got)
 	}
 }
@@ -306,6 +442,26 @@ func TestAGridPanelNamesItsFocusedGrid(t *testing.T) {
 func TestGridClipboardTargetOfANilGridIsNil(t *testing.T) {
 	if got := gridClipboardTarget(nil); got != nil {
 		t.Errorf("gridClipboardTarget(nil) = %#v, want a nil interface", got)
+	}
+}
+
+func TestGridPanelClipboardBindingIsInactiveAfterBlur(t *testing.T) {
+	a := newTestApp()
+	plan := mustParsePlan(t, comparePlanXML("IX_date", 10, 1))
+	p := NewPlanComparePanel(a, "Compare", plan, plan)
+	p.SetBounds(0, 0, 120, 40)
+	p.SetActive(true)
+	p.regions.Select(true)
+	if p.FocusedClipboardTarget() != p.ops {
+		t.Fatal("the active group did not expose its focused operator grid")
+	}
+	p.SetActive(false)
+	if p.FocusedClipboardTarget() != nil {
+		t.Fatal("the inactive panel exposed its retained operator preference")
+	}
+	p.SetActive(true)
+	if p.FocusedClipboardTarget() != p.ops {
+		t.Fatal("reactivation did not restore the actual selected child")
 	}
 }
 

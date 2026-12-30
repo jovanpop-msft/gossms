@@ -47,7 +47,7 @@ func permPrincipalResponses() []fakeResponse {
 }
 
 // permAppRole is the application role every database-scoped page must list
-// beside the users and roles (review A1: none of them did).
+// beside the users and roles (none of them did).
 const permAppRole = "billing_app"
 
 // permEntryResponse answers whichever sys.database_permissions read the page
@@ -273,7 +273,7 @@ func TestPermissionsMatrixGrantsToAnApplicationRole(t *testing.T) {
 }
 
 // TestPermissionsMatrixShowsAGranteeTheListLacks. A grant held by a principal
-// the page's list leaves out (application roles, before A1) was read and then
+// the page's list leaves out (application roles, once) was read and then
 // dropped: the page claimed it did not exist, and it could not be revoked.
 func TestPermissionsMatrixShowsAGranteeTheListLacks(t *testing.T) {
 	s := permScopes()[0]
@@ -383,5 +383,82 @@ func TestServerPropertiesPermissionsWritesNothingWhenUntouched(t *testing.T) {
 	}
 	if stmts := inst.Statements(); len(stmts) != 0 {
 		t.Errorf("an untouched page wrote:\n%s", strings.Join(stmts, "\n"))
+	}
+}
+
+// TestTablePermissionsAskBeforeTakingColumnEntries: the object page never
+// lists column entries, so Apply has to name the ones its statement clears —
+// the edited principal's only.
+func TestTablePermissionsAskBeforeTakingColumnEntries(t *testing.T) {
+	responses := append([]fakeResponse{
+		dbByNameResp(permDatabase, 5),
+		{match: "dp.minor_id > 0", db: permDatabase, cols: 9, rows: [][]driver.Value{
+			{"appreader", "SQL_USER", "dbo", "sales", "Orders", "U", "OrderID", "SELECT", "DENY"},
+			{"reporting", "DATABASE_ROLE", "dbo", "sales", "Orders", "U", "Total", "SELECT", "DENY"},
+		}},
+		permEntryResponse("dp.major_id = OBJECT_ID(@p1)"),
+	}, permPrincipalResponses()...)
+	sc, inst := newGConn(t, responses...)
+	form, _ := loadPageG(t, pageObjectPermissions(sc, permDatabase, gosmo.SecurableTable, "sales", "Orders"), inst)
+	principals, perms := matrixGrids(t, form)
+
+	selectGridRow(t, principals, 0, "appwriter")
+	cyclePermTo(t, perms, permRowIndex(t, perms, "SELECT"), "Grant")
+	if w := form.ApplyConfirm(); w != "" {
+		t.Errorf("a principal with no column entries: asks %q", w)
+	}
+	selectGridRow(t, principals, 0, "reporting")
+	cyclePermTo(t, perms, permRowIndex(t, perms, "SELECT"), "Grant")
+	if w := form.ApplyConfirm(); !strings.HasSuffix(w, "reporting: DENY SELECT on [Total].") || strings.Contains(w, "OrderID") {
+		t.Errorf("asks %q", w)
+	}
+}
+
+// TestColumnGrantOptionCascadesTheTableStatement: one column held WITH GRANT
+// OPTION makes the server refuse a DENY or REVOKE on the table without CASCADE
+// (Msg 4611), though the table's own entry never had the option. Both pages
+// send it, after asking.
+func TestColumnGrantOptionCascadesTheTableStatement(t *testing.T) {
+	colRead := fakeResponse{match: "dp.minor_id > 0", db: permDatabase, cols: 9, rows: [][]driver.Value{
+		{"appwriter", "SQL_USER", "dbo", "sales", "Orders", "U", "Total", "SELECT", "GRANT_WITH_GRANT_OPTION"},
+	}}
+	const named = "GRANT SELECT WITH GRANT OPTION on [Total]"
+	pages := map[string]func(t *testing.T) (*gFake, *propsheet.Form, propApply, *propsheet.GridRow){
+		"object": func(t *testing.T) (*gFake, *propsheet.Form, propApply, *propsheet.GridRow) {
+			sc, inst := newGConn(t, append([]fakeResponse{dbByNameResp(permDatabase, 5), colRead,
+				permEntryResponse("dp.major_id = OBJECT_ID(@p1)",
+					[]driver.Value{"appwriter", "SQL_USER", "dbo", "SELECT", "GRANT"})}, permPrincipalResponses()...)...)
+			form, apply := loadPageG(t, pageObjectPermissions(sc, permDatabase, gosmo.SecurableTable, "sales", "Orders"), inst)
+			principals, perms := matrixGrids(t, form)
+			selectGridRow(t, principals, 0, "appwriter")
+			return inst, form, apply, perms
+		},
+		"securables": func(t *testing.T) (*gFake, *propsheet.Form, propApply, *propsheet.GridRow) {
+			sc, inst := newGConn(t, append([]fakeResponse{colRead}, securableResponses()...)...)
+			d, _ := newFakeDialog(t)
+			principal := "appwriter"
+			form, apply := loadPageG(t, pageDatabasePrincipalSecurables(d, sc, secDatabase, &principal), inst)
+			secs, perms, _ := securableGrids(t, form)
+			selectGridRow(t, secs, 0, "[sales].[Orders]")
+			return inst, form, apply, perms
+		},
+	}
+	for page, load := range pages {
+		for state, want := range map[string]string{
+			"Deny":   "DENY SELECT ON [sales].[Orders] TO [appwriter] CASCADE",
+			"(none)": "REVOKE SELECT ON [sales].[Orders] FROM [appwriter] CASCADE",
+		} {
+			t.Run(page+" "+state, func(t *testing.T) {
+				inst, form, apply, perms := load(t)
+				cyclePermTo(t, perms, permRowIndex(t, perms, "SELECT"), state)
+				if w := form.ApplyConfirm(); !strings.Contains(w, named) || !strings.Contains(w, "CASCADE") {
+					t.Errorf("asks %q", w)
+				}
+				if err := apply(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				assertOneStatementIn(t, inst, permDatabase, want)
+			})
+		}
 	}
 }

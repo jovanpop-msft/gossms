@@ -88,6 +88,49 @@ func TestFormatDocumentXML(t *testing.T) {
 	}
 }
 
+func TestFormatXMLRespectsPreservedSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name, tag string
+		selection bool
+		preserve  bool
+	}{
+		{"inherited-selection", `<root xml:space="preserve">`, true, true},
+		{"whole-preserve", `<root xml:space="preserve">`, false, true},
+		{"preceding-attribute-value", `<root note="xml:space" xml:space="preserve">`, false, true},
+		{"decoded-attribute", `<root xml:space="pre&#115;erve">`, false, true},
+		{"default-selection", `<root>`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := tc.tag + "\n  <b><c/><d/></b>\n</root>"
+			a, qp := newFormatTestPanel(t, format.LangXML, src)
+			qp.markSaved()
+			if tc.selection {
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", 0))
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyHome, "", 0))
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModShift))
+				if got, ok := qp.editor.SelectedLinesText(); !ok || got != "  <b><c/><d/></b>" {
+					t.Fatalf("wrong selection: %q, %v", got, ok)
+				}
+			}
+			a.handleKey(tcell.NewEventKey(tcell.KeyRune, "F", tcell.ModAlt|tcell.ModShift))
+			got := qp.editor.Text()
+			if tc.preserve {
+				if got != src || qp.Dirty() {
+					t.Fatalf("format changed preserved content: %q; status=%s", got, a.statusText)
+				}
+			} else {
+				if !strings.Contains(got, "<b>\n") || !strings.HasPrefix(a.statusText, "Formatted as XML") {
+					t.Fatalf("ordinary selection did not format: %q; status=%s", got, a.statusText)
+				}
+				qp.editor.Undo()
+				if qp.editor.Text() != src {
+					t.Fatal("one undo did not restore the selection")
+				}
+			}
+		})
+	}
+}
+
 // Invalid JSON leaves the text and the panel's clean state alone and says
 // where it failed.
 func TestFormatDocumentParseErrorLeavesTextUntouched(t *testing.T) {
@@ -408,6 +451,25 @@ func selectLines(qp *QueryPanel, from, to int) {
 		e.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModShift))
 	}
 	e.HandleKey(tcell.NewEventKey(tcell.KeyEnd, "", tcell.ModShift))
+}
+
+// A script with a sqlcmd command is refused whole, naming the line; a
+// selection of the SQL beside the command still formats.
+func TestFormatDocumentSqlcmdScript(t *testing.T) {
+	const src = "select 1\n:r c:\\in\\select from.sql\nselect a from t"
+	a, qp := newFormatTestPanel(t, format.LangSQL, src)
+	a.formatActiveDocument()
+	if got := qp.editor.Text(); got != src {
+		t.Errorf("text changed:\n%s", got)
+	}
+	if want := "Format failed: SQL line 2 col 1: a sqlcmd command is not SQL"; a.statusText != want {
+		t.Errorf("status %q, want %q", a.statusText, want)
+	}
+	selectLines(qp, 2, 2)
+	a.formatActiveDocument()
+	if got, want := qp.editor.Text(), "select 1\n:r c:\\in\\select from.sql\nSELECT a\nFROM t"; got != want {
+		t.Errorf("selection: got\n%s\nwant\n%s\nstatus %q", got, want, a.statusText)
+	}
 }
 
 // A selection whose lines lie inside a string, comment or CDATA section that

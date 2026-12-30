@@ -10,15 +10,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
 )
 
-// maint restore (phase 8 D5): one backup set per call, restored as a
-// database or verified (RESTORE VERIFYONLY), admin as query run classes
-// RESTORE (D1). Log and differential chains are the caller's to sequence,
-// call by call with --norecovery: no PlanRestore here.
+// maint restore: one backup set per call, restored as a database or verified
+// (RESTORE VERIFYONLY), admin as query run classes RESTORE. Log and
+// differential chains are the caller's to sequence, call by call with
+// --norecovery: no PlanRestore here.
 
 // maint restore's own options; --from, --confirm, --checksum and
 // --close-connections are shared names.
@@ -344,23 +345,17 @@ func setNumberOf(n int) int {
 }
 
 func setNumbers(headers []*gosmo.BackupHeader) string {
-	n := make([]string, len(headers))
-	for i, h := range headers {
-		n[i] = strconv.Itoa(cmp.Or(h.Position, 1))
-	}
+	n := slicex.Map(headers, func(h *gosmo.BackupHeader) string { return strconv.Itoa(cmp.Or(h.Position, 1)) })
 	return "set " + strings.Join(n, ", ")
 }
 
 func targetsText(devices []gosmo.BackupTarget) string {
-	n := make([]string, len(devices))
-	for i, t := range devices {
-		n[i] = t.String()
-	}
+	n := slicex.Map(devices, func(t gosmo.BackupTarget) string { return t.String() })
 	return strings.Join(n, ", ")
 }
 
 // restoreOverChecks are the refusals for restoring over target, a database
-// that exists: --confirm (D3), the connection's own database, and one in
+// that exists: --confirm, the connection's own database, and one in
 // an availability group. A differential or log set (places false) restored
 // onto a database left RESTORING continues its chain and overwrites
 // nothing, so it needs no --confirm.
@@ -403,10 +398,7 @@ func explicitMoves(moves []gosmo.RelocateFile, files []*gosmo.BackupFile) ([]gos
 			j = slices.IndexFunc(files, func(f *gosmo.BackupFile) bool { return strings.EqualFold(f.LogicalName, m.LogicalName) })
 		}
 		if j < 0 {
-			names := make([]string, len(files))
-			for k, f := range files {
-				names[k] = f.LogicalName
-			}
+			names := slicex.Map(files, func(f *gosmo.BackupFile) string { return f.LogicalName })
 			return nil, output.NewError(output.CodeNotFound, fmt.Sprintf("the backup set has no file %q", m.LogicalName),
 				"Its files: "+strings.Join(names, ", ")+".")
 		}

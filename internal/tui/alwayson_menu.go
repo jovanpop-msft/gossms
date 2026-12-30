@@ -13,16 +13,20 @@ import (
 
 // alwayson_menu.go builds the Always On branch's context menus and runs their
 // operations: add/remove databases, suspend/resume data movement, add/remove
-// listener, remove replica, delete group, fail over.
+// listener, remove replica, fail over. Deleting a group is in ag_delete.go.
 //
 // # Where an operation runs is part of what it means
 //
 //   - Membership changes (ADD/REMOVE DATABASE, REMOVE REPLICA, ADD/REMOVE
-//     LISTENER, DROP) go to the primary, via agOnPrimary (opening a peer from a
+//     LISTENER) go to the primary, via agOnPrimary (opening a peer from a
 //     secondary).
-//   - Suspend and resume act on the copy of the instance they run on: from a
-//     secondary that replica, from the primary every secondary. They use the
-//     tree's own connection, and the confirmation says which.
+//   - Delete goes to the primary only if the primary still lists this instance,
+//     else it drops this instance's own entry; see ag_delete.go.
+//   - Suspend and resume act on the copy of the instance they run on, and each
+//     copy keeps its own suspension: suspending on the primary stops movement to
+//     every secondary, but resuming there does not resume a secondary that was
+//     suspended itself. They use the tree's own connection, the menu offers the
+//     one this copy's state calls for, and Resume names copies still suspended.
 //   - Failover runs on the replica being promoted, so it's on the replica leaf,
 //     through a connection to it.
 //
@@ -46,10 +50,25 @@ func alwaysOnRootMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQue
 	}
 }
 
-// agItem gates item on ALTER ANY AVAILABILITY GROUP, read against group ag
-// so a DENY ALTER on that group withholds it too (gate.AlterAnyAG).
-func agItem(item controls.MenuItem, sc *db.ServerConn, ag string) controls.MenuItem {
-	return gate.ItemOn(item, sc, "", "", ag, gate.AlterAnyAG)
+// agItem gates item on ALTER ANY AVAILABILITY GROUP, read against node's group
+// so a DENY ALTER on that group withholds it too (gate.AlterAnyAG). None is
+// offered on a distributed group.
+func agItem(item controls.MenuItem, sc *db.ServerConn, node *explorerNode) controls.MenuItem {
+	if node.data.AGDistributed {
+		return agNotDistributed(item, node)
+	}
+	return gate.ItemOn(item, sc, "", "", node.data.AGName, gate.AlterAnyAG)
+}
+
+// agNotDistributed withholds item under a distributed group, saying so: every
+// write and Properties go through the group's primary instance, and a
+// distributed group's primary is another group.
+func agNotDistributed(item controls.MenuItem, node *explorerNode) controls.MenuItem {
+	if node.data.AGDistributed {
+		item.Enabled = func() bool { return false }
+		item.Note = "distributed group"
+	}
+	return item
 }
 
 // agGroupsFolderMenuItems builds the context menu for the Availability Groups
@@ -70,17 +89,18 @@ func agGroupMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, r
 		{Label: "Show Dashboard", Action: func() { a.showAGDashboardFor(sc, ag) }},
 		{Divider: true},
 		agItem(controls.MenuItem{Label: "Add Database...",
-			Action: func() { a.showAGAddDatabaseDialog(sc, ag, node) }}, sc, ag),
+			Action: func() { a.showAGAddDatabaseDialog(sc, ag, node) }}, sc, node),
 		agItem(controls.MenuItem{Label: "Add Replica...",
-			Action: func() { a.showAGAddReplicaDialog(sc, ag, node) }}, sc, ag),
+			Action: func() { a.showAGAddReplicaDialog(sc, ag, node) }}, sc, node),
 		agItem(controls.MenuItem{Label: "Add Listener...",
-			Action: func() { a.showAGAddListenerDialog(sc, ag, node) }}, sc, ag),
+			Action: func() { a.showAGAddListenerDialog(sc, ag, node) }}, sc, node),
 		{Divider: true},
 		refresh,
 		agItem(controls.MenuItem{Label: "Delete Availability Group...",
-			Action: func() { a.deleteAvailabilityGroup(sc, node) }}, sc, ag),
+			Action: func() { a.deleteAvailabilityGroup(sc, node) }}, sc, node),
 		{Divider: true},
-		{Label: "Properties...", Action: func() { a.showAGPropertiesFor(sc, ag) }},
+		agNotDistributed(controls.MenuItem{Label: "Properties...",
+			Action: func() { a.showAGPropertiesFor(sc, ag) }}, node),
 	}
 }
 
@@ -89,7 +109,7 @@ func agGroupMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, r
 func agReplicasFolderMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refresh controls.MenuItem) []controls.MenuItem {
 	return folderMenu(newQuery, refresh,
 		agItem(controls.MenuItem{Label: "Add Replica...",
-			Action: func() { a.showAGAddReplicaDialog(sc, node.data.AGName, node) }}, sc, node.data.AGName),
+			Action: func() { a.showAGAddReplicaDialog(sc, node.data.AGName, node) }}, sc, node),
 	)
 }
 
@@ -98,14 +118,14 @@ func agReplicasFolderMenuItems(a *App, sc *db.ServerConn, node *explorerNode, ne
 func agDatabasesFolderMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refresh controls.MenuItem) []controls.MenuItem {
 	return folderMenu(newQuery, refresh,
 		agItem(controls.MenuItem{Label: "Add Database...",
-			Action: func() { a.showAGAddDatabaseDialog(sc, node.data.AGName, node) }}, sc, node.data.AGName),
+			Action: func() { a.showAGAddDatabaseDialog(sc, node.data.AGName, node) }}, sc, node),
 	)
 }
 
 // agDatabaseMenuItems builds one availability database's menu.
 //
-// Only one of Suspend/Resume is shown, since the node knows its state and the
-// other can only fail. Join/Unjoin follow AGLocalSecondary/AGLocalJoined; they
+// Only one of Suspend/Resume is shown, by the state of this instance's own copy:
+// the other would change nothing. Join/Unjoin follow AGLocalSecondary/AGLocalJoined; they
 // act on the local copy, so neither appears on the primary. An unjoined copy
 // has no movement to suspend either.
 func agDatabaseMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refresh controls.MenuItem) []controls.MenuItem {
@@ -143,7 +163,7 @@ func agDatabaseMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery
 	return append(items, agItem(controls.MenuItem{
 		Label:  "Remove Database from Group...",
 		Action: func() { a.removeAGDatabase(sc, node) },
-	}, sc, node.data.AGName))
+	}, sc, node))
 }
 
 // agReplicaMenuItems builds one replica's menu.
@@ -158,13 +178,13 @@ func agReplicaMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery,
 		newQuery,
 		{Divider: true},
 		agItem(controls.MenuItem{Label: "Fail Over to This Replica...", Enabled: secondary,
-			Action: func() { a.failoverToReplica(sc, node, false) }}, sc, node.data.AGName),
+			Action: func() { a.failoverToReplica(sc, node, false) }}, sc, node),
 		agItem(controls.MenuItem{Label: "Force Failover to This Replica...", Enabled: secondary,
-			Action: func() { a.failoverToReplica(sc, node, true) }}, sc, node.data.AGName),
+			Action: func() { a.failoverToReplica(sc, node, true) }}, sc, node),
 		{Divider: true},
 		refresh,
 		agItem(controls.MenuItem{Label: "Remove Replica from Group...", Enabled: secondary,
-			Action: func() { a.removeAGReplica(sc, node) }}, sc, node.data.AGName),
+			Action: func() { a.removeAGReplica(sc, node) }}, sc, node),
 	}
 }
 
@@ -173,7 +193,7 @@ func agReplicaMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery,
 func agListenersFolderMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refresh controls.MenuItem) []controls.MenuItem {
 	return folderMenu(newQuery, refresh,
 		agItem(controls.MenuItem{Label: "Add Listener...",
-			Action: func() { a.showAGAddListenerDialog(sc, node.data.AGName, node) }}, sc, node.data.AGName),
+			Action: func() { a.showAGAddListenerDialog(sc, node.data.AGName, node) }}, sc, node),
 	)
 }
 
@@ -182,7 +202,7 @@ func agListenerMenuItems(a *App, sc *db.ServerConn, node *explorerNode, _, refre
 	return []controls.MenuItem{
 		refresh,
 		agItem(controls.MenuItem{Label: "Remove Listener...",
-			Action: func() { a.removeAGListener(sc, node) }}, sc, node.data.AGName),
+			Action: func() { a.removeAGListener(sc, node) }}, sc, node),
 		{Divider: true},
 		{Label: "Properties...", Action: func() {
 			a.showAGListenerPropertiesFor(sc, node.data.AGName, node.data.Name)
@@ -201,6 +221,9 @@ type agOperation struct {
 	what string
 	// done is the status line on success.
 	done string
+	// doneText, when set, replaces done: called once the operation succeeded,
+	// for a status that depends on what it found.
+	doneText func() string
 	// refresh is the node reloaded on success, usually the folder above; nil
 	// skips it.
 	refresh *explorerNode
@@ -257,6 +280,9 @@ func (a *App) runAGOperation(sc *db.ServerConn, agName string, op agOperation) {
 				a.setStatus(fmt.Sprintf("Connected — run %s again", op.title))
 			})
 		default:
+			if op.doneText != nil {
+				op.done = op.doneText()
+			}
 			a.setStatus(op.done)
 			a.explorer.ReloadFolders(sc, sameNodeAs(op.refresh))
 		}
@@ -378,7 +404,7 @@ func (a *App) suspendAGDatabase(sc *db.ServerConn, node *explorerNode) {
 			a.confirmDialog().ShowConfirm("Suspend Data Movement",
 				fmt.Sprintf("Suspend data movement for %q?\n\n%s\n\n"+
 					"The primary keeps accepting writes while movement is suspended, and its log cannot be truncated — a long suspension fills the log drive.",
-					dbName, agSuspendScope(sc.Opts.Server, ag.IsLocalPrimary())),
+					dbName, agSuspendScope(agLocalName(ag), ag.IsLocalPrimary())),
 				func(confirmed bool) {
 					if !confirmed {
 						return
@@ -407,15 +433,54 @@ func agSuspendScope(server string, isPrimary bool) string {
 
 func (a *App) resumeAGDatabase(sc *db.ServerConn, node *explorerNode) {
 	dbName, agName := node.data.Name, node.data.AGName
+	// Written by onLocal, read by doneText after it has returned.
+	var here string
+	var still []string
 	a.runAGOperation(sc, agName, agOperation{
-		title:   "Resume Data Movement",
-		what:    fmt.Sprintf("resume data movement for %q", dbName),
-		done:    fmt.Sprintf("Data movement resumed for %q on %s", dbName, sc.Opts.Server),
-		refresh: node.listingParent(),
+		title:    "Resume Data Movement",
+		what:     fmt.Sprintf("resume data movement for %q", dbName),
+		doneText: func() string { return agResumeStatus(dbName, here, still) },
+		refresh:  node.listingParent(),
 		onLocal: func(ctx context.Context, ag *gosmo.AvailabilityGroup) error {
-			return ag.ResumeDatabase(ctx, dbName)
+			here = agLocalName(ag)
+			if err := ag.ResumeDatabase(ctx, dbName); err != nil {
+				return err
+			}
+			still = agSuspendedReplicas(ctx, sc, ag, dbName)
+			return nil
 		},
 	})
+}
+
+// agSuspendedReplicas names the replicas whose copy of dbName is suspended, as
+// the primary sees them, or as this instance does when the primary cannot be
+// reached. Best effort: the resume it follows has already succeeded.
+func agSuspendedReplicas(ctx context.Context, sc *db.ServerConn, local *gosmo.AvailabilityGroup, dbName string) []string {
+	ag, _, err := agOnPrimaryFollowed(ctx, sc, local.Name)
+	if err != nil {
+		ag = local
+	}
+	dbs, err := ag.Databases(ctx)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, d := range dbs {
+		if d.DatabaseName == dbName && d.IsSuspended {
+			names = append(names, d.ReplicaServerName)
+		}
+	}
+	return names
+}
+
+// agResumeStatus is Resume's status line. still are the replicas left suspended:
+// data does not move to them, whatever this instance's own copy says.
+func agResumeStatus(dbName, here string, still []string) string {
+	msg := fmt.Sprintf("Data movement resumed for %q on %s", dbName, here)
+	if len(still) == 0 {
+		return msg
+	}
+	return msg + fmt.Sprintf(", but still suspended on %s — resume it there", strings.Join(still, ", "))
 }
 
 // -- Replicas --------------------------------------------------------------
@@ -454,7 +519,7 @@ func (a *App) failoverToReplica(sc *db.ServerConn, node *explorerNode, force boo
 				a.alertDialog().ShowAlert("Failover", reason)
 				return
 			}
-			a.confirmFailover(sc, node.listingParent(), agName, replica, force)
+			a.confirmFailover(sc, agName, replica, force)
 		})
 	})
 }
@@ -478,7 +543,7 @@ func agFailoverRefusal(clusterType string, force bool) string {
 }
 
 // confirmFailover confirms and runs the failover via the promoted replica.
-func (a *App) confirmFailover(sc *db.ServerConn, refresh *explorerNode, agName, replica string, force bool) {
+func (a *App) confirmFailover(sc *db.ServerConn, agName, replica string, force bool) {
 	// Uninterruptible: an abandoned failover can leave the group RESOLVING with
 	// no primary.
 	title := "Fail Over"
@@ -500,7 +565,7 @@ func (a *App) confirmFailover(sc *db.ServerConn, refresh *explorerNode, agName, 
 				return
 			}
 			a.setStatus(fmt.Sprintf("Availability group %q failed over to %s", agName, replica))
-			a.explorer.ReloadFolders(sc, sameNodeAs(refresh))
+			a.reloadAfterFailover(sc, agName)
 		})
 	}
 
@@ -528,16 +593,12 @@ func (a *App) confirmFailover(sc *db.ServerConn, refresh *explorerNode, agName, 
 		})
 }
 
-// agFailover issues the failover from replica, opening a peer unless the tree
-// is there.
+// agFailover issues the failover from replica, through Peer, which is the tree's
+// own connection when that is where it is now.
 func agFailover(ctx context.Context, sc *db.ServerConn, agName, replica string, force bool) error {
-	target := sc
-	if !strings.EqualFold(sc.Server.Name(), replica) {
-		peer, err := sc.Peer(ctx, replica)
-		if err != nil {
-			return fmt.Errorf("connect to replica %s: %w", replica, err)
-		}
-		target = peer
+	target, err := agPeer(sc, ctx, replica)
+	if err != nil {
+		return fmt.Errorf("connect to replica %s: %w", replica, err)
 	}
 	ag, err := target.Server.AvailabilityGroupByName(ctx, agName)
 	if err != nil {
@@ -558,30 +619,4 @@ func (a *App) removeAGListener(sc *db.ServerConn, node *explorerNode) {
 		consequence: "Clients configured to reach the group through this name will no longer resolve it. Existing connections are not dropped.",
 		remove:      (*gosmo.AvailabilityGroup).RemoveListener,
 	})
-}
-
-// -- The group itself ------------------------------------------------------
-
-func (a *App) deleteAvailabilityGroup(sc *db.ServerConn, node *explorerNode) {
-	agName := node.data.AGName
-	a.confirmTypedDialog().ShowTypedConfirm("Delete Availability Group",
-		fmt.Sprintf("Delete availability group %q?\n\n"+
-			"The databases survive: the primary's copies stay online and read-write, and each secondary is left holding a copy that is in no role. "+
-			"Under an externally managed cluster the cluster resource is not removed by this and has to be cleaned up separately.",
-			agName),
-		agName,
-		func(confirmed bool) {
-			if !confirmed {
-				return
-			}
-			a.runAGOperation(sc, agName, agOperation{
-				title:   "Delete Availability Group",
-				what:    fmt.Sprintf("delete availability group %q", agName),
-				done:    fmt.Sprintf("Availability group %q deleted", agName),
-				refresh: node.listingParent(),
-				onPrimary: func(ctx context.Context, ag *gosmo.AvailabilityGroup) error {
-					return ag.Drop(ctx)
-				},
-			})
-		})
 }

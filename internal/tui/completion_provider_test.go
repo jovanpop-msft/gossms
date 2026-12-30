@@ -77,6 +77,8 @@ func newTestQueryPanelWithInventory(t testing.TB, database string, objects []gos
 	a.completion.directories = map[string]*completionDirectory{sysKey: dir}
 	// And an empty linked-server list: an unresolved qualifier asks it last.
 	a.completion.linked = map[string]*linkedDirectory{sysKey: {byName: map[string]*linkedServer{}}}
+	// And the schemas DROP SCHEMA asks for.
+	a.completion.security = map[string]*securityInventory{securityInventoryKey(sc, database, "schemas"): {}}
 	return qp
 }
 
@@ -576,6 +578,103 @@ func TestSQLCompletionFromFirst(t *testing.T) {
 	}
 }
 
+// What a nested query reads of the queries around it, and what each side of a
+// parenthesised join or a MERGE's WHEN clauses can name.
+func TestSQLCompletionNestedScopes(t *testing.T) {
+	const merge = "MERGE dbo.Customers t USING dbo.Orders s ON t.Id = s.CustomerId "
+	for _, tc := range []struct {
+		sql          string
+		want, absent []string
+	}{
+		// APPLY reads its left operand, a derived table the queries around
+		// its own; the alias is offered as well as its columns.
+		{"SELECT * FROM dbo.Customers outr CROSS APPLY (SELECT outr.| FROM dbo.Orders o) s", []string{"Name", "Email"}, []string{"Total"}},
+		{"SELECT * FROM dbo.Customers outr OUTER APPLY (SELECT ou| FROM dbo.Orders o) s", []string{"outr"}, nil},
+		{"SELECT * FROM dbo.Customers outr CROSS APPLY (SELECT ou|) s", []string{"outr"}, nil},
+		{"SELECT * FROM dbo.Customers outr CROSS APPLY (SELECT 1 a UNION ALL SELECT outr.| FROM dbo.Orders) s", []string{"Name"}, nil},
+		{"SELECT * FROM dbo.Customers outr CROSS APPLY (SELECT * FROM (SELECT outr.| FROM dbo.Orders o) i) s", []string{"Name"}, nil},
+		{"SELECT (SELECT z FROM (SELECT outr.| AS z FROM dbo.Orders) s) FROM dbo.Customers outr", []string{"Name"}, nil},
+		{"SELECT * FROM dbo.Customers outr WHERE EXISTS (SELECT 1 FROM dbo.Orders i WHERE ou|)", []string{"outr"}, nil},
+		{"SELECT * FROM dbo.Customers outr JOIN (SELECT ou| FROM dbo.Orders o) s ON 1 = 1", nil, []string{"outr"}},
+		{"SELECT * FROM dbo.Orders o CROSS APPLY (SELECT late.| FROM dbo.Orders) s JOIN dbo.Customers late ON 1 = 1", nil, []string{"Name"}},
+		{"SELECT * FROM dbo.Customers outr, dbo.Orders b CROSS APPLY (SELECT ou|) s", nil, []string{"outr"}},
+		{"SELECT * FROM dbo.Customers outr JOIN dbo.Orders b CROSS APPLY (SELECT ou|) s ON 1 = 1", nil, []string{"outr"}},
+		{"SELECT * FROM dbo.Customers outr JOIN (dbo.Orders b CROSS APPLY (SELECT ou|) s) ON 1 = 1", nil, []string{"outr"}},
+		{"SELECT * FROM dbo.Customers outr JOIN dbo.Orders b ON 1 = 1 CROSS APPLY (SELECT ou|) s", []string{"outr"}, nil},
+		{"SELECT * FROM dbo.Customers outr CROSS JOIN dbo.Orders b CROSS APPLY (SELECT ou|) s", []string{"outr"}, nil},
+		{"SELECT * FROM dbo.Orders a CROSS APPLY (SELECT 1 q) outr CROSS APPLY (SELECT outr.|) s", []string{"q"}, nil},
+		{"SELECT * FROM (dbo.Customers outr JOIN dbo.Orders b ON 1 = 1) CROSS APPLY (SELECT ou|) s", []string{"outr"}, nil},
+		{"WITH c AS (SELECT ou| FROM dbo.Orders o) SELECT * FROM dbo.Customers outr", nil, []string{"outr"}},
+
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o ON c.|)", []string{"Name"}, []string{"Total"}},
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o ON c.|", []string{"Name"}, []string{"Total"}},
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o ON c.| WHERE c.Id = 1", []string{"Name"}, []string{"Total"}},
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o ON |)", []string{"Name", "Total", "c", "o"}, nil},
+		{"SELECT * FROM (dbo.Customers c JOIN |)", []string{"dbo.Orders"}, []string{"Name"}},
+		{"SELECT * FROM (dbo.Cu|)", []string{"dbo.Customers"}, nil},
+		{"SELECT * FROM (S|)", []string{"SELECT", "sales"}, nil},
+		{"SELECT * FROM dbo.Orders o JOIN (se|", []string{"SELECT"}, nil},
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o |", []string{"ON"}, []string{"dbo.Orders"}},
+		{"SELECT * FROM ((dbo.Customers c JOIN dbo.Orders o ON 1 = 1) JOIN dbo.Orders x |", []string{"ON"}, []string{"dbo.Orders"}},
+		{"SELECT * FROM ((SELECT Id AS a FROM dbo.Orders) a JOIN dbo.Customers c ON a.|)", []string{"a"}, []string{"Name"}},
+		{"SELECT * FROM ((SELECT Id AS a FROM dbo.Orders) a JOIN dbo.Customers c ON c.|)", []string{"Name"}, nil},
+		{"SELECT c.| FROM (dbo.Customers c JOIN dbo.Orders o ON 1 = 1) JOIN dbo.Orders x ON 1 = 1", []string{"Name"}, []string{"Total"}},
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o ON 1 = 1) WHERE o.|", []string{"Total"}, []string{"Name"}},
+		{"SELECT * FROM (dbo.Customers c JOIN dbo.Orders o ON EXISTS (SELECT c.|))", []string{"Name"}, nil},
+
+		{merge + "WHEN NOT MATCHED THEN INSERT (|", []string{"Name", "Email"}, []string{"Total", "CustomerId", "s"}},
+		{merge + "WHEN NOT MATCHED THEN INSERT (|) VALUES (s.Id)", []string{"Name"}, []string{"Total"}},
+		{merge + "WHEN NOT MATCHED THEN INSERT (Id) VALUES (|", []string{"Total", "s"}, []string{"Name", "t"}},
+		{merge + "WHEN NOT MATCHED THEN INSERT (Id) VALUES ((SELECT t|))", nil, []string{"t"}},
+		{merge + "WHEN NOT MATCHED BY TARGET AND |", []string{"Total", "s"}, []string{"Name", "t"}},
+		{merge + "WHEN NOT MATCHED BY SOURCE AND |", []string{"Name", "t"}, []string{"Total", "s"}},
+		{merge + "WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN MATCHED AND |", []string{"Name", "Total", "t", "s"}, nil},
+		{merge + "WHEN NOT MATCHED THEN INSERT (Id) VALUES (1) OUTPUT s.|", []string{"Total"}, []string{"Name"}},
+		{merge + "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET Name = 'x' OUTPUT s.|", []string{"Total"}, []string{"Name"}},
+	} {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		lines, row, col := linesAndCursor(t, tc.sql)
+		items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		for _, w := range tc.want {
+			if !containsLabel(items, w) {
+				t.Errorf("%s:\n missing %q in %d items %.300q", tc.sql, w, len(items), labels(items))
+			}
+		}
+		for _, w := range tc.absent {
+			if containsLabel(items, w) {
+				t.Errorf("%s:\n offers %q", tc.sql, w)
+			}
+		}
+	}
+}
+
+// WITHIN GROUP's GROUP is part of its item: read as the clause it ended the
+// select list, losing the item's alias and every column after it.
+func TestSQLCompletionWithinGroupInSelectList(t *testing.T) {
+	const agg = "STRING_AGG(Name, ',') WITHIN GROUP (ORDER BY Name)"
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{"SELECT d.| FROM (SELECT " + agg + " AS agg, Id FROM dbo.Customers) d", []string{"Id", "agg"}},
+		{"SELECT d.| FROM (SELECT Id, " + agg + " agg, Email FROM dbo.Customers) d", []string{"Email", "Id", "agg"}},
+		{"SELECT d.| FROM (SELECT " + agg + ", Id FROM dbo.Customers) d", []string{"Id"}},
+		{"SELECT d.| FROM (SELECT Id, PERCENTILE_CONT(0.5) within group (ORDER BY Id) OVER (PARTITION BY Name) AS med, Name FROM dbo.Customers) d", []string{"Id", "Name", "med"}},
+		{"WITH c AS (SELECT " + agg + " AS agg, Id FROM dbo.Customers GROUP BY Id) SELECT c.| FROM c", []string{"Id", "agg"}},
+		// Still the clause.
+		{"SELECT d.| FROM (SELECT COUNT(*) within GROUP BY Id) d", []string{"within"}},
+	} {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		lines, row, col := linesAndCursor(t, tc.sql)
+		items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		got := labels(items)
+		slices.Sort(got)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s:\n got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+}
+
 func TestSQLCompletionAliasDotResolvesWhenFromTypedAfterCursor(t *testing.T) {
 	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
 	lines, row, col := linesAndCursor(t, "SELECT c.|\nFROM dbo.Customers c")
@@ -702,12 +801,71 @@ func TestSQLCompletionOpenBracketNameWithSpace(t *testing.T) {
 		t.Fatalf("items %v missing dbo.Order Details", labels(items))
 	}
 	for _, it := range items {
-		if it.Label == "dbo.Order Details" && it.Text != "dbo.[Order Details]" {
-			t.Errorf("Text = %q, want %q (needs re-quoting)", it.Text, "dbo.[Order Details]")
+		if it.Label == "dbo.Order Details" && it.Text != "[dbo].[Order Details]" {
+			t.Errorf("Text = %q, want %q (needs re-quoting)", it.Text, "[dbo].[Order Details]")
 		}
 	}
 	if want := col - len("[Order De"); from != want {
 		t.Errorf("replaceFrom = %d, want %d", from, want)
+	}
+}
+
+// A typed '[' is kept: the committed name is bracketed even when it needs no
+// quoting. Without one, only a name that needs brackets gets them.
+func TestSQLCompletionKeepsTypedBracket(t *testing.T) {
+	objects := append(testCustomersOrders(), gosmo.CatalogObject{
+		ObjectID: 900, Schema: "dbo", Name: "Order Details", Type: gosmo.CatalogTable,
+	})
+	for _, tt := range []struct{ sql, want string }{
+		{"SELECT * FROM [Cust|", "SELECT * FROM [dbo].[Customers]|"},
+		{"SELECT * FROM [Cust|]", "SELECT * FROM [dbo].[Customers]|"},
+		{"SELECT * FROM [Customers|]", "SELECT * FROM [dbo].[Customers]|"},
+		{"SELECT * FROM dbo.[Cust|", "SELECT * FROM dbo.[Customers]|"},
+		{"SELECT * FROM dbo.[Customers|] c", "SELECT * FROM dbo.[Customers]| c"},
+		{"SELECT * FROM [dbo].Cust|", "SELECT * FROM [dbo].Customers|"},
+		{"SELECT * FROM [sal|", "SELECT * FROM [sales].Region|"}, // the schema's popup reopens, and Enter takes its object
+		{"SELECT [Na|] FROM dbo.Customers", "SELECT [Name]| FROM dbo.Customers"},
+		{"SELECT c.[Na|] FROM dbo.Customers c", "SELECT c.[Name]| FROM dbo.Customers c"},
+		{"SELECT [Scalar|", "SELECT [dbo].[ScalarValue](|)"},
+		{"CREATE TABLE #tmp (a int); SELECT * FROM [#t|", "CREATE TABLE #tmp (a int); SELECT * FROM [#tmp]|"},
+		{"DECLARE @tv TABLE (a int); SELECT * FROM [@t|", "DECLARE @tv TABLE (a int); SELECT * FROM @tv|"},
+		{"SELECT * FROM Cust|", "SELECT * FROM dbo.Customers|"},
+		{"SELECT * FROM dbo.Order|", "SELECT * FROM dbo.[Order Details]|"},
+	} {
+		t.Run(tt.sql, func(t *testing.T) {
+			qp := newTestQueryPanelWithInventory(t, "testdb", objects)
+			qp.currentInventory().setScalarFunctions([]*gosmo.UserDefinedFunction{{Schema: "dbo", Name: "ScalarValue", FuncType: "FN"}})
+			_, row, col := linesAndCursor(t, tt.sql)
+			qp.editor.SetText(strings.Replace(tt.sql, "|", "", 1))
+			qp.editor.SelectRange(row, col, row, col)
+			qp.editor.ClearSelection()
+			qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, " ", tcell.ModCtrl))
+			if qp.editor.OverlayActive() {
+				qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+			}
+			_, wantRow, wantCol := linesAndCursor(t, tt.want)
+			gotRow, gotCol := qp.editor.CursorPos()
+			if got := qp.editor.Text(); got != strings.Replace(tt.want, "|", "", 1) || gotRow != wantRow || gotCol != wantCol {
+				t.Fatalf("completion = %q at %d:%d, want %q", got, gotRow, gotCol, tt.want)
+			}
+		})
+	}
+}
+
+// Typed key by key (no Ctrl+Space), Enter before an existing ']' commits rather
+// than splitting the name with a newline.
+func TestSQLCompletionEnterInsideClosedBracketCommits(t *testing.T) {
+	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+	qp.editor.SetText("SELECT * FROM dbo.[]")
+	col := len("SELECT * FROM dbo.[")
+	qp.editor.SelectRange(0, col, 0, col)
+	qp.editor.ClearSelection()
+	for _, r := range "Customers" {
+		qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+	}
+	qp.editor.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	if got, want := qp.editor.Text(), "SELECT * FROM dbo.[Customers]"; got != want {
+		t.Fatalf("Text() = %q, want %q", got, want)
 	}
 }
 
@@ -869,7 +1027,7 @@ func TestSQLCompletionSysSchemaAliasColumnsResolve(t *testing.T) {
 	}
 }
 
-// TestSQLCompletionInformationSchemaViews pins I1: SystemCatalog carries
+// TestSQLCompletionInformationSchemaViews: SystemCatalog carries
 // INFORMATION_SCHEMA's views beside sys's, so the schema completes, its views
 // complete after it (whatever its case), and a view's columns resolve.
 func TestSQLCompletionInformationSchemaViews(t *testing.T) {
@@ -1064,9 +1222,9 @@ func TestSQLCompletionLoadingShowsPlaceholder(t *testing.T) {
 	lines, row, col := linesAndCursor(t, "SELECT * FROM |")
 
 	items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
-	if got, want := labels(items), []string{"AI_GENERATE_CHUNKS", "GENERATE_SERIES", "OPENJSON", "OPENROWSET", "REGEXP_MATCHES", "REGEXP_SPLIT_TO_TABLE", "STRING_SPLIT", "VECTOR_SEARCH", loadingCompletionItem.Label}; !slices.Equal(got, want) ||
+	if got, want := labels(items), []string{"AI_GENERATE_CHUNKS", "GENERATE_SERIES", "OPENJSON", "OPENROWSET", "REGEXP_MATCHES", "REGEXP_SPLIT_TO_TABLE", "STRING_SPLIT", "VALUES", "VECTOR_SEARCH", loadingCompletionItem.Label}; !slices.Equal(got, want) ||
 		!items[len(items)-1].Placeholder {
-		t.Fatalf("items = %+v, want built-in TVFs followed by the loading placeholder", items)
+		t.Fatalf("items = %+v, want built-in TVFs with VALUES among them, then the loading placeholder", items)
 	}
 }
 
@@ -1074,7 +1232,7 @@ func TestSQLCompletionLoadingShowsPlaceholder(t *testing.T) {
 // Tokenizer / context-resolution unit tests
 // ---------------------------------------------------------------------------
 
-// A column whose name is a reserved keyword commits bracketed (T17). A bare
+// A column whose name is a reserved keyword commits bracketed. A bare
 // User is the USER function: the query runs and every row reads 'dbo'.
 // Desc and Plan were missing from the old partial keyword list too.
 func TestSQLCompletionBracketsReservedColumnNames(t *testing.T) {
@@ -1294,6 +1452,39 @@ func TestSQLCompletionChainedCTEColumns(t *testing.T) {
 	}
 }
 
+// A CTE stays visible in the INSERT, UPDATE, DELETE or MERGE it leads, and
+// hides a table of the same name there.
+func TestSQLCompletionCTEBeforeDML(t *testing.T) {
+	const cte = "WITH c AS (SELECT Id AS x, Name AS y FROM dbo.Customers)\n"
+	for _, sql := range []string{
+		cte + "INSERT INTO dbo.Orders SELECT c.| FROM c",
+		cte + "INSERT dbo.Orders (Id)\nSELECT c.|\nFROM c\nSELECT 1",
+		cte + "UPDATE o SET Id = c.| FROM dbo.Orders o JOIN c ON 1 = 1",
+		cte + "DELETE o FROM dbo.Orders o JOIN c ON c.|",
+		cte + "MERGE dbo.Orders o USING c ON c.|",
+		"WITH Orders AS (SELECT Id AS x, Name AS y FROM dbo.Customers) INSERT INTO dbo.Customers SELECT Orders.| FROM Orders",
+	} {
+		qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+		lines, row, col := linesAndCursor(t, sql)
+		items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+		if got, want := labels(items), []string{"x", "y"}; !slices.Equal(got, want) {
+			t.Errorf("%q: items = %v, want %v", sql, got, want)
+		}
+	}
+
+	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
+	lines, row, col := linesAndCursor(t, cte+"INSERT INTO dbo.Orders SELECT x FROM |")
+	items, _ := qp.sqlCompletionCandidates(completionReq(lines, row, col))
+	if !containsLabel(items, "c") {
+		t.Errorf("FROM after an INSERT's CTE: items %v missing the CTE", labels(items))
+	}
+	// The statement after it does not see the CTE.
+	lines, row, col = linesAndCursor(t, cte+"INSERT INTO dbo.Orders SELECT x FROM c\nSELECT c.| FROM c")
+	if items, _ = qp.sqlCompletionCandidates(completionReq(lines, row, col)); containsLabel(items, "x") {
+		t.Errorf("items %v: the CTE leaked into the next statement", labels(items))
+	}
+}
+
 func TestSQLCompletionDerivedTableQualifierResolvesColumns(t *testing.T) {
 	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
 	lines, row, col := linesAndCursor(t,
@@ -1422,7 +1613,7 @@ func TestSQLCompletionTempTableMemberLookup(t *testing.T) {
 }
 
 // A temp table outlives GO, so a declaration in an earlier batch still
-// answers (N1a) — and #Orders never resolves to the catalog table that shares
+// answers — and #Orders never resolves to the catalog table that shares
 // its name without the sigil.
 func TestSQLCompletionTempTableCarriedAcrossGo(t *testing.T) {
 	qp := newTestQueryPanelWithInventory(t, "testdb", testCustomersOrders())
@@ -1683,7 +1874,7 @@ func newCompletionInventory(cat *gosmo.Catalog) *completionInventory {
 }
 
 // BenchmarkCompletion20kNoSemicolon is one keystroke of the popup on a
-// 20 k-line script that ends no statement with ';', cursor on line 2 (B11):
+// 20 k-line script that ends no statement with ';', cursor on line 2:
 // 200–250 ms and 53 MB when the forward scan ran to the end of the script.
 func BenchmarkCompletion20kNoSemicolon(b *testing.B) {
 	qp := newTestQueryPanelWithInventory(b, "TestDB", testCustomersOrders())
@@ -1703,7 +1894,7 @@ func BenchmarkCompletion20kNoSemicolon(b *testing.B) {
 }
 
 // BenchmarkCompletionLowercaseLongStatement is one keystroke at the end of a
-// ~2000-token lower-case SELECT (O1): the DML-ender scan over every token
+// ~2000-token lower-case SELECT: the DML-ender scan over every token
 // before the cursor used to upper-case each one, one allocation per token.
 func BenchmarkCompletionLowercaseLongStatement(b *testing.B) {
 	qp := newTestQueryPanelWithInventory(b, "TestDB", testCustomersOrders())

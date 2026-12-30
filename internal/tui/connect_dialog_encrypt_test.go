@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"github.com/radix29/tuikit/dialogs"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +9,7 @@ import (
 	"github.com/microsoft/go-mssqldb/msdsn"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/tuikittest"
 )
 
 func TestConnectCertificateValidationReachesTheDriver(t *testing.T) {
@@ -40,13 +40,13 @@ func TestConnectCertificateValidationReachesTheDriver(t *testing.T) {
 		check(t, NewConnectDialog(newTestApp()), false)
 	})
 	t.Run("explicit opt-in and reset", func(t *testing.T) {
-		d := NewConnectDialog(newTestApp())
+		d := withScreen(NewConnectDialog(newTestApp()), tuikittest.NewScreen(80, 30))
 		d.Show()
-		d.setFocus(dialogs.IndexOfFocusable(d.focusable, d.cbTrust))
+		d.focusWidget(d.cbTrust)
 		d.HandleKey(tcell.NewEventKey(tcell.KeyRune, " ", tcell.ModNone))
 		check(t, d, true)
-		d.btnFocus = connectBtnNew
-		d.doButton()
+		d.ButtonGroup().SetFocusedID(connectBtnNew)
+		d.ButtonGroup().RunFocused()
 		check(t, d, false)
 	})
 	for _, trust := range []bool{false, true} {
@@ -80,6 +80,22 @@ func TestSetEncryptModeFallsBackWithoutRecursing(t *testing.T) {
 	d.setEncryptMode("")
 	if got := d.currentOptions().Encrypt; got != config.EncryptMandatory {
 		t.Errorf(`"" selected %q, want %q`, got, config.EncryptMandatory)
+	}
+}
+
+func TestConnectEncryptBindingUsesOfferedIdentityAndRefreshesPreview(t *testing.T) {
+	d := withScreen(NewConnectDialog(newTestApp()), tuikittest.NewScreen(120, 40))
+	d.Show()
+	d.fServer.SetValue("sql.example.com")
+	d.encryptChoice.SetValues([]config.EncryptMode{config.EncryptStrict, config.EncryptMandatory})
+	d.focusWidget(d.ddEncrypt)
+	d.HandleKey(key(tcell.KeyF4))
+	d.HandleKey(key(tcell.KeyDown))
+	if !d.ddEncrypt.OverlayActive() || d.currentOptions().Encrypt != config.EncryptMandatory {
+		t.Fatal("Encrypt resolved the offered index through a different mode list")
+	}
+	if preview := d.fConnStrPreview.Text(); !strings.Contains(preview, "encrypt=mandatory") {
+		t.Fatalf("Encrypt browsing did not update the actual preview: %q", preview)
 	}
 }
 

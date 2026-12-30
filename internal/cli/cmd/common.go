@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/connect"
 	"github.com/radix29/gossms/internal/cli/output"
@@ -113,7 +114,8 @@ func currentDatabase(ctx context.Context, srv *gosmo.Server, res *output.Result)
 	return dbase, nil
 }
 
-// readError maps a gosmo read's failure to the envelope's code: NOT_FOUND for
+// readError maps a gosmo read's failure to the envelope's code: USAGE_ERROR
+// for a request gosmo refuses before sending (ErrInvalidRequest), NOT_FOUND for
 // gosmo's ErrNotFound, PERMISSION_DENIED when the server says the login lacks
 // a permission or gosmo that a definition is hidden from it, UNSUPPORTED for a request gosmo or the server's version has
 // no form for, SQL_ERROR for any other server error, CONNECTION_FAILED for a
@@ -124,6 +126,10 @@ func readError(err error) *output.Error {
 	}
 	msg := err.Error()
 	switch {
+	case errors.Is(err, gosmo.ErrInvalidRequest):
+		// gosmo refused the request before sending it: a value the command
+		// should have caught.
+		return usageError(msg, "")
 	case errors.Is(err, gosmo.ErrNotFound):
 		return output.NewError(output.CodeNotFound, msg, "")
 	case errors.Is(err, gosmo.ErrDefinitionHidden):
@@ -181,7 +187,7 @@ func writableFile(inv *spec.Invocation, opt string) (string, error) {
 const maxSuggestions = 5
 
 // resolveObject finds the object n names in dbase. A two-part name is looked
-// up as given; a one-part name across every schema (D2): one match is that
+// up as given; a one-part name across every schema: one match is that
 // object, several are a usage error listing them. Nothing found is NOT_FOUND
 // with the objects whose names contain n's as the hint — which also catches a
 // case-only miss in a case-sensitive database.
@@ -206,10 +212,7 @@ func resolveObject(ctx context.Context, dbase *gosmo.Database, n ObjectName) (*g
 	case 1:
 		return found[0], nil
 	}
-	names := make([]string, len(found))
-	for i, o := range found {
-		names[i] = gosmo.QualifiedName(o.Schema, o.Name)
-	}
+	names := slicex.Map(found, func(o *gosmo.ObjectInfo) string { return gosmo.QualifiedName(o.Schema, o.Name) })
 	return nil, usageError(fmt.Sprintf("%s is in %d schemas: %s", gosmo.QuoteName(n.Name), len(found), strings.Join(names, ", ")),
 		"Name the schema: schema.name.")
 }

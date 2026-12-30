@@ -23,9 +23,17 @@ import (
 //     boundary. An INSERT ... VALUES has no such SELECT to suppress, so a
 //     separate SELECT stacked right after it with no ';' is (rarely) missed
 //     (known limitation)
+//   - an INSERT, UPDATE, DELETE or MERGE right after a CTE list is the WITH's
+//     main statement, and an INSERT there still takes its own source query
 //   - a FROM-first query's trailing SELECT continues its table sources
 //   - an INSERT, UPDATE or DELETE right after THEN is a MERGE action, and a
 //     MERGE after INNER/OUTER/LEFT/RIGHT/FULL is a join hint
+//   - a DELETE or UPDATE after a foreign key's ON is its action ("REFERENCES
+//     t (a) ON DELETE CASCADE"), and a WITH before CHECK or NOCHECK is ALTER
+//     TABLE's, one before ROLLBACK ALTER DATABASE's, one before DEFAULT_SCHEMA,
+//     or in a CREATE or ALTER before LOGIN and the like, a user's options, one
+//     before SCHEMABINDING and its kin a module's, and one in a CREATE or
+//     UPDATE STATISTICS its options ("WITH FULLSCAN")
 //   - a WITH directly followed by '(' is a table hint ("t WITH (NOLOCK)") or a
 //     rowset function's column list ("OPENJSON(@j) WITH (a int)"), never a CTE,
 //     which names itself first; a WITH that is the last token is undecided and
@@ -66,11 +74,45 @@ type dmlSplitter struct {
 	// makes it a hint or a WITH column list, anything else a CTE clause.
 	with        Token
 	withPending bool
+
+	// optionsWith is set in a CREATE or UPDATE STATISTICS, a BACKUP or RESTORE
+	// DATABASE or LOG, a CREATE or ALTER FULLTEXT, and in a module's header (CREATE or ALTER PROC,
+	// FUNCTION, VIEW, TRIGGER) up to its AS or its WITH: a WITH there followed
+	// by an option word (withOptionWords) takes options (FULLSCAN,
+	// SCHEMABINDING, EXECUTE AS, REPLACE), not a CTE.
+	optionsWith bool
+
+	// moduleHeader is set when optionsWith is a module header's: the AS after
+	// its options begins the body ("WITH SCHEMABINDING AS (SELECT ...)").
+	moduleHeader bool
+
+	// optionCTE is set after a WITH and an option word outside a module's
+	// header, until the token that settles them: an AS, straight after the
+	// word or after its one group, makes the word a CTE's name ("WITH NAME
+	// (a) AS (...)"), as no option there is followed by one.
+	optionCTE bool
+
+	// restore is set from RESTORE's second word to its own FROM, which names
+	// the backup (FROM DISK, FROM DATABASE_SNAPSHOT) and starts no query.
+	restore bool
+
+	// references is set from a top-level REFERENCES to the next statement: an
+	// ON there comes before an action. A SET that is no action's own ends it
+	// ("SET NOCOUNT ON" and a DELETE below).
+	references bool
+
+	// cteList is set from a CTE clause's WITH to its main statement; cteBody
+	// while the last top-level group was an "AS ( ... )", the only thing that
+	// main statement can follow. EXEC ... WITH RESULT SETS ((...)) and ALTER
+	// TABLE ... WITH CHECK ADD ... CHECK (...) look like a CTE clause up to
+	// there, and a DML verb after them is a statement of its own.
+	cteList, cteBody bool
 }
 
 // feed advances the splitter past t and reports the token that begins a new
 // statement, if any. Usually t itself, but a WITH is reported one token late,
-// when the next token shows what it is. A token that would start a statement
+// when the next token shows what it is, or at the AS when that token is an
+// option word naming a CTE (optionCTE). A token that would start a statement
 // right after such a WITH (no valid script has one) continues the WITH's.
 func (s *dmlSplitter) feed(t Token) (Token, bool) {
 	if s.securityPending {
@@ -78,7 +120,7 @@ func (s *dmlSplitter) feed(t Token) (Token, bool) {
 		if !t.Quoted && slices.Contains(securityPermissionStarts, strings.ToUpper(t.Text)) {
 			leader := s.securityWord
 			s.security, s.securityTail = true, false
-			s.securityOn = false
+			s.securityOn, s.references = false, false
 			s.started, s.fromSeen, s.querySource = true, false, false
 			s.pendingMainSelect, s.pendingFromSelect = false, false
 			s.prevKeyword, s.prevPrevKw = strings.ToUpper(leader.Text), ""
@@ -92,29 +134,91 @@ func (s *dmlSplitter) feed(t Token) (Token, bool) {
 			s.advance(t)
 			return Token{}, false
 		}
-		if t.Kind != TokenParenOpen {
-			// advance may overwrite s.with — t can be another WITH — and
-			// may set a WITH pending; t continues this statement either way.
-			with := s.with
-			s.pendingMainSelect = true
-			s.pendingFromSelect = false
-			s.started = true
-			s.fromSeen, s.querySource = false, true
-			s.security = false
+		userOption := isWord(t, "DEFAULT_SCHEMA", "DEFAULT_DATABASE", "DEFAULT_LANGUAGE", "CHECK_POLICY", "CHECK_EXPIRATION") ||
+			(s.prevPrevKw == "CREATE" || s.prevPrevKw == "ALTER") && isWord(t, "LOGIN", "NAME", "PASSWORD", "SID", "CREDENTIAL")
+		if s.optionsWith && isWord(t, withOptionWords...) {
+			s.optionCTE = !s.moduleHeader && !isWord(t, "EXECUTE", "EXEC")
+			s.optionsWith, s.restore = false, false // a RESTORE's FROM comes before its WITH
 			s.advance(t)
-			s.withPending = false
-			return with, true
+			return Token{}, false
+		}
+		s.optionsWith, s.restore = false, false
+		if t.Kind != TokenParenOpen && !isWord(t, "CHECK", "NOCHECK", "ROLLBACK") && !userOption {
+			return s.beginCTE(t), true
 		}
 	}
+	if s.optionCTE && s.depth == 0 {
+		switch {
+		case isWord(t, "AS"):
+			s.optionCTE = false
+			return s.beginCTE(t), true
+		case t.Kind != TokenParenOpen || s.prevToken.Kind == TokenParenClose:
+			s.optionCTE = false
+		}
+	}
+	after := s.prevToken
 	if s.advance(t) {
+		s.optionsWith, s.restore = false, false
 		return t, true
 	}
+	switch {
+	case !s.security && isWord(after, "RESTORE") && s.depth == 0 &&
+		isWord(t, "DATABASE", "LOG", "HEADERONLY", "FILELISTONLY", "LABELONLY", "VERIFYONLY", "REWINDONLY", "MASTER", "SERVICE"):
+		s.optionsWith, s.moduleHeader, s.restore = true, false, true // not a column named Restore
+	case !s.security && (isWord(t, "STATISTICS") && isWord(after, "CREATE", "UPDATE") ||
+		isWord(t, "PROC", "PROCEDURE", "FUNCTION", "VIEW", "TRIGGER") && isWord(after, "CREATE", "ALTER") ||
+		isWord(t, "FULLTEXT") && isWord(after, "CREATE", "ALTER") ||
+		isWord(t, "DATABASE", "LOG") && isWord(after, "BACKUP")):
+		s.optionsWith = true // not GRANT CREATE VIEW's or BACKUP DATABASE's
+		s.moduleHeader = !isWord(t, "STATISTICS", "FULLTEXT", "DATABASE", "LOG")
+	case s.depth == 0 && (isWord(t, "CREATE", "ALTER", "DROP") ||
+		isWord(t, "AS") && !strings.HasPrefix(after.Text, "@") && !isWord(after, "EXECUTE", "EXEC")):
+		s.optionsWith, s.restore = false, false // the next statement, or the module's body (not a parameter's AS or EXECUTE AS)
+	}
 	return Token{}, false
+}
+
+// beginCTE starts a CTE clause at the last WITH and advances past t, the token
+// that showed it is one, returning the WITH. advance may overwrite s.with (t
+// can be another WITH) and may set a WITH pending; t continues this statement
+// either way.
+func (s *dmlSplitter) beginCTE(t Token) Token {
+	with := s.with
+	s.pendingMainSelect = true
+	s.pendingFromSelect = false
+	s.cteList, s.cteBody = true, false
+	s.started, s.references = true, false
+	s.fromSeen, s.querySource = false, true
+	s.security = false
+	s.advance(t)
+	s.withPending = false
+	return with
 }
 
 // joinHintPrefixes are the keywords a MERGE join hint follows ("INNER MERGE
 // JOIN", "LEFT OUTER MERGE JOIN", "FULL MERGE JOIN").
 var joinHintPrefixes = map[string]bool{"INNER": true, "OUTER": true, "LEFT": true, "RIGHT": true, "FULL": true}
+
+// withOptionWords start an option after a WITH dmlSplitter.optionsWith
+// covers. Only they do: the splitter sees no ';', so a CTE after one of those
+// statements must still read as a CTE. One named like an option is told by its
+// AS (dmlSplitter.optionCTE).
+var withOptionWords = []string{
+	"FULLSCAN", "SAMPLE", "RESAMPLE", "NORECOMPUTE", "INCREMENTAL", "MAXDOP", "PERSIST_SAMPLE_PERCENT",
+	"AUTO_DROP", "STATS_STREAM", "ROWCOUNT", "PAGECOUNT", "ALL", "COLUMNS", "INDEX",
+	"ENCRYPTION", "RECOMPILE", "EXECUTE", "EXEC", "SCHEMABINDING", "VIEW_METADATA", "NATIVE_COMPILATION",
+	"INLINE", "RETURNS", "CALLED",
+	// Full-text catalogs and indexes.
+	"CHANGE_TRACKING", "STOPLIST", "SEARCH", "NO", "ACCENT_SENSITIVITY",
+	// BACKUP and RESTORE.
+	"REPLACE", "RECOVERY", "NORECOVERY", "STANDBY", "MOVE", "FILE", "STATS", "CHECKSUM", "NO_CHECKSUM",
+	"CONTINUE_AFTER_ERROR", "STOP_ON_ERROR", "PARTIAL", "RESTRICTED_USER", "KEEP_REPLICATION", "KEEP_CDC",
+	"ENABLE_BROKER", "NEW_BROKER", "ERROR_BROKER_CONVERSATIONS", "STOPAT", "STOPATMARK", "STOPBEFOREMARK",
+	"FILESTREAM", "CREDENTIAL", "BLOCKSIZE", "BUFFERCOUNT", "MAXTRANSFERSIZE", "REWIND", "NOREWIND",
+	"UNLOAD", "NOUNLOAD", "MEDIANAME", "MEDIAPASSWORD", "PASSWORD", "LOADHISTORY", "DBO_ONLY",
+	"COMPRESSION", "NO_COMPRESSION", "INIT", "NOINIT", "FORMAT", "NOFORMAT", "COPY_ONLY", "DIFFERENTIAL",
+	"DESCRIPTION", "NAME", "EXPIREDATE", "RETAINDAYS", "SKIP", "NOSKIP", "NO_TRUNCATE", "MEDIADESCRIPTION",
+}
 
 var securityPermissionStarts = []string{
 	"ALL", "ADMINISTER", "ALTER", "AUTHENTICATE", "BACKUP", "CHECKPOINT",
@@ -134,6 +238,9 @@ func (s *dmlSplitter) advance(t Token) bool {
 	case TokenParenOpen:
 		if s.depth == 0 && prev.Kind == TokenKeyword && prev.Text == "AS" {
 			s.pendingFromSelect = false // WINDOW name AS (...)
+		}
+		if s.depth == 0 {
+			s.cteBody = prev.Kind == TokenKeyword && prev.Text == "AS"
 		}
 		s.depth++
 		return false
@@ -176,8 +283,26 @@ func (s *dmlSplitter) advance(t Token) bool {
 	if t.Kind != TokenKeyword {
 		return false
 	}
+	switch t.Text {
+	case "REFERENCES":
+		s.references = true
+	case "SET":
+		s.references = s.references && (s.prevKeyword == "DELETE" || s.prevKeyword == "UPDATE")
+	case "DELETE", "UPDATE":
+		if s.references && isKeyword(prev, "ON") {
+			s.prevPrevKw, s.prevKeyword = s.prevKeyword, t.Text
+			return false
+		}
+	}
+	if sqltext.EndsDML(t.Text) {
+		s.references = false
+	}
 	continuesUnion := s.prevKeyword == "UNION" || s.prevKeyword == "EXCEPT" || s.prevKeyword == "INTERSECT" ||
 		(s.prevKeyword == "ALL" && s.prevPrevKw == "UNION")
+	cteMain := s.cteList && s.cteBody && prev.Kind == TokenParenClose
+	if t.Text == "FROM" || sqltext.IsDMLLeader(t.Text) || sqltext.EndsDML(t.Text) {
+		s.cteList = false
+	}
 	switch t.Text {
 	case "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER":
 		s.pendingFromSelect = false
@@ -190,9 +315,11 @@ func (s *dmlSplitter) advance(t Token) bool {
 		if temporalFrom || (s.prevKeyword == "DISTINCT" && (s.prevPrevKw == "IS" || s.prevPrevKw == "NOT")) {
 			break
 		}
-		if s.prevKeyword == "CREATE" {
+		if s.prevKeyword == "CREATE" || s.restore {
 			// CREATE TYPE s.n FROM base_type: an alias type's base, not a
-			// FROM-first query (TYPE and the name are not keywords).
+			// FROM-first query (TYPE and the name are not keywords); nor is
+			// a RESTORE's FROM DISK or FROM DATABASE_SNAPSHOT.
+			s.restore = false
 			break
 		}
 		starts = !s.started || (s.fromSeen && s.querySource)
@@ -221,7 +348,7 @@ func (s *dmlSplitter) advance(t Token) bool {
 		case t.Text == "MERGE" && joinHintPrefixes[s.prevKeyword]:
 			// "INNER MERGE JOIN": a join hint, not a MERGE statement.
 		default:
-			starts = true
+			starts = !cteMain
 			s.pendingMainSelect = t.Text == "INSERT"
 			s.pendingFromSelect = false
 			s.fromSeen = false
@@ -229,6 +356,7 @@ func (s *dmlSplitter) advance(t Token) bool {
 		}
 	}
 	s.started = s.started || starts
+	s.references = s.references && !starts
 	s.prevPrevKw = s.prevKeyword
 	s.prevKeyword = t.Text
 	return starts
@@ -305,6 +433,7 @@ func NarrowStatementForward(lines [][]rune, buf []rune, cursorRow, batchStart, f
 				!(s.security && (strings.EqualFold(s.prevToken.Text, "WITH") || strings.EqualFold(s.prevToken.Text, "REVOKE"))) {
 				controlBody, routineDefinition = false, false
 				s.security, s.securityTail, s.securityOn, s.securityPending = true, false, false, false
+				s.references = false
 				s.started, s.fromSeen, s.querySource = true, false, false
 				s.pendingMainSelect, s.pendingFromSelect = false, false
 				s.prevToken, s.prevKeyword, s.prevPrevKw = t, word, ""

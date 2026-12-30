@@ -17,6 +17,17 @@ func newDeviceCodeTestApp() *App {
 	return a
 }
 
+func TestReviewCancelledSignInDoesNotDeliverPrompt(t *testing.T) {
+	a := newDeviceCodeTestApp()
+	ctx, cancel := context.WithCancel(t.Context())
+	_ = a.promptDeviceCode(ctx, testDeviceCode)
+	cancel()
+	a.drainPending()
+	if a.deviceCodeDialog().Visible() {
+		t.Fatal("cancelled sign-in delivered a stale device-code prompt")
+	}
+}
+
 var testDeviceCode = gosmo.DeviceCodeMessage{
 	UserCode: "F7KQ2ZP3M", VerificationURL: "https://microsoft.com/devicelogin",
 	Message: "To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code F7KQ2ZP3M to authenticate.",
@@ -103,6 +114,14 @@ func TestDeviceCodeDialogCopiesTheCode(t *testing.T) {
 	target.Paste("other")
 	if target.SelectedText() != testDeviceCode.UserCode {
 		t.Errorf("after Paste: %q", target.SelectedText())
+	}
+	// Ctrl+X copies the code as Ctrl+C does; the menu still offers Copy alone.
+	if got := target.Cut(); got != testDeviceCode.UserCode || target.SelectedText() != got {
+		t.Errorf("Cut = %q, code now %q", got, target.SelectedText())
+	}
+	if !target.CanCopy() || target.CanCut() || target.CanPaste() || target.CanSelectAll() {
+		t.Errorf("CanCopy=%v CanCut=%v CanPaste=%v CanSelectAll=%v, want Copy only",
+			target.CanCopy(), target.CanCut(), target.CanPaste(), target.CanSelectAll())
 	}
 }
 

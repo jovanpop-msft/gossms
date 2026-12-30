@@ -1,14 +1,53 @@
 package tui
 
 import (
+	"bytes"
+	"database/sql/driver"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/radix29/gokit/export"
+	"github.com/radix29/gossms/internal/query"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/dialogs"
 )
+
+type csvFlushFailWriter struct {
+	bytes.Buffer
+	fail bool
+}
+
+func (w *csvFlushFailWriter) Write(data []byte) (int, error) {
+	if w.fail {
+		return 0, errors.New("simulated disk full")
+	}
+	return w.Buffer.Write(data)
+}
+
+func TestCSVFlushFailureCannotBypassFetchCap(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "healthy", true: "flush-error"}[fail], func(t *testing.T) {
+			a := newTestApp()
+			qp, inst := hostedSessionPanel(t, a, 0,
+				fakeResponse{match: "SELECT ManyRows", cols: 1, colNames: []string{"n"},
+					rows: [][]driver.Value{{int64(1)}, {int64(2)}, {int64(3)}}},
+				fakeResponse{match: "DELETE FROM Important"})
+			defer qp.Close()
+			writer := &csvFlushFailWriter{fail: fail}
+			sink := &csvSink{w: export.NewRecordWriter(writer, export.CSV)}
+			res := qp.session.ExecuteToSink(t.Context(), "SELECT ManyRows\nGO\nDELETE FROM Important",
+				sink, query.WithMaxRows(2))
+			if res.RowsWritten != 2 || res.HasErrors() != fail ||
+				res.SinkSetsTruncated != 1 || len(inst.Reads("DELETE FROM Important")) != 0 {
+				t.Fatalf("CSV flush outcome bypassed fetch cap: rows=%d errors=%v truncated=%d later=%d",
+					res.RowsWritten, res.HasErrors(), res.SinkSetsTruncated, len(inst.Reads("DELETE FROM Important")))
+			}
+		})
+	}
+}
 
 // exportSub returns the Export Results cascade's item for label.
 func exportSub(t *testing.T, item controls.MenuItem, label string) controls.MenuItem {
@@ -79,12 +118,15 @@ func TestExportResultsIsOfferedOnlyOnAResultSetTab(t *testing.T) {
 		t.Fatal("the test panel is not the active one")
 	}
 	qp.results.SetSelectedCell(0, 0)
-	cell := qp.resultMenuItems()
-	if n := len(cell); n != 4 || cell[0].Label != "Sort Ascending" || !cell[2].Divider || cell[3].Label != "Export Results" {
-		t.Fatalf("cell menu = %+v, want sort items, divider, Export Results", cell)
+	cell := qp.results.OnMenuItems()
+	if n := len(cell); n != 2 || cell[0].Label != "Copy As" || cell[1].Label != "Export Results" {
+		t.Fatalf("application cell menu = %+v, want Copy As, Export Results", cell)
+	}
+	if items := qp.results.SortMenuItems(); len(items) != 2 {
+		t.Fatal("native result view omitted its sort menu actions")
 	}
 
-	qp.setActiveTab(qp.messagesTabIndex())
+	qp.tabs.SetActiveIndex(qp.messagesTabIndex())
 	if fileItem.Enabled() {
 		t.Error("File > Export Results enabled on the Messages tab")
 	}
@@ -100,7 +142,7 @@ func TestExportFileName(t *testing.T) {
 		t.Errorf("name = %q, want results-1.csv", got)
 	}
 	qp.filePath = filepath.Join("dir", "report.sql")
-	qp.setActiveTab(1)
+	qp.tabs.SetActiveIndex(1)
 	if got := qp.exportFileName("xml"); got != "report-2.xml" {
 		t.Errorf("name = %q, want report-2.xml", got)
 	}

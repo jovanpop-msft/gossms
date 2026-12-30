@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	dbconn "github.com/radix29/gossms/internal/db"
 )
 
@@ -33,6 +34,7 @@ var groupedFolderColumns = []string{"Name", "Objects"}
 func schemaGroupFolder(group *explorerNode) *explorerNode {
 	snap := group.snapshot()
 	snap.data.Type = group.data.GroupOf
+	snap.data.GroupOf = 0 // projection identity is not part of the parent query
 	snap.data.Schema = ""
 	snap.data.Filter = nil
 	if group.Parent != nil {
@@ -43,13 +45,16 @@ func schemaGroupFolder(group *explorerNode) *explorerNode {
 }
 
 // loadSchemaGroupDetails shows a NodeSchemaGroup as its folder would, narrowed
-// to the group's schema. Tables and its sub-folders keep their progressive
-// loader; the other families go through fetchNodeDetails and drop the other
-// schemas' rows.
+// to the group's schema. Shared families project their retained records;
+// Tables keep their progressive aggregates. Other families use fetchNodeDetails.
 func (db *DetailBrowser) loadSchemaGroupDetails(fetchCtx context.Context, app *App, sc *dbconn.ServerConn, node *explorerNode, seq int) {
 	folder, schema := schemaGroupFolder(node), node.data.Schema
 	if isTablesFolder(folder.data.Type) {
 		db.loadTablesFolderDetails(fetchCtx, app, sc, node, folder.data, schema, seq)
+		return
+	}
+	if listingProviderFor(folder.data.Type) != nil && node.Parent != nil {
+		db.loadSharedFolderDetails(fetchCtx, app, sc, node, folder.data, schema, false, seq)
 		return
 	}
 	app.safegoRepair("loading Object Explorer details", db.panicRepair(node, seq), func() {
@@ -67,8 +72,7 @@ func (db *DetailBrowser) loadSchemaGroupDetails(fetchCtx context.Context, app *A
 // rendering ("dbo.t", but a Functions row may be decorated). Rows without a
 // parallel object list cannot be narrowed and are dropped rather than shown
 // under every schema; every groupedFolderTypes loader returns one
-// (viewsFolderDetail, storedProceduresFolderDetail,
-// programmabilityFolderDetail, fetchChildObjectsDetail).
+// (moduleFolderDetail, programmabilityFolderDetail, fetchChildObjectsDetail).
 func rowsInSchema(rows [][]string, objs []nodeData, schema string) ([][]string, []nodeData) {
 	if len(objs) != len(rows) {
 		return nil, nil
@@ -88,7 +92,12 @@ func rowsInSchema(rows [][]string, objs []nodeData, schema string) ([][]string, 
 // object count, after its fixed subfolders in the tree's order. Schema-group
 // identities offer no Delete (Security > Schemas owns the schema itself).
 func (db *DetailBrowser) loadGroupedFolderDetails(fetchCtx context.Context, app *App, sc *dbconn.ServerConn, node *explorerNode, seq int) {
+	if listingProviderFor(node.data.Type) != nil {
+		db.loadSharedFolderDetails(fetchCtx, app, sc, node, node.data, "", true, seq)
+		return
+	}
 	snap := node.snapshot()
+	snap.data.conn = sc
 	app.safegoRepair("loading Object Explorer details", db.panicRepair(node, seq), func() {
 		ctx, cancel := context.WithTimeout(fetchCtx, childFetchTimeout)
 		defer cancel()
@@ -96,22 +105,29 @@ func (db *DetailBrowser) loadGroupedFolderDetails(fetchCtx context.Context, app 
 		var rows [][]string
 		var rowObjs []nodeData
 		if err == nil {
-			for _, o := range objs {
-				if isFixedExplorerFolder(o.Type) {
-					rows = append(rows, []string{nodeTypeName(o.Type), ""})
-					rowObjs = append(rowObjs, o)
-				}
-			}
-			for _, row := range schemaCountRows(objs) {
-				rows = append(rows, row)
-				rowObjs = append(rowObjs, nodeData{
-					Type: NodeSchemaGroup, DBName: snap.data.DBName, Schema: row[0],
-					GroupOf: snap.data.Type, conn: sc,
-				})
-			}
+			rows, rowObjs = groupedFolderRows(snap.data, objs)
 		}
 		db.postFinalResult(app, node, seq, &detailResult{cols: groupedFolderColumns, rows: rows, objs: rowObjs, err: err})
 	})
+}
+
+func groupedFolderRows(data nodeData, objs []nodeData) ([][]string, []nodeData) {
+	var rows [][]string
+	var objects []nodeData
+	for _, object := range objs {
+		if isFixedExplorerFolder(object.Type) {
+			rows = append(rows, []string{nodeTypeName(object.Type), ""})
+			objects = append(objects, object)
+		}
+	}
+	for _, row := range schemaCountRows(objs) {
+		rows = append(rows, row)
+		objects = append(objects, nodeData{
+			Type: NodeSchemaGroup, DBName: data.DBName, Schema: row[0],
+			GroupOf: data.Type, conn: data.conn,
+		})
+	}
+	return rows, objects
 }
 
 // groupedFolderObjects lists folder's objects as its ungrouped Details would.
@@ -165,9 +181,5 @@ func schemaCountRows(objs []nodeData) [][]string {
 	slices.SortStableFunc(schemas, func(a, b string) int {
 		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
 	})
-	rows := make([][]string, len(schemas))
-	for i, s := range schemas {
-		rows[i] = []string{s, strconv.Itoa(counts[s])}
-	}
-	return rows
+	return slicex.Map(schemas, func(s string) []string { return []string{s, strconv.Itoa(counts[s])} })
 }

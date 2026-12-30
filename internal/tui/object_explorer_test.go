@@ -1,9 +1,13 @@
 package tui
 
 import (
+	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/config"
@@ -22,7 +26,7 @@ func TestExplorerConnectedBranchesAppearance(t *testing.T) {
 				st := newSelectionTree(t)
 				a := st.a
 				a.cfg.Theme, a.cfg.IconStyle = color, style
-				mc := color == config.ThemeMC || color == config.ThemeMCRetro
+				mc := color == config.ThemeMC || color == config.ThemeMCRetro || color == config.ThemeNorton
 				wantRoot := "testsrv"
 				if mc {
 					wantRoot = "/ testsrv"
@@ -71,9 +75,12 @@ func TestExplorerConnectedBranchesAppearance(t *testing.T) {
 					if row.Icon != icon || row.IconText != nodeIconText(icon, style) {
 						t.Fatalf("wrong icon projection: %+v", row)
 					}
-					x := 1 + c.depth*2 + 4
+					x := 2 + c.depth*2 + 4
 					if mc {
-						x = 1 + c.depth*3
+						x = 2 + c.depth*3
+					}
+					if c.depth == 0 {
+						x--
 					}
 					if row.IconText != "" {
 						x += core.DisplayWidth(row.IconText) + 1
@@ -84,6 +91,9 @@ func TestExplorerConnectedBranchesAppearance(t *testing.T) {
 					if !found || gx != x {
 						t.Fatalf("label %q at %d, want %d\n%s", label, gx, x, s.Snapshot())
 					}
+					if c.depth > 0 && (s.RuneAt(1, gy) != ' ' || s.StyleAt(1, gy) != s.StyleAt(x, gy)) {
+						t.Fatalf("fixed padding lost its row background\n%s", s.Snapshot())
+					}
 					if c.depth == 0 && !mc {
 						marker := '-'
 						markerX := 2
@@ -92,9 +102,16 @@ func TestExplorerConnectedBranchesAppearance(t *testing.T) {
 						}
 					}
 					if mc && c.depth > 0 {
-						stem := 1 + (c.depth-1)*3
+						stem := 2 + (c.depth-1)*3
+						if c.depth == 1 {
+							rootX, _, rootFound := s.Find(a.explorer.row(st.root, 0).Label)
+							if !rootFound {
+								t.Fatal("profile root is missing")
+							}
+							stem = rootX + 1
+						}
 						if r := s.RuneAt(stem, gy); r != '├' && r != '└' {
-							t.Fatalf("connector is not beneath parent content\n%s", s.Snapshot())
+							t.Fatalf("connector lost its branch gutter or parent alignment\n%s", s.Snapshot())
 						}
 					}
 				}
@@ -140,7 +157,7 @@ func TestExplorerStoppedEventSessionProjection(t *testing.T) {
 				n.data.IsEnabled = false
 				stopped := a.explorer.row(n, 1)
 				wantRunning, wantStopped := "capture", "capture"
-				if (color == config.ThemeMC || color == config.ThemeMCRetro) && style == config.IconStylePortable {
+				if (color == config.ThemeMC || color == config.ThemeMCRetro || color == config.ThemeNorton) && style == config.IconStylePortable {
 					wantRunning, wantStopped = "/capture", "/capture (Stopped)"
 				}
 				if running.Label != wantRunning || stopped.Label != wantStopped {
@@ -151,7 +168,7 @@ func TestExplorerStoppedEventSessionProjection(t *testing.T) {
 					n.label != "capture" || n.data.Name != "capture" {
 					t.Fatal("status projection changed dimming, structure or source names")
 				}
-				if (color == config.ThemeMC || color == config.ThemeMCRetro) && style == config.IconStyleSymbols &&
+				if (color == config.ThemeMC || color == config.ThemeMCRetro || color == config.ThemeNorton) && style == config.IconStyleSymbols &&
 					(running.Icon != '✦' || stopped.Icon != '✧') {
 					t.Fatal("Symbols lost the running/stopped session glyphs")
 				}
@@ -277,14 +294,41 @@ func TestExplorerSelectionColorsAllModes(t *testing.T) {
 						t.Fatalf("selected node %q is missing or changed", n.label)
 					}
 					fg, bg := tcell.NewRGBColor(255, 255, 255), tcell.NewRGBColor(0, 122, 204)
-					if current {
+					if color == config.ThemeClassic || color == config.ThemeNorton {
+						p := theme.Active()
+						fg, bg = p.TreeSelectedText, p.TreeSelectedBg
+						if current {
+							fg, bg = p.TreeCurrentSelectedText, p.TreeCurrentSelectedBg
+						}
+					} else if current {
 						fg, bg = tcell.NewRGBColor(255, 255, 0), tcell.NewRGBColor(0, 114, 191)
 					} else if color == config.ThemeMCRetro {
 						fg, bg = tcell.NewRGBColor(12, 12, 12), tcell.NewRGBColor(58, 150, 221)
 					}
+					if !a.explorer.view.Focused() {
+						p := theme.Active()
+						fg, bg = p.Text, p.PanelBg
+						if current {
+							fg = p.TreeCurrentText
+						} else if n.data.LoginDisabled {
+							fg = theme.StyleDisabled().GetForeground()
+						}
+						if st, ok := theme.StyleTreeInactiveSelected(); ok {
+							fg, bg = st.GetForeground(), st.GetBackground()
+						}
+					}
 					for _, col := range []int{x, 52} {
 						st := s.StyleAt(col, y)
-						if st.GetForeground() != fg || st.GetBackground() != bg || st.HasBold() != current {
+						// Classic selects the label only: past it the row keeps the panel.
+						if col != x && theme.Active().TreeSelectionLabelOnly {
+							if st != theme.StylePanel() {
+								t.Fatalf("%s at column %d: %v, want the panel ground past the label", n.label, col, st)
+							}
+							continue
+						}
+						// The selected database (as last synced) adds bold to its label.
+						bold := current || col == x && n == a.explorer.selectedDB
+						if st.GetForeground() != fg || st.GetBackground() != bg || st.HasBold() != bold {
 							t.Fatalf("%s at column %d: unexpected selected style %v", n.label, col, st)
 						}
 					}
@@ -319,6 +363,7 @@ func TestExplorerActiveDatabaseMarker(t *testing.T) {
 	sales := &explorerNode{label: "Sales", data: nodeData{Type: NodeDatabase, DBName: "Sales", conn: sc}}
 	a.explorer.SetChildren(root, []*explorerNode{master, sales})
 	a.explorer.SetBounds(0, 0, 55, 12)
+	a.explorer.Focus(true)
 	s := tuikittest.NewScreen(55, 12)
 	// marked reports whether name's row is drawn in theme.StyleTreeCurrent (bold).
 	// The label itself carries no marker.
@@ -398,6 +443,112 @@ func TestExplorerActiveDatabaseMarker(t *testing.T) {
 	if marked("Sales") || marked("master") {
 		t.Fatal("a different connection identity was marked")
 	}
+}
+
+// The database the Object Explorer selection is on or inside is drawn bold —
+// colours untouched — and so is the active query tab's database (in its
+// current style), each on its own server only, following the selection, the
+// tab's database and the tab closing. Unfocused with the inactive selection
+// hidden (Norton), the bold row is the only sign of the selected database.
+func TestExplorerSelectedDatabaseIsBold(t *testing.T) {
+	saved := *theme.Active()
+	defer theme.SetPalette(saved)
+	a := newTestApp()
+	qp, _ := hostedSessionPanel(t, a, 0) // in master
+	sc1 := addTestConnOf(a, &db.ServerConn{Opts: qp.conn.Opts})
+	root1 := a.explorer.Selected()
+	sc2 := addTestConn(a, "other")
+	root2 := a.explorer.Selected()
+	dbNode := func(sc *db.ServerConn, name string) *explorerNode {
+		return &explorerNode{label: name, data: nodeData{Type: NodeDatabase, DBName: name, conn: sc}}
+	}
+	master1, sales1, master2, sales2 := dbNode(sc1, "master"), dbNode(sc1, "Sales"), dbNode(sc2, "master"), dbNode(sc2, "Sales")
+	tables1 := &explorerNode{label: "Tables", data: nodeData{Type: NodeTables, DBName: "Sales", conn: sc1}}
+	root1.Expanded, root2.Expanded, sales1.Expanded = true, true, true
+	a.explorer.SetChildren(root1, []*explorerNode{master1, sales1})
+	a.explorer.SetChildren(sales1, []*explorerNode{tables1})
+	a.explorer.SetChildren(root2, []*explorerNode{master2, sales2})
+	a.explorer.tree.OnSelect = nil
+	a.explorer.SetBounds(0, 0, 50, 12)
+	s := tuikittest.NewScreen(50, 12)
+	// Row order: root1, master1, Sales1, Tables, root2, master2, Sales2.
+	rows := []*explorerNode{root1, master1, sales1, tables1, root2, master2, sales2}
+	labelAt := func(n *explorerNode) (x, y int) {
+		y = 1 + slices.Index(rows, n)
+		var line []rune
+		for cx := range 50 {
+			line = append(line, s.RuneAt(cx, y))
+		}
+		i := strings.Index(string(line), n.label)
+		if i < 0 {
+			t.Fatalf("%s not on row %d:\n%s", n.label, y, s.Snapshot())
+		}
+		return len([]rune(string(line)[:i])), y
+	}
+	bold := func(n *explorerNode) bool {
+		x, y := labelAt(n)
+		return s.StyleAt(x, y).HasBold()
+	}
+	settle := func() {
+		a.handleEvent(tcell.NewEventInterrupt(nil))
+		a.explorer.Draw(s)
+	}
+	want := func(step string, marked ...*explorerNode) {
+		t.Helper()
+		for _, n := range []*explorerNode{master1, sales1, tables1, master2, sales2} {
+			if got := bold(n); got != slices.Contains(marked, n) {
+				t.Fatalf("%s: %s (%s) bold = %t\n%s", step, n.label, n.data.conn.Opts.Server, got, s.Snapshot())
+			}
+		}
+	}
+
+	for _, color := range config.AllColorThemes() {
+		t.Run(config.ColorThemeName(color), func(t *testing.T) {
+			a.cfg.Theme = color
+			applyColorTheme(nil, color)
+			for _, focused := range []bool{false, true} {
+				for _, target := range []*explorerNode{sales1, tables1} {
+					a.explorer.Focus(focused)
+					a.explorer.tree.Select(root2)
+					settle()
+					// Before the post-event sync the tree is drawn as it was;
+					// after it, the selected database's label gains bold and
+					// nothing else changes, in any theme.
+					a.explorer.tree.Select(target)
+					before := tuikittest.NewScreen(50, 12)
+					a.explorer.Draw(before)
+					settle()
+					x, y := labelAt(sales1)
+					for cy := range 12 {
+						for cx := range 50 {
+							b, got := before.StyleAt(cx, cy), s.StyleAt(cx, cy)
+							// The label and its icon (two cells and a space) gain bold.
+							inLabel := cy == y && cx >= x-3 && cx < x+len("Sales")
+							if before.RuneAt(cx, cy) != s.RuneAt(cx, cy) ||
+								(inLabel && got != b.Bold(true)) || (!inLabel && got != b) {
+								t.Fatalf("focused=%t on %s: cell %d,%d = %v, was %v\n%s",
+									focused, target.label, cx, cy, got, b, s.Snapshot())
+							}
+						}
+					}
+					want("selection in Sales", master1, sales1)
+				}
+			}
+		})
+	}
+
+	a.explorer.tree.Select(sales2)
+	settle()
+	want("selection on the other server's Sales", master1, sales2)
+	a.explorer.tree.Select(root2)
+	settle()
+	want("selection outside every database", master1)
+	qp.setResult(&query.Result{Database: "Sales"}, false)
+	settle()
+	want("USE Sales in the query tab", sales1)
+	a.panels.RemovePanel(a.panels.ActiveIndex())
+	settle()
+	want("query tab closed")
 }
 
 // selectionTree is a connected server with its Databases folder and a
@@ -817,6 +968,132 @@ func TestExplorerSelectionAfterRootRemoved(t *testing.T) {
 	}
 }
 
+func TestDatabaseExpansionShowsFoldersBeforeCapabilities(t *testing.T) {
+	for _, fabric := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fabric=%v", fabric), func(t *testing.T) {
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			responses := capabilityResponses(true, nil, nil, nil, nil)
+			responses[0].block = release
+			sc, inst := newGConnFabric(t, fabric, responses...)
+			a := newTestApp()
+			root := a.explorer.AddRoot("test-server", sc)
+			root.Expanded = true
+			node := &explorerNode{label: "appdb", data: nodeData{Type: NodeDatabase, DBName: "appdb", conn: sc}}
+			a.explorer.SetChildren(root, []*explorerNode{node})
+			a.primeDatabaseCapabilities(node)
+			drainUntil(t, a, func() bool { return len(inst.Reads("HAS_DBACCESS")) == 1 }, "blocked capability probe")
+
+			a.explorer.ExpandNode(node)
+
+			want := "Tables,Views,Programmability,External Resources,Query Store,Service Broker,Security,Storage"
+			if fabric {
+				want = "Tables,Views,Programmability,External Data Sources,Query Insights,Security"
+			}
+			if !node.Loaded || strings.Join(labelsOfNodes(node.Children), ",") != want {
+				t.Fatalf("folders before capability completion = %v (loaded=%v), want %s", labelsOfNodes(node.Children), node.Loaded, want)
+			}
+			if sc.HasDatabaseCapabilities("appdb") {
+				t.Fatal("capability probe completed despite its blocked response")
+			}
+			a.explorer.SetBounds(0, 0, 40, 24)
+			screen := tuikittest.NewScreen(80, 24)
+			a.explorer.Draw(screen)
+			for _, label := range strings.Split(want, ",") {
+				if _, _, found := screen.Find(label); !found {
+					t.Errorf("immediate tree does not render %q", label)
+				}
+			}
+			if _, _, found := screen.Find("Loading..."); found {
+				t.Error("static database folders still render a Loading placeholder")
+			}
+
+			tables := node.Children[0]
+			tables.Expanded = true
+			patient := &explorerNode{label: "dbo.Patient", data: nodeData{Type: NodeTable, Schema: "dbo", Name: "Patient", DBName: "appdb", conn: sc}}
+			a.explorer.SetChildren(tables, []*explorerNode{patient})
+			a.explorer.view.SelectID(patient.ID())
+			unblock()
+			waitAndDrain(t, a)
+			if node.Children[0] != tables || tables.Retired() || a.explorer.Selected() != patient {
+				t.Fatal("successful access probe replaced folders or disturbed the selected descendant")
+			}
+			if got := len(inst.Reads("HAS_DBACCESS")); got != 1 {
+				t.Fatalf("database access probed %d times, want one shared probe", got)
+			}
+		})
+	}
+}
+
+func TestDatabaseExpansionPreservesUnavailableStates(t *testing.T) {
+	for _, state := range []string{"offline", "cached denial", "late denial", "retired before denial", "dropped", "dropped, cached denial"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				responses := capabilityResponses(false, nil, nil, nil, nil)
+				if state == "late denial" || state == "retired before denial" {
+					responses[0].block = release
+				}
+				dropped := strings.HasPrefix(state, "dropped")
+				rows := [][]driver.Value{databaseRow(7, "appdb", 0)}
+				if dropped {
+					rows = nil
+				}
+				responses = append(responses, databasesListResp(rows...))
+				sc, inst := newGConn(t, responses...)
+				if strings.HasSuffix(state, "cached denial") {
+					sc.DatabaseCapabilities(t.Context(), "appdb")
+				}
+				a := newTestApp()
+				root := a.explorer.AddRoot("test-server", sc)
+				root.Expanded = true
+				node := &explorerNode{label: "appdb", data: nodeData{Type: NodeDatabase, DBName: "appdb", conn: sc, IsOffline: state == "offline"}}
+				a.explorer.SetChildren(root, []*explorerNode{node})
+				a.explorer.ExpandNode(node)
+				if !node.Loaded {
+					t.Fatal("database expansion still waits for an asynchronous result")
+				}
+				if (state == "offline" || state == "cached denial") &&
+					(len(node.Children) != 1 || node.Children[0].data.Type != NodeError) {
+					t.Fatal("known unavailability was not shown immediately")
+				}
+				if state == "retired before denial" {
+					unblock()
+					synctest.Wait()
+					if a.wake.Pending() == 0 {
+						t.Fatal("access denial was not queued before retirement")
+					}
+					a.explorer.SetChildren(root, nil)
+					a.drainPending()
+					if !node.Retired() || a.explorer.tree.Len() != 1 {
+						t.Fatal("queued denial revived a retired database subtree")
+					}
+					return
+				}
+				unblock()
+				synctest.Wait()
+				a.drainPending()
+				want := accessDeniedLabel + "CONNECT permission on this database is required."
+				if dropped {
+					want = "(Database no longer exists)"
+				}
+				if state == "offline" {
+					want = "(Database is offline)"
+					if len(inst.Reads("HAS_DBACCESS")) != 0 {
+						t.Error("offline database triggered an access probe")
+					}
+				}
+				if len(node.Children) != 1 || node.Children[0].data.Type != NodeError || node.Children[0].label != want {
+					t.Fatalf("children = %v, want the single %q error leaf", labelsOfNodes(node.Children), want)
+				}
+			})
+		})
+	}
+}
+
 // A node with no connection above it reads as "not connected" rather than
 // panicking: loadChildren roots its read in the connection's lifetime, and
 // there is none to root it in.
@@ -839,4 +1116,61 @@ func TestLoadChildrenWithoutAConnectionShowsNotConnected(t *testing.T) {
 func (oe *ObjectExplorer) nodeByID(id controls.TreeNodeID) *explorerNode {
 	n, _ := oe.tree.ByID(id)
 	return n
+}
+
+// A key that opens a node's context menu — Shift+F10, the Menu key,
+// Ctrl+Space — leaves it on its first item, as the grids' Ctrl+Space does:
+// one Down fewer than the items before Refresh reaches it.
+func TestKeyboardContextMenuStartsOnTheFirstItem(t *testing.T) {
+	for _, ev := range []*tcell.EventKey{
+		tcell.NewEventKey(tcell.KeyF10, "", tcell.ModShift),
+		tcell.NewEventKey(tcell.KeyMenu, "", tcell.ModNone),
+		tcell.NewEventKey(tcell.KeyRune, " ", tcell.ModCtrl),
+	} {
+		st := newSelectionTree(t)
+		st.a.explorer.SetBounds(0, 0, 60, 20)
+		st.selectNode(t, st.logins)
+		menu := st.a.contextMenu
+		if !st.a.explorer.HandleKey(ev) || !menu.OverlayActive() {
+			t.Fatalf("%s opened no context menu", ev.Name())
+		}
+		selectable := 0
+		for _, it := range menu.Items() {
+			if !it.Divider && (it.Enabled == nil || it.Enabled()) {
+				selectable++
+			}
+		}
+		if !st.logins.Loaded {
+			t.Fatal("fixture: the folder starts unloaded")
+		}
+		if last := menu.Items()[len(menu.Items())-1]; last.Label != refreshMenuLabel {
+			t.Fatalf("last item %q, want Refresh", last.Label)
+		}
+		for range selectable - 1 {
+			menu.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
+		}
+		menu.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+		if st.logins.Loaded {
+			t.Errorf("%s: %d Downs from the first item did not reach Refresh", ev.Name(), selectable-1)
+		}
+	}
+}
+
+// A right-click leaves the highlight to the pointer: Enter picks nothing.
+func TestRightClickContextMenuHighlightsNothing(t *testing.T) {
+	st := newSelectionTree(t)
+	st.selectNode(t, st.logins)
+	x, y, ok := st.a.explorer.SelectionAnchor()
+	if !ok {
+		t.Fatal("fixture: no selected row on screen")
+	}
+	st.a.explorer.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button2, tcell.ModNone))
+	menu := st.a.contextMenu
+	if !menu.OverlayActive() {
+		t.Fatal("a right-click opened no context menu")
+	}
+	menu.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	if !menu.OverlayActive() {
+		t.Error("Enter ran an item the right-click had highlighted")
+	}
 }

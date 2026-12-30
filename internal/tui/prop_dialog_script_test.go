@@ -2,10 +2,13 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/gdamore/tcell/v3"
 	gosmo "github.com/radix29/gosmo"
+	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/tuikittest"
 )
@@ -80,6 +83,102 @@ func newSheetDialog(t *testing.T, pages []propPage, applies map[int]propApply, r
 	return d
 }
 
+func TestDiscardedRefreshPageIsExcludedFromApply(t *testing.T) {
+	for _, state := range []string{"loading", "error"} {
+		t.Run(state, func(t *testing.T) {
+			var applied []int
+			d := newSheetDialog(t, []propPage{{title: "General"}, {title: "Other"}},
+				map[int]propApply{
+					0: func(context.Context) error { applied = append(applied, 0); return nil },
+					1: func(context.Context) error { applied = append(applied, 1); return nil },
+				}, nil)
+			d.SelectPage(0)
+			pendingSeq := 0
+			d.OnLoadPage = func(_ int, seq int) { pendingSeq = seq }
+			var proceed func()
+			d.ConfirmDiscard = func(_ int, next func()) { proceed = next }
+			d.Refresh(0)
+			if pages, _ := d.dirtyApplyFns(); proceed == nil || len(pages) != 2 {
+				t.Fatal("refresh discarded edits before confirmation")
+			}
+			proceed()
+			if pendingSeq == 0 || d.PageState(0) != propsheet.PageLoading {
+				t.Fatal("confirmed refresh did not start loading")
+			}
+			if state == "error" {
+				d.SetPageError(0, pendingSeq, errors.New("refresh failed"))
+			}
+			d.Commit()
+			pages, fns := d.dirtyApplyFns()
+			if len(pages) != 1 || pages[0] != 1 || len(fns) != 1 {
+				t.Fatalf("preflight selected pages %v and %d closures; want only unrelated page [1]",
+					pages, len(fns))
+			}
+			for _, fn := range fns {
+				if err := fn(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(applied) != 1 || applied[0] != 1 {
+				t.Errorf("applied pages %v, want only unrelated page [1]", applied)
+			}
+		})
+	}
+}
+
+func TestPropertiesDiscardPromptCannotRefreshReplacementPages(t *testing.T) {
+	for _, target := range []int{0, 1} {
+		t.Run(fmt.Sprintf("old-page=%d", target), func(t *testing.T) {
+			a := newTestApp()
+			s := tuikittest.NewScreen(120, 40)
+			a.screen = s
+			a.modals.SetScreen(s)
+			d := newSheetDialog(t, []propPage{{title: "General"}, {title: "Other"}}, nil, nil)
+			d.app = a
+			d.ConfirmDiscard = d.onConfirmDiscard
+			d.SelectPage(target)
+			a.modals.Register(d)
+			confirm := a.confirmDialog()
+			a.modals.Register(confirm)
+			a.modals.Sync()
+			a.handleKey(tuikittest.Key(tcell.KeyF5))
+			a.modals.Sync()
+			a.modals.Draw(s)
+			if a.modals.Top() != confirm {
+				t.Fatal("Refresh did not open the actual nested discard prompt")
+			}
+			if _, _, found := s.Find("Discard Changes"); !found {
+				t.Fatal("discard prompt was not rendered")
+			}
+
+			loads := 0
+			fresh, row := dirtyForm(t, "replacement object's edit")
+			d.OnLoadPage = func(page, seq int) {
+				loads++
+				d.SetPageForm(page, seq, fresh)
+			}
+			d.SetPages([]string{"Replacement object"})
+			d.Show()
+			a.modals.Sync()
+			if a.modals.Top() != confirm || loads != 1 {
+				t.Fatal("replacement setup lost the pending nested prompt")
+			}
+			a.handleKey(tuikittest.Key(tcell.KeyEnter))
+			a.modals.Sync()
+			a.modals.Draw(s)
+			if confirm.Visible() || a.modals.Top() != d {
+				t.Fatal("answering the prompt did not return to Properties")
+			}
+			if loads != 1 || d.PageForm(0) != fresh || !fresh.Dirty() || row.Value() != "replacement object's edit" {
+				t.Fatal("the old prompt reloaded or discarded the replacement object's form")
+			}
+			if _, _, found := s.Find("replacement object's edit"); !found {
+				t.Fatal("replacement object's edited value was not rendered")
+			}
+		})
+	}
+}
+
 // The renaming page's apply has to run last. Every other page addresses
 // the object by the boxed name, so a rename emitted before them leaves
 // their statements naming something that no longer exists by the time the
@@ -120,6 +219,44 @@ func TestDirtyApplyFnsRunsRenamingPageLast(t *testing.T) {
 	}
 	if fmt.Sprint(titles) != fmt.Sprint(want) {
 		t.Errorf("pages = %v, want %v", titles, want)
+	}
+}
+
+// Giving an object away ends the rights its owner had by owning it, so the
+// page that does it runs after every other page: a database's, certificate's
+// or key's old owner is refused the rest (Msg 5011, 15151; 13 and 17). A
+// schema is the exception that stays first: its transfer drops the grants the
+// Permissions page of the same run would have just made.
+func TestOwnerChangeRunsAfterTheOtherPagesExceptForASchema(t *testing.T) {
+	sc := &db.ServerConn{}
+	for _, tc := range []struct {
+		name  string
+		pages []propPage
+		last  bool
+	}{
+		{"Database", databasePropPages(sc, "appdb"), true},
+		{"Certificate", certificatePropPages(sc, "appdb", "c"), true},
+		{"Asymmetric Key", asymmetricKeyPropPages(sc, "appdb", "k"), true},
+		{"Symmetric Key", symmetricKeyPropPages(sc, "appdb", "k"), true},
+		{"Schema", schemaPropPages(sc, "appdb", "s"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			applies := map[int]propApply{}
+			for i := range tc.pages {
+				applies[i] = func(context.Context) error { return nil }
+			}
+			order, _ := newSheetDialog(t, tc.pages, applies, nil).dirtyApplyFns()
+			if len(order) != len(tc.pages) || len(order) < 2 {
+				t.Fatalf("%d of %d pages apply", len(order), len(tc.pages))
+			}
+			at := 0
+			if tc.last {
+				at = len(order) - 1
+			}
+			if got := tc.pages[order[at]].title; got != "General" {
+				t.Errorf("position %d of the run is %q, want General (order %v)", at, got, order)
+			}
+		})
 	}
 }
 

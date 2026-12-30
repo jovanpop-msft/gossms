@@ -41,7 +41,7 @@ func mailStatus(status string) fakeResponse {
 }
 
 // mailRefused is the Msg 229 an msdb user outside the right role gets on a
-// sysmail_* object (W8).
+// sysmail_* object.
 func mailRefused(match, object string) fakeResponse {
 	return fakeResponse{match: match, err: mssql.Error{Number: 229, Class: 14,
 		Message: "The SELECT permission was denied on the object '" + object + "', database 'msdb', schema 'dbo'."}}
@@ -100,6 +100,65 @@ func TestDatabaseMailLabelCarriesItsState(t *testing.T) {
 	}
 }
 
+func TestStateLabelRefreshSupersedesAndRetiresReads(t *testing.T) {
+	for _, retire := range []bool{false, true} {
+		t.Run(map[bool]string{false: "newer reading", true: "retired node"}[retire], func(t *testing.T) {
+			a := newTestApp()
+			sc, _ := newGConn(t)
+			root := a.explorer.AddRoot("mail-server", sc)
+			node := &explorerNode{label: databaseMailRootLabel, data: nodeData{Type: NodeDatabaseMail, conn: sc}}
+			a.explorer.SetChildren(root, []*explorerNode{node})
+			a.detailBrowser = NewDetailBrowser("Object Explorer Details")
+			started := make(chan context.Context, 1)
+			release := make(chan struct{})
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			refreshStateLabel(a, sc, NodeDatabaseMail, "reading old mail state",
+				func(ctx context.Context, _ *db.ServerConn) mailNodeState {
+					started <- ctx
+					<-release
+					return mailNodeState{"Database Mail (Disabled)", gosmo.MailDisabled, true}
+				})
+			oldCtx := <-started
+			if retire {
+				a.explorer.tree.DropChildren(root)
+			} else {
+				refreshStateLabel(a, sc, NodeDatabaseMail, "reading new mail state",
+					func(context.Context, *db.ServerConn) mailNodeState {
+						return mailNodeState{databaseMailRootLabel, gosmo.MailStarted, true}
+					})
+				drainUntil(t, a, func() bool {
+					return node.data.MailStateKnown && node.data.MailState == gosmo.MailStarted
+				}, "new mail state")
+			}
+			if oldCtx.Err() != context.Canceled {
+				t.Error("obsolete state read was not canceled")
+			}
+			close(release)
+			released = true
+			waitAndDrain(t, a)
+			if retire {
+				if node.data.MailStateKnown {
+					t.Error("retired node accepted its pending state")
+				}
+				return
+			}
+			if node.data.MailState != gosmo.MailStarted || node.label != databaseMailRootLabel {
+				t.Error("old reading replaced the newer actionable mail state")
+			}
+			items := databaseMailMenuItems(a, sc, node, controls.MenuItem{}, controls.MenuItem{})
+			if !slices.ContainsFunc(items, func(item controls.MenuItem) bool { return item.Label == "Stop Database Mail" }) ||
+				slices.ContainsFunc(items, func(item controls.MenuItem) bool { return item.Label == "Start Database Mail" }) {
+				t.Error("mail actions no longer match the newer started state")
+			}
+		})
+	}
+}
+
 func TestManagementListsDatabaseMailExceptOnAzureSQLDatabase(t *testing.T) {
 	ctx := context.Background()
 	mailNode := func(sc *db.ServerConn) *explorerNode {
@@ -115,7 +174,7 @@ func TestManagementListsDatabaseMailExceptOnAzureSQLDatabase(t *testing.T) {
 		}
 		return nil
 	}
-	if n := mailNode(newGConnEdition(t, 3, "16.0.4085.2", mailStatus("STOPPED"), rgConfig(true), rgStatus(false))); n == nil {
+	if n := mailNode(newGConnEdition(t, 3, "16.0.4085.2", mailStatus("STOPPED"), rgConfig(true), rgStatus(false), policyConfig(true))); n == nil {
 		t.Error("Developer: Management has no Database Mail node")
 	} else if n.label != "Database Mail (Stopped)" {
 		t.Errorf("Developer: label = %q, want the state the loader read", n.label)
@@ -179,7 +238,7 @@ func TestDatabaseMailDetailSaysDisabledAndHowToEnable(t *testing.T) {
 	}
 }
 
-// A DatabaseMailUserRole-only login (W8): status and its own items, Msg 229
+// A DatabaseMailUserRole-only login: status and its own items, Msg 229
 // on the configuration reads and on the queue procedure. Each refused section
 // names its right; none fails the view.
 func TestDatabaseMailDetailDegradesPerSection(t *testing.T) {
@@ -239,7 +298,7 @@ func TestDetailBrowserRetitlesOnlyTheShownNode(t *testing.T) {
 }
 
 // msdb db_owner without VIEW SERVER STATE may execute the queue procedure and
-// is refused Msg 300 inside it (W8): that, and only that, names the server
+// is refused Msg 300 inside it: that, and only that, names the server
 // right.
 func TestDatabaseMailDetailNamesViewServerStateOnMsg300(t *testing.T) {
 	queueRefused := fakeResponse{match: mailQueueRead, err: mssql.Error{Number: 300, Class: 14,
@@ -255,8 +314,8 @@ func TestDatabaseMailDetailNamesViewServerStateOnMsg300(t *testing.T) {
 }
 
 // A login with no msdb access is refused the status procedure, which gosmo
-// calls only with 'Database Mail XPs' on — so the row still says it is (W14:
-// VIEW SERVER STATE alone showed no XPs row at all).
+// calls only with 'Database Mail XPs' on — so the row still says it is
+// (VIEW SERVER STATE alone showed no XPs row at all).
 func TestDatabaseMailDetailShowsXPsWhenStatusIsRefused(t *testing.T) {
 	sc, _ := newGConn(t,
 		mailRefused(mailStatusRead, "sysmail_help_status_sp"),
@@ -375,7 +434,7 @@ func TestDatabaseMailMenuFollowsTheState(t *testing.T) {
 
 // The gates wired to the items, not just the sets: Start/Stop are
 // configuration ({db_owner in msdb, CONTROL SERVER}), Send Test E-Mail
-// also admits DatabaseMailUserRole (W8), and View Database Mail Log also
+// also admits DatabaseMailUserRole, and View Database Mail Log also
 // msdb db_datareader — public alone is refused Msg 229 (live on 17).
 func TestDatabaseMailMenuGates(t *testing.T) {
 	a := newTestApp()

@@ -1,9 +1,14 @@
 package tui
 
 import (
+	"context"
+	"database/sql/driver"
+	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 
+	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
@@ -12,6 +17,232 @@ import (
 	"github.com/radix29/tuikit/layout"
 )
 
+func TestQueryDialPanicRepairsOnlyCurrentAttempt(t *testing.T) {
+	for _, outcome := range []string{"current", "superseded", "closed"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := newTestApp()
+				qp := NewQueryPanel(a, "Script")
+				a.panels.AddPanel(qp)
+				defer qp.Close()
+				qp.database, qp.profile = "previous-db", "previous-profile"
+				previous := &db.ServerConn{Opts: config.Connection{Server: "previous-server"}}
+				qp.conn = previous
+				doneCalls, connectedCalls := 0, 0
+				var attemptCtx context.Context
+				a.dialQueryPanelUsing(t.Context(), qp,
+					config.Connection{Server: "panicking-dial", Database: "attempt-db"}, "", nil,
+					func(err error) bool {
+						doneCalls++
+						if err == nil {
+							t.Error("panic completed without an error")
+						}
+						return true
+					}, func() { connectedCalls++ },
+					func(ctx context.Context, _ config.Connection, _ db.Role) (*db.ServerConn, error) {
+						attemptCtx = ctx
+						panic("query-dial-panic")
+					})
+				synctest.Wait()
+				var newerCtx context.Context
+				var newerSeq int
+				switch outcome {
+				case "superseded":
+					newerCtx, newerSeq = qp.connectRun.Begin(t.Context())
+					qp.connectingTo, qp.connectingDB = "newer-dial", "newer-db"
+				case "closed":
+					qp.Close()
+				}
+				a.drainPending()
+				if !strings.Contains(a.statusText, "query-dial-panic") {
+					t.Fatal("panic was not reported globally")
+				}
+				if connectedCalls != 0 || qp.conn != previous || qp.session != nil ||
+					qp.database != "previous-db" || qp.profile != "previous-profile" {
+					t.Fatal("panic changed the previous connection identity or attached resources")
+				}
+				if outcome == "superseded" {
+					if doneCalls != 0 || newerCtx.Err() != nil ||
+						qp.connectingTo != "newer-dial" || qp.connectingDB != "newer-db" {
+						t.Fatal("obsolete panic repaired the newer attempt")
+					}
+					if !qp.connectRun.Done(newerSeq) {
+						t.Fatal("obsolete panic consumed the newer token")
+					}
+					return
+				}
+				wantDone := 0
+				if outcome == "current" {
+					wantDone = 1
+				}
+				if doneCalls != wantDone || attemptCtx.Err() == nil ||
+					qp.connectingTo != "" || qp.connectingDB != "" {
+					t.Fatalf("panic left its connection attempt latched: done=%d, ctx=%v, target=%q, db=%q",
+						doneCalls, attemptCtx.Err(), qp.connectingTo, qp.connectingDB)
+				}
+				if outcome == "current" {
+					retried := false
+					a.dialQueryPanelUsing(t.Context(), qp, config.Connection{Server: "retry"}, "", nil,
+						func(err error) bool {
+							retried = err != nil
+							return true
+						}, nil,
+						func(context.Context, config.Connection, db.Role) (*db.ServerConn, error) {
+							return nil, errors.New("retry failed normally")
+						})
+					synctest.Wait()
+					a.drainPending()
+					if !retried || qp.connectingTo != "" {
+						t.Fatal("next connection attempt did not complete normally")
+					}
+					if !previous.IsOpen() || qp.conn != previous || qp.database != "previous-db" {
+						t.Fatal("failed retry discarded the previous connection")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestReviewClosedQueryDropsPendingConnectDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestApp()
+		qp := NewQueryPanel(a, "Script")
+		a.panels.AddPanel(qp)
+		a.dialQueryPanel(context.Background(), qp, config.Connection{
+			Server: "invalid-auth.no-network", AuthMethod: -1,
+		}, "", nil, nil, nil)
+		synctest.Wait()
+		qp.Close()
+		a.setStatus("Script closed")
+		a.drainPending()
+		if a.statusText != "Script closed" || qp.connectingTo != "" {
+			t.Fatal("closed Script target accepted its pending connection completion")
+		}
+	})
+}
+
+func TestReviewSuccessfulQueryDialClosesObsoleteResources(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "live", true: "closed"}[closed], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state := fakeResponse{match: "@@TRANCOUNT", cols: 3,
+					rows: [][]driver.Value{{int64(61), "master", int64(0)}}}
+				sc, inst := newGConn(t, state)
+				defer sc.Close()
+				pool := sc.Server.DB()
+				a := newTestApp()
+				qp := NewQueryPanel(a, "Script")
+				a.panels.AddPanel(qp)
+				defer func() {
+					qp.Close()
+					a.drainPending()
+					synctest.Wait()
+				}()
+				doneCalls, connectedCalls := 0, 0
+				opts := config.Connection{Server: "scripted-query"}
+				a.dialQueryPanelUsing(t.Context(), qp, opts, "", nil, func(err error) bool {
+					doneCalls++
+					if err != nil {
+						t.Errorf("successful dial delivered an error: %v", err)
+					}
+					return true
+				}, func() { connectedCalls++ },
+					func(ctx context.Context, got config.Connection, role db.Role) (*db.ServerConn, error) {
+						if got.Server != opts.Server || role != db.RoleQuery || ctx.Err() != nil {
+							t.Error("query dial lost its options, role or live context")
+						}
+						return sc, nil
+					})
+				synctest.Wait()
+				if len(inst.Reads("@@TRANCOUNT")) != 1 || pool.Stats().InUse != 1 {
+					t.Fatalf("dial did not successfully open and lease a query session: pool=%+v, queries=%v",
+						pool.Stats(), inst.Queries())
+				}
+				inst.Rescript([]fakeResponse{state, {match: ""}})
+				if closed {
+					qp.Close()
+					a.setStatus("Script closed")
+				}
+				a.drainPending()
+				synctest.Wait()
+				a.drainPending()
+				if closed {
+					if sc.IsOpen() || pool.Stats().OpenConnections != 0 || pool.Stats().InUse != 0 {
+						t.Fatalf("obsolete delivery leaked its connection or session: open=%v, pool=%+v",
+							sc.IsOpen(), pool.Stats())
+					}
+					if qp.conn != nil || qp.session != nil || doneCalls != 0 || connectedCalls != 0 ||
+						a.statusText != "Script closed" {
+						t.Fatal("obsolete success attached resources or ran a completion callback")
+					}
+				} else if qp.conn != sc || qp.session == nil || qp.session.Lost() ||
+					qp.session.SPID() != 61 || qp.database != "master" || !sc.IsOpen() ||
+					doneCalls != 1 || connectedCalls != 1 || pool.Stats().InUse != 1 {
+					t.Fatal("current success did not retain its live session and connection")
+				}
+			})
+		})
+	}
+}
+
+func TestReviewClosedEntraQueryRejectsPhaseStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestApp()
+		qp := NewQueryPanel(a, "Script")
+		index := a.panels.AddPanel(qp)
+		d := a.connectDialog()
+		opts := config.Connection{
+			Server: "invalid-auth.no-network", AuthMethod: config.AuthEntraDeviceCode,
+			ExtraProperties: "missing-equals",
+		}
+		d.PreFill(&opts)
+		d.ShowForQueryPanel(qp, nil)
+		d.ButtonGroup().RunFocused()
+		d.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0))
+		a.requestClosePanel(index)
+		if d.Visible() || a.panelHosted(qp) {
+			t.Fatal("Connect cancellation or Query close did not finish")
+		}
+		a.setStatus("Script closed")
+		synctest.Wait()
+		a.drainPending()
+		if a.statusText != "Script closed" {
+			t.Fatalf("abandoned sign-in replaced current status: %s", a.statusText)
+		}
+	})
+}
+
+func TestReviewSignInPhaseRequiresLiveContext(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "live", true: "canceled"}[canceled], func(t *testing.T) {
+			a := newTestApp()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			err := a.signInPhase(ctx, config.Connection{
+				Server: "invalid-auth.no-network", AuthMethod: config.AuthEntraDeviceCode,
+				ExtraProperties: "missing-equals",
+			}, func(string) { calls++ })
+			if err == nil {
+				t.Fatal("malformed options did not terminate sign-in locally")
+			}
+			if canceled {
+				cancel()
+			}
+			a.setStatus("Current work")
+			a.drainPending()
+			if canceled {
+				if calls != 0 || a.statusText != "Current work" {
+					t.Fatal("canceled phase still updated global status or its callback")
+				}
+			} else if calls != 1 || !strings.HasPrefix(a.statusText, "Signing in to Microsoft Entra") {
+				t.Fatal("live phase notification was lost")
+			}
+		})
+	}
+}
+
 // newTestApp builds an App for connection lifecycle tests, with no screen or
 // event loop.
 func newTestApp() *App {
@@ -19,6 +250,7 @@ func newTestApp() *App {
 	a.wireTasks()
 	a.explorer = NewObjectExplorer(a)
 	a.panels = layout.NewPanelManager()
+	a.panels.SetFramed(true)
 	installDialog(a, dialogs.NewConfirmDialog())
 	installDialog(a, dialogs.NewTypedConfirmDialog())
 	// handleKey and handleMouse query it, as App.buildUI guarantees it exists.
@@ -124,8 +356,9 @@ func TestExplorerRootShowsSavedProfile(t *testing.T) {
 			panelConn := &db.ServerConn{Opts: sc.CloneOpts()}
 			panelConn.Opts.Database = "otherdb"
 			qp.conn, qp.database = panelConn, "otherdb"
-			if got := qp.connInfoText(); !strings.HasPrefix(got, "finance-prod | sa | otherdb") {
-				t.Errorf("query connection bar = %q, want it to lead with the profile name", got)
+			qp.updateConnectionHeader()
+			if got := qp.connectionHeader.Left; !strings.HasPrefix(got, "finance-prod | sa | otherdb") {
+				t.Errorf("query connection header = %q, want it to lead with the profile name", got)
 			}
 			if got := a.queryPanelProfile(qp, panelConn); got != "finance-prod" {
 				t.Errorf("Reconnect's profile = %q, want the panel's kept", got)

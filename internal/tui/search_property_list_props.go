@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -77,18 +78,12 @@ func pageSearchProperties(sc *db.ServerConn, dbName string, find func(context.Co
 			if err != nil {
 				return nil, nil, err
 			}
-			loaded := make([]*searchPropertyEdit, len(props))
-			for k, x := range props {
-				loaded[k] = &searchPropertyEdit{prop: x}
-			}
+			loaded := slicex.Map(props, func(x gosmo.SearchProperty) *searchPropertyEdit { return &searchPropertyEdit{prop: x} })
 			edits := newPendingEdits(databaseCollation(p.Database()), loaded,
 				func(e *searchPropertyEdit) string { return e.prop.Name }, nil, nil)
 			rowsFor := func() [][]string {
 				vis := edits.Visible()
-				out := make([]gosmo.SearchProperty, len(vis))
-				for k, e := range vis {
-					out[k] = e.prop
-				}
+				out := slicex.Map(vis, func(e *searchPropertyEdit) gosmo.SearchProperty { return e.prop })
 				return searchPropertyRows(out)
 			}
 			grid := controls.NewDataGrid()
@@ -98,10 +93,11 @@ func pageSearchProperties(sc *db.ServerConn, dbName string, find func(context.Co
 			nameField := propsheet.Text("Property name", "", 30)
 			guidField := propsheet.Text("Property set GUID", "", 38)
 			intField := propsheet.Text("Property int ID", "", 10)
+			intField.SetInputKind(widgets.InputDigits)
 			descField := propsheet.Text("Description", "", 40)
-			for _, r := range []*propsheet.TextRow{nameField, guidField, intField, descField} {
-				r.SetDirtyTracked(false)
-			}
+			// Tracked, though only Add reads them: an untracked row is never validated.
+			nameField.SetValidate(propsheet.NotAdded("property", "Add"))
+			refuseUnadded("Add", guidField, intField, descField)
 			hint := propsheet.Hint()
 
 			addBtn := widgets.NewButton("Add", func() {

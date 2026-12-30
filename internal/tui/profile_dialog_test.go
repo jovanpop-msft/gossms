@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/config"
 	dbconn "github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/theme"
 	"github.com/radix29/tuikit/tuikittest"
 )
 
@@ -15,13 +17,47 @@ func typeProfileName(d *ProfileDialog, s string) {
 	}
 }
 
+func TestProfileAllowBindingAppliesOfferedIdentityAndCancelsDraft(t *testing.T) {
+	d := withScreen(NewProfileDialog(), tuikittest.NewScreen(100, 30))
+	var accepted []config.AllowClass
+	show := func() {
+		d.ShowProfile(config.Connection{Server: "s", Profile: "dev", MaxAllow: config.AllowRead},
+			func(_ string, allow config.AllowClass) error {
+				accepted = append(accepted, allow)
+				return nil
+			})
+	}
+	d.allowChoice.SetValues([]config.AllowClass{config.AllowAdmin, config.AllowRead})
+	show()
+	if d.allow() != config.AllowRead {
+		t.Fatal("profile prefill selected an index from AllAllowClasses rather than the offered value")
+	}
+	d.HandleKey(key(tcell.KeyTab))
+	d.HandleKey(key(tcell.KeyF4))
+	d.HandleKey(key(tcell.KeyUp))
+	if !d.ddAllow.OverlayActive() || d.allow() != config.AllowAdmin || len(accepted) != 0 {
+		t.Fatal("allow browsing committed the draft or used the wrong option identity")
+	}
+	d.HandleKey(key(tcell.KeyEscape))
+	d.HandleKey(key(tcell.KeyEscape))
+	show()
+	if d.allow() != config.AllowRead || len(accepted) != 0 {
+		t.Fatal("cancelled allow draft leaked into the next showing")
+	}
+	d.allowChoice.Select(config.AllowAdmin)
+	d.HandleKey(key(tcell.KeyEnter))
+	if len(accepted) != 1 || accepted[0] != config.AllowAdmin || d.Visible() {
+		t.Fatal("OK did not deliver the typed draft ceiling")
+	}
+}
+
 // openProfile selects History row i and presses Profile....
 func openProfile(t *testing.T, d *ConnectDialog, i int) *ProfileDialog {
 	t.Helper()
 	d.history.SetSelected(i)
 	d.applyHistory(i)
-	d.btnFocus = connectBtnProfile
-	d.doButton()
+	d.ButtonGroup().SetFocusedID(connectBtnProfile)
+	d.ButtonGroup().RunFocused()
 	pd := d.app.profileDialog()
 	if !pd.Visible() {
 		t.Fatal("Profile... did not open the Profile dialog")
@@ -46,8 +82,8 @@ func TestConnectProfileNamesTheSelectedConnection(t *testing.T) {
 	// Row 1 is "older" (History is most recent first): not the first row, so a
 	// dialog ignoring the selection fails.
 	pd := openProfile(t, d, 1)
-	if pd.conn != "older,1433,,sa" || pd.fName.Value() != "" || pd.allow() != config.AllowAdmin {
-		t.Fatalf("dialog opened on %q, name %q, allow %q", pd.conn, pd.fName.Value(), pd.allow())
+	if pd.connection.Text() != "older,1433,,sa" || pd.fName.Value() != "" || pd.allow() != config.AllowAdmin {
+		t.Fatalf("dialog opened on %q, name %q, allow %q", pd.connection.Text(), pd.fName.Value(), pd.allow())
 	}
 	typeProfileName(pd, "dev")
 	// F4 opens the list, as in the Connect dialog; Enter there picks the item
@@ -71,7 +107,7 @@ func TestConnectProfileNamesTheSelectedConnection(t *testing.T) {
 	pd.HandleKey(key(tcell.KeyBacktab))
 	pd.HandleKey(key(tcell.KeyEnter))
 	if pd.Visible() {
-		t.Fatalf("OK left the dialog open: %q", pd.status)
+		t.Fatalf("OK left the dialog open: %q", pd.status.Text())
 	}
 
 	got, err := d.app.cfg.ProfileByName("dev")
@@ -121,7 +157,7 @@ func TestConnectDeleteProfileRetitlesShownDetailsWithoutReload(t *testing.T) {
 	}
 	d.history.SetSelected(0)
 	d.deleteSelectedHistory()
-	answerConfirm(t, d.app, false)
+	answerDelete(t, d.app, false)
 	if db.title != "sql.example.com — Tables" || db.Title() != "Object Explorer Details" {
 		t.Fatalf("deleted profile left a stale caption: %q", db.title)
 	}
@@ -143,8 +179,8 @@ func TestConnectProfileRefusesBadAndDuplicateNames(t *testing.T) {
 	for _, name := range []string{"DEV", "-x", "a b"} {
 		pd.fName.SetValue(name)
 		pd.HandleKey(key(tcell.KeyEnter))
-		if !pd.Visible() || pd.status == "" {
-			t.Errorf("%q: closed %v, status %q — want it refused in place", name, !pd.Visible(), pd.status)
+		if !pd.Visible() || pd.status.Text() == "" {
+			t.Errorf("%q: closed %v, status %q — want it refused in place", name, !pd.Visible(), pd.status.Text())
 		}
 	}
 	if p, _ := d.app.cfg.ProfileByName("dev"); p.Server != "a" {
@@ -182,11 +218,11 @@ func TestConnectProfileClears(t *testing.T) {
 
 func TestConnectProfileIsGatedWithoutASelection(t *testing.T) {
 	d := twoPaneConnectDialog(t)
-	if !d.buttonsDisabled()[connectBtnProfile] {
+	if d.ButtonGroup().Enabled(connectBtnProfile) {
 		t.Fatal("Profile... is live with no History row")
 	}
-	d.btnFocus = connectBtnProfile
-	d.doButton()
+	d.ButtonGroup().SetFocusedID(connectBtnProfile)
+	d.ButtonGroup().RunFocused()
 	if d.app.profileDialog().Visible() {
 		t.Error("a gated Profile... opened the dialog")
 	}
@@ -200,8 +236,8 @@ func TestProfileDialogButtonRowByKeyboard(t *testing.T) {
 	typeProfileName(pd, "x")
 	pd.HandleKey(key(tcell.KeyTab))
 	pd.HandleKey(key(tcell.KeyTab))
-	if !pd.ring.OnButtons() || pd.ring.BtnFocus != 0 {
-		t.Fatalf("two Tabs: onButtons %v btn %d, want OK", pd.ring.OnButtons(), pd.ring.BtnFocus)
+	if !pd.ButtonsFocused() || pd.FocusedButton() != 0 {
+		t.Fatalf("two Tabs: onButtons %v btn %d, want OK", pd.ButtonsFocused(), pd.FocusedButton())
 	}
 	pd.HandleKey(key(tcell.KeyRight))
 	pd.HandleKey(key(tcell.KeyEnter)) // Cancel
@@ -255,14 +291,12 @@ func TestProfileDialogClickOpensTheAllowedOperationsList(t *testing.T) {
 	if !pd.ddAllow.OverlayActive() {
 		t.Fatal("a click on the drop-down did not leave its list open")
 	}
-	if pd.ring.Focused() != focusable(pd.ddAllow) {
+	if !pd.ddAllow.Focused() || pd.fName.Focused() {
 		t.Error("the click did not focus the drop-down")
 	}
 }
 
-// The list overlays the button row, so a pick's held button dragged onto OK
-// must not accept: the list sees the press before ConsumeOutsideClick, and
-// RingMouse calls TrackPress ahead of it so the button row knows the press.
+// The list owns its press through release, even when dragged onto OK.
 func TestProfileDialogDragFromAListPickDoesNotPressOK(t *testing.T) {
 	pd, scr, accepts := showProfileOnScreen(t)
 	b := pd.ddAllow.Bounds()
@@ -301,15 +335,150 @@ func TestProfileDialogDragOutOfTheNameFieldDoesNotPressOK(t *testing.T) {
 	}
 }
 
-// The wheel inside the box is left to the host (dialogs.RingMouse), and one
-// outside it is swallowed by the modal.
-func TestProfileDialogLeavesTheWheelToTheHost(t *testing.T) {
+func TestProfileDialogKeepsTheWheelInsideTheModal(t *testing.T) {
 	pd, _, _ := showProfileOnScreen(t)
 	b := pd.fName.Bounds()
-	if mouseAt(pd, b.X+1, b.Y, tcell.WheelDown) {
-		t.Error("a wheel tick inside the box was spoken for")
+	if !mouseAt(pd, b.X+1, b.Y, tcell.WheelDown) {
+		t.Error("a wheel tick inside the form leaked to the host")
 	}
 	if !mouseAt(pd, 0, 0, tcell.WheelDown) {
 		t.Error("a wheel tick outside the modal box leaked")
+	}
+}
+
+func TestProfileDialogClearsRefusalOnEveryNameEdit(t *testing.T) {
+	for _, edit := range []string{"key", "cut", "paste"} {
+		t.Run(edit, func(t *testing.T) {
+			pd := withScreen(NewProfileDialog(), tuikittest.NewScreen(100, 40))
+			pd.ShowProfile(config.Connection{Server: "a", Profile: "dev"}, func(string, config.AllowClass) error {
+				return errRefused
+			})
+			pd.HandleKey(key(tcell.KeyEnter))
+			if !pd.Visible() || pd.status.Text() == "" {
+				t.Fatal("fixture did not refuse the name")
+			}
+			target := pd.FocusedClipboardTarget()
+			if target != pd.fName {
+				t.Fatal("name field lost focus on refusal")
+			}
+			target.SelectAll()
+			switch edit {
+			case "key":
+				typeProfileName(pd, "new")
+			case "cut":
+				target.Cut()
+			case "paste":
+				target.Paste("new")
+			}
+			if pd.status.Text() != "" || pd.fName.Value() == "dev" {
+				t.Fatal("editing the name left a stale refusal")
+			}
+		})
+	}
+}
+
+func TestProfileDialogNativeRowsRetainLayoutAndLiveErrorStyle(t *testing.T) {
+	pd, scr, _ := showProfileOnScreen(t)
+	inner := pd.InnerRect()
+	if name, allow := pd.fName.Bounds(), pd.ddAllow.Bounds(); name.X != inner.X+1 ||
+		name.Y != inner.Y+3 || allow.X != name.X || allow.Y != name.Y+1 {
+		t.Fatalf("field positions changed: name=%+v allow=%+v", name, allow)
+	}
+	if !strings.Contains(scr.Row(inner.Y+6), "gossms profile test <name>") ||
+		!strings.Contains(scr.Row(inner.Y+7), "An empty name") {
+		t.Fatal("native form lost the profile guidance")
+	}
+	pd.fName.SetValue("-invalid")
+	pd.HandleKey(key(tcell.KeyEnter))
+	palette := *theme.Active()
+	defer theme.SetPalette(palette)
+	for _, p := range []theme.Palette{theme.Default, theme.MCRetro, theme.Light, theme.Classic, theme.Norton} {
+		theme.SetPalette(p)
+		pd.Draw(scr)
+		x, y, ok := scr.Find(pd.status.Text())
+		if !ok || y != pd.ButtonRowY()-2 {
+			t.Fatal("native form lost or moved the validation error")
+		}
+		if scr.StyleAt(x, y).GetForeground() != theme.Active().DialogError {
+			t.Fatal("validation error did not follow the live palette")
+		}
+	}
+}
+
+func TestProfileDialogRetiresNameDragOnResizeAndHidesClipboard(t *testing.T) {
+	pd, scr, accepts := showProfileOnScreen(t)
+	typeProfileName(pd, "prod")
+	b := pd.fName.Bounds()
+	mouseAt(pd, pd.fName.InputX()+1, b.Y, tcell.Button1)
+	scr.SetSize(60, 18)
+	pd.Relayout()
+	pd.Draw(scr)
+	x, y := pd.ButtonRowStartX(profileButtons)+2, pd.ButtonRowY()
+	mouseAt(pd, x, y, tcell.Button1)
+	if *accepts != 0 || !pd.Visible() {
+		t.Fatal("resized field drag activated OK")
+	}
+	mouseAt(pd, x, y, tcell.ButtonNone)
+	mouseAt(pd, x, y, tcell.Button1)
+	if *accepts != 1 || pd.Visible() {
+		t.Fatal("fresh press after resize did not accept")
+	}
+	if pd.FocusedClipboardTarget() != nil ||
+		pd.FocusClipboardTargetAt(pd.fName.InputX()+1, pd.fName.Bounds().Y) {
+		t.Fatal("hidden profile retained a clipboard target")
+	}
+}
+
+// New then Profile... names the connection being typed, never the saved one
+// that was highlighted: it once renamed that one (localhost's "SqlServer"
+// profile became the name meant for 127.0.0.1). The name is saved with the
+// connection once it succeeds, and choosing a saved row leaves New.
+func TestConnectProfileAfterNewNamesTheNewConnection(t *testing.T) {
+	scratchConfigHome(t)
+	d := twoPaneConnectDialog(t, config.Connection{Server: `localhost\SQLEXPRESS`, User: "rust"})
+	if err := d.app.cfg.SetProfile(d.historyConns[0].GeneratedName(), "SqlServer", config.AllowAdmin); err != nil {
+		t.Fatal(err)
+	}
+	d.ButtonGroup().Run(connectBtnNew)
+	d.fServer.SetValue(`127.0.0.1\SQLEXPRESS`)
+	d.fUser.SetValue("rust")
+	d.ButtonGroup().Run(connectBtnProfile)
+	pd := d.app.profileDialog()
+	if pd.connection.Text() != `127.0.0.1\SQLEXPRESS,1433,,rust` || pd.fName.Value() != "" {
+		t.Fatalf("Profile... opened on %q named %q, want the new connection, unnamed", pd.connection.Text(), pd.fName.Value())
+	}
+	typeProfileName(pd, "sqlserver")
+	pd.HandleKey(key(tcell.KeyEnter))
+	if !pd.Visible() || !strings.Contains(pd.status.Text(), "already used") {
+		t.Fatalf("a name the saved connection has was taken: visible %v, %q", pd.Visible(), pd.status.Text())
+	}
+	pd.fName.SetValue("Loopback")
+	pd.HandleKey(key(tcell.KeyEnter))
+	if pd.Visible() || !d.newRow(d.history.Selected()) {
+		t.Fatalf("OK: visible %v, selected row %d", pd.Visible(), d.history.Selected())
+	}
+	if l := d.historyItems[0]; l != "[Loopback]" {
+		t.Errorf("[NEW] row reads %q, want the profile name alone", l)
+	}
+	d.newAttemptFailed(d.connectOptions()) // what a failed Connect reports
+	if l := d.historyItems[0]; !strings.HasPrefix(l, "[Loopback] ") || !strings.HasSuffix(l, ",1433,,rust") || !d.isNew {
+		t.Errorf("after a failed Connect the row reads %q (isNew %v), want the name then the connection", l, d.isNew)
+	}
+	if c := d.app.cfg.Connections[0]; c.Profile != "SqlServer" {
+		t.Fatalf("the saved connection was renamed to %q", c.Profile)
+	}
+	d.app.rememberConnection(d.connectOptions()) // what a successful Connect saves
+	if got, err := d.app.cfg.ProfileByName("Loopback"); err != nil || got.Server != `127.0.0.1\SQLEXPRESS` {
+		t.Fatalf("ProfileByName(Loopback) = %+v, %v", got, err)
+	}
+	if got, err := d.app.cfg.ProfileByName("SqlServer"); err != nil || got.Server != `localhost\SQLEXPRESS` {
+		t.Fatalf("ProfileByName(SqlServer) = %+v, %v", got, err)
+	}
+
+	d.reloadHistory()
+	d.history.SetSelected(2)
+	d.applyHistory(2)
+	if d.isNew || d.fServer.Value() != `localhost\SQLEXPRESS` || d.historyConns[d.history.Selected()].Profile != "SqlServer" {
+		t.Fatalf("choosing a saved row: isNew %v, form %q, highlight %+v", d.isNew, d.fServer.Value(), d.historyConns[d.history.Selected()])
 	}
 }

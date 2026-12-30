@@ -19,7 +19,7 @@ type dataTypeKind int
 
 const (
 	dataTypeVariable      dataTypeKind = iota + 1 // DECLARE @v [AS] ‸, each comma-separated @v after it
-	dataTypeTableVariable                         // DECLARE @t TABLE ( column definitions
+	dataTypeTableVariable                         // DECLARE @t TABLE ( and CREATE TYPE … AS TABLE ( column definitions
 	dataTypeColumn                                // ALTER TABLE … ADD c ‸, ALTER TABLE … ALTER COLUMN c ‸
 	dataTypeConversion                            // CAST(… AS ‸, TRY_CAST, CONVERT(‸, TRY_CONVERT
 	dataTypeParse                                 // PARSE/TRY_PARSE: number and date/time targets only
@@ -43,6 +43,9 @@ func dataTypePosition(buf []rune, tokens []sqlparse.Token, from int) (kind dataT
 	if len(tokens) >= 2 && keywordIs(tokens[0], "CREATE") && keywordIs(tokens[1], "TYPE") {
 		if nameEnd := ddlNameEnd(tokens, 2); nameEnd < len(tokens) && keywordIs(tokens[nameEnd], "FROM") {
 			return dataTypeAliasBase, tokens[nameEnd+1:]
+		} else if nameEnd+2 < len(tokens) && keywordIs(tokens[nameEnd], "AS") && keywordIs(tokens[nameEnd+1], "TABLE") &&
+			tokens[nameEnd+2].Kind == sqlparse.TokenParenOpen {
+			return dataTypeTableVariable, tokens[nameEnd+3:]
 		}
 		return 0, nil
 	}
@@ -178,6 +181,9 @@ func declareTypePosition(buf []rune, tokens []sqlparse.Token, from int) (dataTyp
 	if declare < 0 || keywordStatementStart(buf, tokens[declare].Start, from) != tokens[declare].Start {
 		return 0, nil
 	}
+	if value, _ := assignmentValue(buf, tokens[declare].Start+len("DECLARE"), from); value {
+		return 0, nil // an initializer: "= (" opens no type length
+	}
 	start, depth := declare+1, 0
 	for i := start; i < len(tokens); i++ {
 		switch tokens[i].Kind {
@@ -220,9 +226,18 @@ func dataTypeChoices(buf []rune, tokens []sqlparse.Token, from int, types ddlTyp
 	}
 	switch kind {
 	case dataTypeTableVariable:
-		choices, handled = ddlColumnDefinitionChoices(rest, types)
+		choices, handled = ddlColumnDefinitionChoices(rest, types, false)
 		return choices, true, handled
 	case dataTypeColumn:
+		if len(rest) >= 2 && (keywordIs(rest[1], "ADD") || keywordIs(rest[1], "DROP")) {
+			// ALTER COLUMN c ADD MASKED WITH (FUNCTION = ‸) / DROP MASKED: the
+			// masks of c's type where the catalog has it, else every one.
+			typ := ""
+			if types.columnType != nil {
+				typ = types.columnType(tokens, rest[0].Text)
+			}
+			return ddlAlterMaskChoices(rest[2:], typ), true, true
+		}
 		// ADD may start a constraint or another table element instead.
 		column, depth := rest, 0
 		for i, tok := range rest {
@@ -242,7 +257,7 @@ func dataTypeChoices(buf []rune, tokens []sqlparse.Token, from int, types ddlTyp
 				func(word string) bool { return keywordIs(column[0], word) }) {
 			return nil, false, false
 		}
-		choices, handled = ddlColumnDefinitionChoices(column, types)
+		choices, handled = ddlColumnDefinitionChoices(column, types, true)
 		return choices, true, handled
 	case dataTypeConversion, dataTypeParse, dataTypeAliasBase:
 		system := ddlDataTypes(types.fabric)
@@ -270,7 +285,7 @@ func dataTypeChoices(buf []rune, tokens []sqlparse.Token, from int, types ddlTyp
 			return []string{"USING"}, false, true
 		}
 		if kind == dataTypeAliasBase {
-			return ddlNullabilityChoices(rest, ddlTypes{fabric: types.fabric}), true, true
+			return ddlNullabilityChoices(rest, ddlTypes{fabric: types.fabric}, false), true, true
 		}
 		return nil, false, true
 	case dataTypeVariable:

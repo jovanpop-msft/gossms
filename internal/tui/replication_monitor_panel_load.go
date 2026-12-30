@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // replication_monitor_panel_load.go is Replication Monitor's reads: the snapshot
@@ -139,10 +142,7 @@ func readReplicationSnapshot(ctx context.Context, srv *gosmo.Server) (rmSnapshot
 		if len(snap.failed) == 1 {
 			return rmSnapshot{}, snap.failed[0].err
 		}
-		errs := make([]error, len(snap.failed))
-		for i, f := range snap.failed {
-			errs[i] = fmt.Errorf("%s: %w", f.db, f.err)
-		}
+		errs := slicex.Map(snap.failed, func(f rmDBFailure) error { return fmt.Errorf("%s: %w", f.db, f.err) })
 		return rmSnapshot{}, errors.Join(errs...)
 	}
 	if len(snap.pubs) == 0 && len(snap.failed) == 0 {
@@ -176,6 +176,11 @@ func readDistribution(ctx context.Context, dd *gosmo.DistributionDatabase) ([]rm
 // procedures name each publication's agents and each subscription's, so the join
 // is by agent name; subscriptions are matched to publications by publisher,
 // database and name, compared without regard to case.
+//
+// sp_replmonitorhelppublication keeps the previous row's agent name for a
+// publication that has no such agent, so a listed agent of another publication
+// is not this one's: its name is dropped too, or the agent grid would report it
+// missing.
 func joinReplication(dd *gosmo.DistributionDatabase, mpubs []gosmo.MonitorPublication,
 	msubs []gosmo.MonitorSubscription, agents []*gosmo.ReplicationAgent) []rmPub {
 	byName := make(map[string]*gosmo.ReplicationAgent, len(agents))
@@ -192,6 +197,12 @@ func joinReplication(dd *gosmo.DistributionDatabase, mpubs []gosmo.MonitorPublic
 	idx := make(map[string]int, len(mpubs))
 	for _, m := range mpubs {
 		p := rmPub{dd: dd, mon: m, snapshot: agent(m.SnapshotAgent), logReader: agent(m.LogReaderAgent)}
+		if a := p.snapshot; a != nil && rmKey(a.Publisher, a.PublisherDB, a.Publication) != p.key() {
+			p.snapshot, p.mon.SnapshotAgent = nil, ""
+		}
+		if a := p.logReader; a != nil && rmKey(a.Publisher, a.PublisherDB) != rmKey(m.Publisher, m.PublisherDB) {
+			p.logReader, p.mon.LogReaderAgent = nil, ""
+		}
 		idx[p.key()] = len(out)
 		out = append(out, p)
 	}
@@ -200,10 +211,7 @@ func joinReplication(dd *gosmo.DistributionDatabase, mpubs []gosmo.MonitorPublic
 		if !ok {
 			continue
 		}
-		name := s.DistributionAgent
-		if name == "" {
-			name = s.MergeAgent
-		}
+		name := cmp.Or(s.DistributionAgent, s.MergeAgent)
 		out[i].subs = append(out[i].subs, rmSub{mon: s, agent: agent(name)})
 	}
 	slices.SortStableFunc(out, func(a, b rmPub) int { return strings.Compare(a.key(), b.key()) })
@@ -291,11 +299,20 @@ func (r rmAgentRow) cells() []string {
 			c[7] = rmSeconds(s.Latency)
 		}
 		if s.TimeToExpiration != nil {
-			c[8] = strconv.Itoa(*s.TimeToExpiration) + " h"
+			c[8] = rmExpiresIn(*s.TimeToExpiration)
 		}
 		c[9] = strings.Join(s.Warning.Warnings(), "; ")
 	}
 	return c
+}
+
+// rmExpiresIn is the hours a subscription has left. The procedure keeps counting
+// below zero once the retention period is over.
+func rmExpiresIn(hours int) string {
+	if hours <= 0 {
+		return "Expired"
+	}
+	return strconv.Itoa(hours) + " h"
 }
 
 // rmDelivered is what a run delivered: commands, or a merge's rows each way.
@@ -360,6 +377,8 @@ func rmErrorText(errs []gosmo.ReplicationError) string {
 // selection.
 func (p *ReplicationMonitorPanel) Refresh() {
 	if !p.app.isConnected(p.conn) {
+		p.snapRead.Abandon()
+		p.busy = false
 		p.applySnapshot(rmSnapshot{note: "Not connected"}, nil)
 		return
 	}
@@ -408,7 +427,9 @@ func paneReadPanicked(l *latest, seq int, g *controls.DataGrid) {
 // applySnapshot puts a read on screen, on the publication the user had (or the
 // one the panel was opened for), and cascades to the panes below.
 func (p *ReplicationMonitorPanel) applySnapshot(snap rmSnapshot, err error) {
-	prev := p.selectedPubKey()
+	if key := p.selectedPubKey(); key != "" {
+		p.lastPub = key
+	}
 	// A note grid's one column was widened to fit it; carrying that width over to the
 	// Status column is what redrawGrid would do.
 	wasNote := p.snap.note != ""
@@ -428,10 +449,7 @@ func (p *ReplicationMonitorPanel) applySnapshot(snap rmSnapshot, err error) {
 		p.showAgents(false)
 		return
 	}
-	rows := make([][]string, len(snap.pubs))
-	for i, pub := range snap.pubs {
-		rows[i] = pub.cells()
-	}
+	rows := slicex.Map(snap.pubs, func(pub rmPub) []string { return pub.cells() })
 	if wasNote {
 		p.pubsGrid.SetData(rmPubColumns, rows)
 	} else {
@@ -444,7 +462,7 @@ func (p *ReplicationMonitorPanel) applySnapshot(snap rmSnapshot, err error) {
 			keep = false
 		}
 		p.wantPubDB, p.wantPub = "", ""
-	} else if i := slices.IndexFunc(snap.pubs, func(x rmPub) bool { return x.key() == prev }); i >= 0 {
+	} else if i := slices.IndexFunc(snap.pubs, func(x rmPub) bool { return x.key() == p.lastPub }); i >= 0 {
 		p.pubsGrid.SetSelectedRow(i)
 	} else {
 		keep = false
@@ -468,8 +486,16 @@ func (p *ReplicationMonitorPanel) summary() string {
 }
 
 // pubIndexByName finds a publication by database and name, as an Object
-// Explorer node names it.
+// Explorer node names it. A distributor may serve another publisher with the
+// same two names, so the one published by the panel's own server, which is the
+// node's, wins.
 func (p *ReplicationMonitorPanel) pubIndexByName(dbName, pub string) int {
+	if p.conn != nil && p.conn.Server != nil {
+		own := rmKey(p.conn.Server.Name(), dbName, pub)
+		if i := slices.IndexFunc(p.snap.pubs, func(x rmPub) bool { return x.key() == own }); i >= 0 {
+			return i
+		}
+	}
 	want := rmKey(dbName, pub)
 	return slices.IndexFunc(p.snap.pubs, func(x rmPub) bool { return rmKey(x.mon.PublisherDB, x.mon.Publication) == want })
 }
@@ -515,10 +541,7 @@ func (p *ReplicationMonitorPanel) showAgents(keep bool) {
 	if pub != nil {
 		p.agentRows = agentRowsFor(*pub)
 	}
-	rows := make([][]string, len(p.agentRows))
-	for i, r := range p.agentRows {
-		rows[i] = r.cells()
-	}
+	rows := slicex.Map(p.agentRows, func(r rmAgentRow) []string { return r.cells() })
 	if keep {
 		redrawGrid(p.agentsGrid, rmAgentColumns, rows)
 	} else {
@@ -559,6 +582,13 @@ func (p *ReplicationMonitorPanel) loadSessions(keep bool) {
 		}
 		p.loadActions(false)
 		return
+	}
+	p.actionRead.Abandon()
+	if !keep {
+		p.sessions = nil
+		p.sessionsGrid.SetData(rmSessionColumns, nil)
+		p.actions = nil
+		p.actionsGrid.SetData(rmActionColumns, nil)
 	}
 	agent := row.agent
 	hours, filter := rmWindows[p.windowIdx].hours, gosmo.AllReplSessions
@@ -641,7 +671,7 @@ func (p *ReplicationMonitorPanel) selectedSession() *rmSessionRow {
 // behind each one that names an error.
 func (p *ReplicationMonitorPanel) loadActions(keep bool) {
 	row, sess := p.selectedAgentRow(), p.selectedSession()
-	if row == nil || row.agent == nil || sess == nil || !p.app.isConnected(p.conn) {
+	if row == nil || row.agent == nil || sess == nil || !p.sessionRead.Idle() || !p.app.isConnected(p.conn) {
 		p.actionRead.Abandon()
 		p.actions = nil
 		p.actionsGrid.SetData(rmActionColumns, nil)
@@ -692,11 +722,40 @@ func readActions(ctx context.Context, agent *gosmo.ReplicationAgent, s gosmo.Rep
 	return rows, nil
 }
 
+// sameAction is where old[i] is in rows, -1 when it is gone. Actions are listed
+// newest first, so a running session adds them above the cursor. One logged twice
+// with the same time and message is told apart by its place from the oldest end.
+func sameAction(old []rmActionRow, i int, rows []rmActionRow) int {
+	if i < 0 || i >= len(old) {
+		return -1
+	}
+	want := old[i].a
+	same := func(r rmActionRow) bool { return r.a.Time.Equal(want.Time) && r.a.Message == want.Message }
+	n := 0
+	for _, r := range old[i:] {
+		if same(r) {
+			n++
+		}
+	}
+	for j, r := range slices.Backward(rows) {
+		if same(r) {
+			if n--; n == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}
+
 func (p *ReplicationMonitorPanel) applyActions(rows []rmActionRow, err error, keep bool) {
 	if err != nil {
 		p.actions = nil
 		p.actionsGrid.SetError(displayError(err))
 		return
+	}
+	at := -1
+	if keep {
+		at = sameAction(p.actions, p.actionsGrid.SelectedRow(), rows)
 	}
 	p.actions = rows
 	cells := make([][]string, len(rows))
@@ -709,6 +768,7 @@ func (p *ReplicationMonitorPanel) applyActions(rows []rmActionRow, err error, ke
 	}
 	if keep {
 		redrawGrid(p.actionsGrid, rmActionColumns, cells)
+		p.actionsGrid.SetSelectedRow(max(at, 0))
 	} else {
 		p.actionsGrid.SetData(rmActionColumns, cells)
 	}

@@ -19,6 +19,22 @@ var ungatedWritablePages = map[string]string{
 	// ALTER ANY USER in each mapped database — a different answer per row of
 	// the grid, which one page-level banner cannot state. See loginPropPages.
 	"pageLoginUserMapping": "per-row database rights; one page-level banner would be wrong",
+	// ALTER [SERVER] ROLE r ADD/DROP MEMBER is permitted per role; the pages lock
+	// the rows the login may not change (role_row_locks.go).
+	"pageLoginServerRoles": "per-row role rights, locked on the row",
+	"pageUserMembership":   "per-row role rights, locked on the row",
+	// One role each, but which right decides depends on the role, so the page
+	// carries propPage.refusal instead (TestRoleMembersPagesAskAboutTheirRole).
+	"pageServerRoleMembers": "asks about its role through refusal",
+	"pageRoleMembers":       "asks about its role through refusal",
+	// The catalog's rights are per object and beyond gate.Right: ssisRefusal,
+	// which TestSSISPagesAreRefusedToASQLLogin checks on each.
+	"pageSSISCatalogGeneral": "asks the catalog through refusal",
+	"pageSSISDescription":    "asks the catalog through refusal",
+	"pageSSISVariables":      "asks the catalog through refusal",
+	"pageSSISParameters":     "asks the catalog through refusal",
+	"pageSSISReferences":     "asks the catalog through refusal",
+	"pageSSISPermissions":    "asks the catalog through refusal",
 }
 
 // TestEveryWritablePropertyPageIsGated.
@@ -39,7 +55,7 @@ var ungatedWritablePages = map[string]string{
 //   - a page returning nil or a `func(context.Context) error { return nil }`
 //     apply is read-only (Effective Permissions is the example);
 //   - a page built by another page builder — either by delegating its load
-//     (pageLoginSecurables wraps pagePrincipalServerPermissions) or by being
+//     (pagePrincipalSecurables wraps pagePrincipalServerPermissions) or by being
 //     returned outright (pageRoleGeneral returns roleGeneralPage) — is not
 //     mounted itself. The wrapper inherits its writability and is checked in
 //     its place, which is where the withRequires call belongs;

@@ -10,7 +10,7 @@ import (
 	"github.com/radix29/gossms/internal/config"
 )
 
-// A1: adding an Object Explorer family means touching a dozen switches and
+// Adding an Object Explorer family means touching a dozen switches and
 // maps. nodeKinds (tree_node_kinds.go) holds what a type is, one row per
 // type; this test checks every row is filled and agrees with the tables that
 // stay in feature files — childLoaders and filterProps. A new NodeType fails
@@ -92,10 +92,14 @@ var filterableFolderSet = map[NodeType]bool{
 	NodeFullTextCatalogs:            true,
 	NodeFullTextStoplists:           true,
 	NodeSearchPropertyLists:         true,
+	NodePolicies:                    true,
+	NodeSystemPolicies:              true,
+	NodePolicyConditions:            true,
+	NodeSystemPolicyConditions:      true,
 }
 
-// portableBullet is the types whose Portable glyph is the shared bullet on
-// purpose: '⁞' is not guaranteed to render everywhere (see objectIconPortable).
+// portableBullet is the types whose Portable glyph deliberately stays the
+// shared bullet instead of the Symbols diamond (see objectIconPortable).
 var portableBullet = map[NodeType]bool{
 	NodeColumn:     true,
 	NodeViewColumn: true,
@@ -172,11 +176,12 @@ func TestEveryNodeTypeIsWired(t *testing.T) {
 		}
 		switch k.class {
 		case kindFolder:
-			// NodeSchemaGroup's children come from regrouping its folder's, never
-			// from a loader.
-			if hasLoader == (nt == NodeSchemaGroup) {
+			// Schema groups reuse their folder's children; the other virtual
+			// folders exist only in the Details selector, never in the tree.
+			virtual := nt == NodeSchemaGroup || nt == NodeSchemaPermissions || nt == NodeFunctionParameters
+			if hasLoader == virtual {
 				t.Errorf("%s: childLoaders entry = %v — a folder needs one or it expands to "+
-					"nothing; a schema group must have none", name(nt), hasLoader)
+					"nothing; a virtual folder must have none", name(nt), hasLoader)
 			}
 			if k.emoji != 0 || k.symbol != 0 {
 				t.Errorf("%s is a folder with object glyphs — nodeIcon never draws them", name(nt))

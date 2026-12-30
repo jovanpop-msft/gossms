@@ -10,6 +10,7 @@ import (
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/db"
 	fabricdata "github.com/radix29/gossms/internal/fabricdw"
+	"github.com/radix29/gossms/internal/query"
 	fabricui "github.com/radix29/gossms/internal/tui/fabricdw"
 	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/charts"
@@ -24,6 +25,47 @@ var amFabricHistoryLabels = fabricui.HistoryLabels
 
 const amFabricInterval = fabricui.Interval
 
+func (pt *amProcTab) fabricBlock() bool {
+	return pt.am.conn.IsFabricDW() && pt == pt.am.blk
+}
+
+func (pt *amProcTab) runName() string {
+	if pt.fabricBlock() {
+		return "Fabric DW blocking (" + pt.am.warehouse + ")"
+	}
+	return pt.proc.Qualified(pt.loc)
+}
+
+func (pt *amProcTab) refreshFabricBlock() {
+	conn, warehouse := pt.conn, pt.am.warehouse
+	pt.busy = true
+	pt.setStatus("Reading " + pt.runName() + "...")
+	pt.am.buildTools()
+	pt.am.app.safegoRepair("reading Fabric blocking", pt.panicRepair, func() {
+		snapshot, err := fabricdata.ReadBlocking(conn.Server.Context(), conn.Server, warehouse)
+		var result *query.Result
+		if err != nil {
+			result = &query.Result{Messages: []query.Message{{Text: err.Error(), IsError: true}}}
+		} else {
+			result = fabricui.BlockingResult(snapshot)
+		}
+		pt.am.app.postAndWake(func() {
+			if !pt.am.app.panelHosted(pt.am) || pt.conn != conn {
+				return
+			}
+			if err != nil {
+				pt.applyResult(result)
+				return
+			}
+			pt.credit = fabricui.BlockingCredit
+			if snapshot.IdleTextUnavailable {
+				pt.credit += " Idle SQL text unavailable."
+			}
+			pt.applyResult(result)
+		})
+	})
+}
+
 type amFabricFeed struct {
 	amFeed
 	fabricui.State
@@ -33,11 +75,17 @@ type amFabricFeed struct {
 
 func (am *ActivityMonitor) initFabric() {
 	am.fabric.State = fabricui.NewState(fabricui.Host{
-		Post:       am.app.postAndWake,
-		Hosted:     func() bool { return am.app.panelHosted(am) },
-		Animate:    am.app.animateUntil,
-		Changed:    func() { am.tooltip = nil; am.invalidateView(); am.buildTools() },
-		ShowMenu:   am.app.contextMenu.Show,
+		Post:    am.app.postAndWake,
+		Hosted:  func() bool { return am.app.panelHosted(am) },
+		Animate: am.app.animateUntil,
+		Changed: func() { am.tooltip = nil; am.invalidateView(); am.buildTools() },
+		Menu:    am.app.contextMenu,
+		Source: func() any {
+			return struct {
+				warehouse string
+				tab       amTab
+			}{am.warehouse, am.tab}
+		},
 		SetHistory: am.setFabricHistory,
 	})
 	am.fabric.amFeed = amFeed{
@@ -47,6 +95,7 @@ func (am *ActivityMonitor) initFabric() {
 	am.tab = amTabFabricPools
 	am.fabric.HistoryIndex = slices.Index(amFabricHistories, 24*time.Hour)
 	am.warehouse = am.app.activityMonitorWarehouse(am.conn)
+	am.fabric.BindControls()
 }
 
 func (a *App) activityMonitorEnabled() bool {
@@ -176,15 +225,18 @@ func (am *ActivityMonitor) stopFabricPoller() {
 }
 
 func (am *ActivityMonitor) resizeFabric() {
+	if !am.tab.fabricTab() {
+		return
+	}
 	v := am.buildFabricView()
-	columns := fabricui.FabricColumns(am.viewRect.W, v)
+	columns := fabricui.FabricColumns(am.viewport().View.W, v)
 	// Shared buckets must fit both chart sets before switching tabs.
 	v.WarehouseActivity = !v.WarehouseActivity
-	columns = min(columns, fabricui.FabricColumns(am.viewRect.W, v))
+	columns = min(columns, fabricui.FabricColumns(am.viewport().View.W, v))
 	if columns > 0 {
 		// Keep the largest observed gutter until the window changes, so numeric
 		// auto-scaling cannot make plots and scroll positions oscillate.
-		am.fabric.Gutter = max(am.fabric.Gutter, am.viewRect.W-2-columns)
+		am.fabric.Gutter = max(am.fabric.Gutter, am.viewport().View.W-2-columns)
 	}
 	if columns == am.fabric.Columns {
 		return
@@ -228,7 +280,7 @@ func (am *ActivityMonitor) showFabricPinDetails() bool {
 		return false
 	}
 	p := am.tooltip
-	if am.canvasKey.gen != am.viewGen {
+	if key, ok := am.canvas().RenderedKey(); !ok || key.gen != am.viewGen {
 		return true
 	}
 	rows := []PropertyRow{
@@ -239,13 +291,17 @@ func (am *ActivityMonitor) showFabricPinDetails() bool {
 	for _, row := range p.Rows {
 		rows = append(rows, PropertyRow{Key: row.Label, Value: row.Value})
 	}
-	for _, hit := range am.hits {
+	for _, hit := range am.canvas().PlotHits() {
 		if hit.Title != p.Chart {
 			continue
 		}
 		for i, series := range hit.Series {
 			value := hit.Value(series, hit.Bucket(p.Col))
-			rows[firstSeries+i].Value = fabricdata.FormatFabricNumber(value)
+			if am.tab == amTabFabricPools {
+				rows[firstSeries+i].Value = fabricdata.FormatPoolNumber(value)
+			} else {
+				rows[firstSeries+i].Value = fabricdata.FormatFabricNumber(value)
+			}
 		}
 		break
 	}
@@ -254,16 +310,16 @@ func (am *ActivityMonitor) showFabricPinDetails() bool {
 }
 
 func (am *ActivityMonitor) buildFabricView() fabricui.FabricView {
-	return am.fabric.BuildView(am.header(), am.warehouse, am.tab == amTabFabricWarehouse)
-}
-
-func (am *ActivityMonitor) fabricHeader() fabricui.FabricView {
-	return am.fabric.Header(am.header(), am.warehouse)
+	return am.fabric.BuildView(am.warehouse, am.tab == amTabFabricWarehouse)
 }
 
 func (am *ActivityMonitor) buildFabricControls(history int) {
+	page, ok := am.group.ActiveContent().(*amCanvasPage)
+	if !ok || history < 0 {
+		return
+	}
 	am.fabric.BuildControls(fabricui.ToolbarLayout{
-		Bounds: am.rect, Rect: am.toolRect, History: am.tools.Cells[history].Rect,
+		Extra: page.extra, History: am.tools.Cells[history].Rect,
 		PoolTab: am.tab == amTabFabricPools,
 	})
 }
@@ -272,8 +328,8 @@ func (am *ActivityMonitor) fabricTimes() []string {
 	chart := ""
 	if am.tooltip != nil {
 		chart = am.tooltip.Chart
-	} else if len(am.hits) > 0 {
-		chart = am.hits[0].Title
+	} else if len(am.canvas().PlotHits()) > 0 {
+		chart = am.canvas().PlotHits()[0].Title
 	}
 	return am.fabric.Times(chart)
 }

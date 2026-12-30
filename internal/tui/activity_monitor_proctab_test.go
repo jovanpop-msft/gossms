@@ -2,10 +2,13 @@ package tui
 
 import (
 	"database/sql/driver"
+	"errors"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode"
 
@@ -13,11 +16,164 @@ import (
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/query"
 	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/controls"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/dialogs"
 )
+
+func TestBlockDisplaySetSwapsHostAndElapsedTimeWithoutChangingRawResult(t *testing.T) {
+	for _, waitColumn := range []string{"waittime", "waittime (ms)"} {
+		t.Run(waitColumn, func(t *testing.T) {
+			cases := []struct{ ms, want string }{
+				{"0", "00:00:00"}, {"999", "00:00:00"}, {"83000", "00:01:23"},
+				{"97510000", "27:05:10"}, {"NULL", "NULL"}, {"N/A", "N/A"},
+			}
+			set := query.ResultSet{
+				Columns:     []string{"blktree", "type", "hostname", "sql text", "wait resource", "command", waitColumn, "blocking_spid"},
+				ColumnTypes: []string{"nvarchar", "nvarchar", "nvarchar", "xml", "nvarchar", "nvarchar", "bigint", "int"},
+				Truncated:   true,
+			}
+			for i, tc := range cases {
+				set.Rows = append(set.Rows, []string{"193", "LCK_M_S", "host", "<?query --select 1--?>", "OBJECT", "SELECT", tc.ms, "192"})
+				if tc.ms == "NULL" {
+					set.MarkNull(i, 6)
+				}
+			}
+			display := blockDisplaySet(set)
+			if display.Columns[2] != "wait time" || display.Columns[3] != "sql text" || display.Columns[6] != "hostname" {
+				t.Fatalf("unexpected display columns: %v", display.Columns)
+			}
+			for i, tc := range cases {
+				if display.Rows[i][2] != tc.want || display.Rows[i][6] != "host" ||
+					display.IsNull(i, 2) != (tc.ms == "NULL") {
+					t.Fatalf("display row %d = %v, NULL=%v", i, display.Rows[i], display.IsNull(i, 2))
+				}
+				if set.Rows[i][6] != tc.ms || set.Rows[i][2] != "host" || set.Columns[6] != waitColumn {
+					t.Fatal("presentation changed the original millisecond result")
+				}
+			}
+			if display.ColumnTypes[3] != "xml" || display.ColumnTypes[2] != "nvarchar" || !display.Truncated {
+				t.Fatal("projection lost XML type, display type or truncation metadata")
+			}
+		})
+	}
+}
+
+func TestBlockCellHoverIsSharedAcrossEnginesButNotOtherTabs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fabric bool
+		tab    amTab
+		want   bool
+	}{
+		{"SQL Server Block", false, amTabBlock, true},
+		{"Fabric Block", true, amTabBlock, true},
+		{"Sessions unchanged", false, amTabSessions, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var am *ActivityMonitor
+			if tc.fabric {
+				am = newFabricActivityMonitor(t)
+				am.tab = amTabBlock
+				am.blk.grid = am.blk.newGrid()
+			} else {
+				am = hostedProcMonitor(t, tc.tab)
+			}
+			am.app.cfg.MaxCellLength = 12
+			am.SetBounds(0, 0, 110, 30)
+			pt := am.procTab()
+			pt.applyResult(&query.Result{Sets: []query.ResultSet{{
+				Columns: []string{"blktree", "type", "hostname", "sql text", "wait resource", "command", "waittime", "blocking_spid"},
+				Rows:    [][]string{{"193", "LCK_M_S", "host", "SELECT some_really_long_command FROM table_name LAST_TOKEN", "OBJECT", "SELECT", "83000", "192"}},
+			}}})
+			rows := amRender(am, 110, 30)
+			header := rows[pt.gridRect.Y]
+			at := strings.Index(header, "sql text")
+			if at < 0 {
+				t.Fatalf("SQL text header is not visible: %q", header)
+			}
+			x := core.DisplayWidth(header[:at])
+			if am.HandleMouse(tcell.NewEventMouse(x, pt.gridRect.Y+2, tcell.ButtonNone, 0)) {
+				t.Fatal("hover claimed the panel's input")
+			}
+			if got := amRowsContain(amRender(am, 110, 30), "LAST_TOKEN"); got != tc.want {
+				t.Fatalf("full command hover visible=%v, want %v", got, tc.want)
+			}
+			if am.OverlayActive() || pt.grid.SelectedRow() != 0 {
+				t.Fatal("hover interfered with panel routing or selection")
+			}
+		})
+	}
+}
+
+// Sessions hovers sp_WhoIsActive's sql_text as the bare statement: the XML
+// wrapper's "<?query --" line stays out of the hint. Other columns don't hover.
+func TestSessionsSQLTextHoverDropsTheQueryWrapper(t *testing.T) {
+	am := hostedProcMonitor(t, amTabSessions)
+	am.app.cfg.MaxCellLength = 12
+	am.SetBounds(0, 0, 110, 30)
+	pt := am.procTab()
+	pt.applyResult(&query.Result{Sets: []query.ResultSet{{
+		Columns:     []string{"session_id", "sql_text", "login_name"},
+		ColumnTypes: []string{"smallint", "xml", "nvarchar(128)"},
+		Rows: [][]string{{"57", "<?query --\r\nSELECT some_really_long_command FROM table_name LAST_TOKEN\r\n--?>",
+			"a_really_long_login_name_TAIL"}},
+	}}})
+	hover := func(column string) []string {
+		header := amRender(am, 110, 30)[pt.gridRect.Y]
+		at := strings.Index(header, column)
+		if at < 0 {
+			t.Fatalf("%s header is not visible: %q", column, header)
+		}
+		am.HandleMouse(tcell.NewEventMouse(core.DisplayWidth(header[:at])+1, pt.gridRect.Y+2, tcell.ButtonNone, 0))
+		return amRender(am, 110, 30)
+	}
+	rows := hover("sql_text")
+	if !amRowsContain(rows, "LAST_TOKEN") {
+		t.Fatal("sql_text hover does not show the full statement")
+	}
+	// Below the hovered row: the cell itself still shows the raw XML.
+	if tip := rows[pt.gridRect.Y+3:]; amRowsContain(tip, "?query") || amRowsContain(tip, "--?>") {
+		t.Fatalf("sql_text hover kept the XML wrapper:\n%s", strings.Join(rows, "\n"))
+	}
+	if amRowsContain(hover("login_name"), "_TAIL") {
+		t.Fatal("a column other than sql_text hovers")
+	}
+}
+
+// Show Value on Sessions' sql_text opens the statement, unwrapped from
+// sp_WhoIsActive's "<?query --" … "--?>", in an unconnected SQL editor.
+func TestSessionsSQLTextShowValueOpensTheUnwrappedStatement(t *testing.T) {
+	am := hostedProcMonitor(t, amTabSessions)
+	text := "SELECT 1\r\nFROM sys.objects"
+	am.sess.applyResult(&query.Result{Sets: []query.ResultSet{{
+		Columns: []string{"session_id", "sql_text"}, ColumnTypes: []string{"smallint", "xml"},
+		Rows: [][]string{{"57", "<?query --\r\n" + text + "\r\n--?>"}},
+	}}})
+	am.sess.grid.SetSelectedCell(0, 1)
+	before := am.app.panels.Count()
+	am.sess.grid.ShowValue()
+	if am.app.panels.Count() != before+1 || am.sess.grid.OverlayActive() {
+		t.Fatal("Show Value on sql_text did not open a new editor pane")
+	}
+	qp, ok := am.app.panels.ActivePanel().(*QueryPanel)
+	if !ok {
+		t.Fatalf("active panel is %T, want *QueryPanel", am.app.panels.ActivePanel())
+	}
+	if qp.conn != nil {
+		t.Fatal("the statement's editor pane was connected to a server")
+	}
+	if got := qp.editor.Text(); strings.Contains(got, "?query") || strings.Contains(got, "--?>") ||
+		!strings.Contains(got, "FROM sys.objects") {
+		t.Fatalf("editor text = %q, want the statement without its XML wrapper", got)
+	}
+	if qp.lang != format.LangSQL {
+		t.Fatalf("editor language = %v, want SQL", qp.lang)
+	}
+}
 
 // procResult is one run shaped like sp_block's.
 func procResult() *query.Result {
@@ -56,6 +212,68 @@ var procTabs = []struct {
 }{
 	{"Block", amTabBlock},
 	{"Sessions", amTabSessions},
+}
+
+func TestActivityMonitorProcRefreshRetriesPreparation(t *testing.T) {
+	for _, tab := range procTabs {
+		for _, installFailure := range []bool{false, true} {
+			name := tab.name + "/lookup"
+			if installFailure {
+				name = tab.name + "/install"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					am := hostedProcMonitor(t, tab.tab)
+					pt := am.procTab()
+					lookup := "object_id('master.dbo." + pt.proc.MasterName + "', 'P')"
+					failed := []fakeResponse{{match: lookup, err: errors.New("preparation denied")}}
+					if installFailure {
+						failed = []fakeResponse{
+							{match: lookup, cols: 2, rows: [][]driver.Value{{false, false}}},
+							{match: "exec tempdb.sys.sp_executesql @stmt", err: errors.New("installation denied")},
+						}
+					}
+					conn, inst := newGConn(t, failed...)
+					pt.conn = conn
+					pt.resolveProc()
+					drainUntil(t, am.app, func() bool { return !pt.busy }, "failed preparation")
+					if pt.loc != activity.ProcNone || len(inst.Reads(lookup)) != 1 {
+						t.Fatal("fixture did not fail one preparation attempt")
+					}
+					amRune(am, 'r')
+					drainUntil(t, am.app, func() bool { return !pt.busy }, "explicit preparation retry")
+					if len(inst.Reads(lookup)) != 2 {
+						t.Fatal("Refresh did not retry preparation on the retained connection")
+					}
+					synctest.Wait()
+					am.app.drainPending()
+					if len(inst.Reads(lookup)) != 2 {
+						t.Fatal("failed preparation retried without an explicit Refresh")
+					}
+					gate := make(chan struct{})
+					release := sync.OnceFunc(func() { close(gate) })
+					defer release()
+					inst.Rescript([]fakeResponse{
+						{match: lookup, cols: 2, rows: [][]driver.Value{{true, false}}, block: gate},
+						{match: "from master.sys.sql_modules", cols: 1, rows: [][]driver.Value{{pt.proc.Script(activity.ProcMaster)}}},
+						{match: pt.proc.Exec(activity.ProcMaster, pt.optionsOn()...), cols: 1, rows: [][]driver.Value{{"recovered"}}},
+					})
+					amRune(am, 'r')
+					synctest.Wait()
+					amRune(am, 'r')
+					if !pt.busy || len(inst.Reads(lookup)) != 3 {
+						t.Fatal("busy preparation accepted a duplicate Refresh")
+					}
+					release()
+					drainUntil(t, am.app, func() bool { return !pt.busy && !pt.sampleAt.IsZero() }, "recovered procedure result")
+					if pt.loc != activity.ProcMaster || pt.conn != conn || pt.result == nil ||
+						len(pt.result.Sets) != 1 || pt.result.Sets[0].Rows[0][0] != "recovered" {
+						t.Fatal("Refresh did not recover and execute using the existing connection")
+					}
+				})
+			})
+		}
+	}
 }
 
 // A run's rows and row count reach the screen.
@@ -242,6 +460,32 @@ func TestActivityMonitorProcTabInstallButtonGating(t *testing.T) {
 	}
 }
 
+// An open More item for Install acts only on the tab and write it was opened
+// for: not on the other procedure's Install, nor on an Update.
+func TestActivityMonitorInstallItemIsForItsOwnProcedure(t *testing.T) {
+	install := func(am *ActivityMonitor) *controls.ToolCell {
+		t.Helper()
+		am.procTab().conn, am.procTab().busy = am.conn, false
+		am.buildTools()
+		for i := range am.tools.Cells {
+			if c := &am.tools.Cells[i]; strings.HasSuffix(c.Label, " in master") {
+				return c
+			}
+		}
+		t.Fatal("no Install or Update cell")
+		return nil
+	}
+	am := hostedProcMonitor(t, amTabBlock)
+	block := install(am).ID
+	am.setTab(amTabSessions)
+	sessions := install(am).ID
+	am.procTab().loc, am.procTab().masterStale = activity.ProcMaster, true
+	update := install(am).ID
+	if block == "" || sessions == "" || update == "" || block == sessions || sessions == update {
+		t.Errorf("IDs block %q, sessions %q, update %q; want three commands", block, sessions, update)
+	}
+}
+
 // The grid gets arrows, but Tab stays the panel's so the keyboard can leave.
 func TestActivityMonitorProcTabKeyRouting(t *testing.T) {
 	am := hostedProcMonitor(t, amTabBlock)
@@ -314,7 +558,7 @@ func TestActivityMonitorSessionsUsesWhoIsActive(t *testing.T) {
 // A tempdb copy an earlier gossms installed is replaced when its stored
 // definition differs, and left alone when it matches: the copy lives until a
 // restart, so without this a fixed body never reaches a server that already
-// has one (review plan 2026-10-16, U1).
+// has one.
 func TestActivityMonitorProcTabReplacesAStaleTempDBCopy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -483,6 +727,10 @@ func TestKillProcessIsGatedOnAlterAnyConnection(t *testing.T) {
 // The confirmation names the session the server reports now, opens on No,
 // and Yes sends KILL for the selected row's session.
 func TestKillProcessConfirmsThenKills(t *testing.T) {
+	synctest.Test(t, testKillProcessConfirmsThenKills)
+}
+
+func testKillProcessConfirmsThenKills(t *testing.T) {
 	am, pt, inst := killTarget(t, sessionRow("SSMS", 4242))
 	a := am.app
 	killItem(t, pt).Action()
@@ -492,13 +740,27 @@ func TestKillProcessConfirmsThenKills(t *testing.T) {
 			t.Errorf("confirmation %q does not name %q", a.confirmDialog().Message(), want)
 		}
 	}
+	beforeNo := len(inst.Queries())
+	original := pt.result
 	answerConfirm(t, a, false) // Enter on the opening focus
-	if got := killStatements(inst); len(got) != 0 {
-		t.Fatalf("Enter on the opening focus killed: %q; No must be the default", got)
+	if a.progressDialog().Running() {
+		t.Fatal("Enter on the opening focus started a termination job")
+	}
+	synctest.Wait()
+	a.drainPending()
+	synctest.Wait()
+	if len(inst.Queries()) != beforeNo || pt.result != original || pt.busy {
+		t.Fatal("default No read an identity, wrote, refreshed or removed a row")
 	}
 
 	killItem(t, pt).Action()
 	drainUntil(t, a, a.confirmDialog().Visible, "the kill confirmation")
+	fresh := sessionRow("SSMS", 4242)
+	fresh[5], fresh[6], fresh[8], fresh[10] = "running", int64(17), int64(12345), "SELECT another batch"
+	inst.Rescript([]fakeResponse{
+		{match: "WHERE  s.session_id = @p1", arg: "57", cols: 29, rows: [][]driver.Value{fresh}},
+		{match: "usp_block", cols: 2, colNames: []string{"blktree", "sql text"}},
+	})
 	a.confirmDialog().HandleKey(tcell.NewEventKey(tcell.KeyLeft, "", tcell.ModNone))
 	a.confirmDialog().HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
 	drainUntil(t, a, func() bool { return a.statusText == "Session 57 killed" }, "the kill to finish")
@@ -542,18 +804,19 @@ func TestKillProcessRefusesTheMonitorsOwnSession(t *testing.T) {
 	drainUntil(t, am.app, am.app.confirmDialog().Visible, "the kill confirmation")
 }
 
-// A session that ended since the grid was filled is said so, not killed —
-// its id may be reused by the time anyone answers.
-func TestKillProcessOfAnEndedSession(t *testing.T) {
+// A missing fresh identity may mean termination, visibility loss or a scope
+// change. None of those allows killing the cached session ID.
+func TestKillProcessOfAnUnavailableSession(t *testing.T) {
 	am, pt, inst := killTarget(t, nil)
 	a := am.app
 	killItem(t, pt).Action()
-	drainUntil(t, a, a.alertDialog().Visible, "the ended-session alert")
-	if !strings.Contains(a.alertDialog().Message(), "Session 57 has ended") {
+	drainUntil(t, a, func() bool { return a.alertDialog().Visible() && !pt.busy }, "the unavailable-session alert and refresh")
+	if !strings.Contains(a.alertDialog().Message(), "Session 57 was not found") ||
+		strings.Contains(a.alertDialog().Message(), "has ended") {
 		t.Errorf("alert = %q", a.alertDialog().Message())
 	}
 	if a.confirmDialog().Visible() || len(killStatements(inst)) != 0 {
-		t.Error("an ended session was offered for killing")
+		t.Error("an unavailable session was offered for killing")
 	}
 }
 
@@ -621,7 +884,7 @@ func TestActivityMonitorSessionsOptionSwitches(t *testing.T) {
 
 	pt.busy = true
 	am.buildTools()
-	for _, c := range am.tools.Cells[1 : 1+len(pt.proc.Options)] {
+	for _, c := range am.tools.Cells[:len(pt.proc.Options)] {
 		if !c.Disabled {
 			t.Errorf("%q stays live while a run is in flight", c.Label)
 		}

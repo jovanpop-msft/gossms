@@ -95,7 +95,6 @@ func TestToolsMenuAndToolbarRefreshForSelectedConnection(t *testing.T) {
 			a.menuBar.HandleKey(tcell.NewEventKey(tcell.KeyRight, "", tcell.ModNone))
 		}
 		a.menuBar.Draw(s)
-		a.toolbar.Draw(s)
 		a.menuBar.DrawOverlay(s)
 		for _, label := range []string{"Activity Monitor", "XEvent Profiler", "Replication Monitor"} {
 			x, y, present := s.Find(label)
@@ -234,7 +233,7 @@ func TestCloseEnabledRespectsClosable(t *testing.T) {
 
 // TestSaveEnabledReflectsActiveQueryPanel is representative of every other
 // Query-menu item gated on a.activeQueryPanel() != nil alone (Execute,
-// Execute at Cursor, Refresh IntelliSense Cache, Estimated Execution Plan,
+// Refresh IntelliSense Cache, Estimated Execution Plan,
 // Results To Text/Grid/File) — they all share the identical predicate, so
 // this one case stands in for the rest rather than repeating it verbatim.
 func TestSaveEnabledReflectsActiveQueryPanel(t *testing.T) {

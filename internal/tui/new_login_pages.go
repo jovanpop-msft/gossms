@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/propsheet"
 )
 
@@ -68,10 +70,7 @@ const nloginNoMappable = "(None)"
 func buildNewLoginGeneralPage(sc *db.ServerConn, pf *nloginPrefetch) (*propsheet.Form, propApply, *propsheet.TextRow) {
 	nameField := propsheet.Text("Login name", "", 30)
 	sources := nloginSourcesFor(sc)
-	labels := make([]string, len(sources))
-	for i, src := range sources {
-		labels[i] = src.label
-	}
+	labels := slicex.Map(sources, func(src nloginSource) string { return src.label })
 	authRow := propsheet.Radio("Authentication", labels, 0)
 	source := func() gosmo.LoginSource { return sources[authRow.Selected()].source }
 
@@ -212,7 +211,9 @@ func mappedNoun(src gosmo.LoginSource) string {
 // buildNewLoginServerRolesPage reuses Login Properties' Server Roles page idiom
 // (pageLoginServerRoles, login_props.go) minus the "already a member" diff: the
 // login doesn't exist, so every checked row is a pending ADD. public is excluded
-// (implicit, mandatory membership; see nloginDBRoles).
+// (implicit, mandatory membership; see nloginDBRoles). A role the login may not
+// change is locked there and here: its refusal would arrive after the login was
+// created.
 func buildNewLoginServerRolesPage(sc *db.ServerConn, pf *nloginPrefetch, loginName func() string) (*propsheet.Form, propApply) {
 	var toggleable []*gosmo.ServerRole
 	for _, r := range pf.serverRoles {
@@ -230,32 +231,30 @@ func buildNewLoginServerRolesPage(sc *db.ServerConn, pf *nloginPrefetch, loginNa
 	}
 	rolesGrid := propsheet.NewToggleGrid([]string{"Member", "Role", "Impact"}, []int{0}, 10)
 	rolesGrid.SetRows(text, values)
+	caps := sc.Capabilities()
+	locked := lockRoleRows(rolesGrid, len(toggleable), func(i int) bool {
+		return gate.MayChangeServerRoleMembers(caps, toggleable[i])
+	})
 
 	roleNameStatic := propsheet.Static("Role name", "")
 	descStatic := propsheet.Static("Description", "")
-	syncFromSelection := func(row int) {
-		if row < 0 || row >= len(toggleable) {
-			roleNameStatic.SetValue("")
-			descStatic.SetValue("")
-			return
-		}
+	detail := propsheet.NewStaticBlock(roleNameStatic, descStatic)
+	detail.BindGrid(rolesGrid.Grid, func(row int) []string {
 		r := toggleable[row]
-		roleNameStatic.SetValue(r.Name)
-		descStatic.SetValue(ratings[r.Name].description)
-	}
-	rolesGrid.Grid.OnSelectRow = syncFromSelection
-	if len(toggleable) > 0 {
-		syncFromSelection(0)
-	}
+		return []string{r.Name, ratings[r.Name].description}
+	})
 
-	f := propsheet.NewForm(
-		propsheet.Section("Server role membership"),
-		rolesGrid,
+	rows := []propsheet.Row{propsheet.Section("Server role membership"), rolesGrid}
+	if len(locked) > 0 {
+		rows = append(rows, propsheet.Note(serverRolesLockedNote))
+	}
+	rows = append(rows,
 		propsheet.Note("public is granted to every login automatically and cannot be removed."),
 		propsheet.Section("Selected role"),
 		roleNameStatic, descStatic,
 		propsheet.Note("Membership in sysadmin grants unrestricted control over the SQL Server instance."),
 	)
+	f := propsheet.NewForm(rows...)
 
 	apply := func(ctx context.Context) error {
 		name := loginName()
@@ -283,6 +282,9 @@ type nloginMapRow struct {
 	schema    string
 	roleNames []string
 	roles     []bool
+
+	// roleLocked is nloginDBRoles.roleLocked.
+	roleLocked []bool
 
 	// schemaNames is the database's own schema list for the Default schema picker,
 	// held per row because it differs per database.
@@ -312,14 +314,14 @@ func defaultSchemaFor(names []string) string {
 // unmapped, and only checked rows get an apply-time CREATE USER/ALTER ROLE ADD
 // MEMBER.
 func buildNewLoginUserMappingPage(sc *db.ServerConn, pf *nloginPrefetch, loginName func() string) (*propsheet.Form, propApply) {
-	rows := make([]*nloginMapRow, len(pf.dbRoles))
-	for i, dr := range pf.dbRoles {
-		rows[i] = &nloginMapRow{
+	rows := slicex.Map(pf.dbRoles, func(dr nloginDBRoles) *nloginMapRow {
+		return &nloginMapRow{
 			dbName: dr.dbName, schema: defaultSchemaFor(dr.schemaNames),
 			schemaNames: dr.schemaNames,
 			roleNames:   dr.roleNames, roles: make([]bool, len(dr.roleNames)),
+			roleLocked: dr.roleLocked,
 		}
-	}
+	})
 
 	// The User column shows a fixed placeholder rather than loginName(): this page's
 	// Form is built once, synchronously, right after the dialog opens (see
@@ -328,11 +330,9 @@ func buildNewLoginUserMappingPage(sc *db.ServerConn, pf *nloginPrefetch, loginNa
 	// fresh at apply time.
 	const userPlaceholder = "(same as login name)"
 	rowsFor := func() [][]string {
-		out := make([][]string, len(rows))
-		for i, e := range rows {
-			out[i] = []string{mapCell(e.mapped), e.dbName, userPlaceholder, e.schema}
-		}
-		return out
+		return slicex.Map(rows, func(e *nloginMapRow) []string {
+			return []string{mapCell(e.mapped), e.dbName, userPlaceholder, e.schema}
+		})
 	}
 	grid := propsheet.NewCellToggleGrid(userMappingColumns, 0, func() int { return len(rows) },
 		func(row int) { rows[row].mapped = !rows[row].mapped }, rowsFor)
@@ -371,17 +371,17 @@ func buildNewLoginUserMappingPage(sc *db.ServerConn, pf *nloginPrefetch, loginNa
 		schemaPick.SetItems(schemaItemsFor(e.schemaNames))
 		schemaPick.SetSelected(indexOf(schemaPick.Items(), e.schema))
 		setRoleToggles(rolesGrid, e.roleNames, e.roles)
+		lockRoleRows(rolesGrid, len(e.roleLocked), func(i int) bool { return !e.roleLocked[i] })
 	}
 	reload := propsheet.BindGridDetail(grid, userMappingColumns, rowsFor, commitCurrent, syncFromSelection)
+	onDetailEdit([]propsheet.Row{schemaPick}, func() {
+		commitCurrent()
+		redrawGrid(grid, userMappingColumns, rowsFor())
+	})
 
 	mappingRow := propsheet.NewGridRow(grid, 10)
 	mappingRow.DirtyFn = func() bool {
-		for _, e := range rows {
-			if e.mapped {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(rows, func(e *nloginMapRow) bool { return e.mapped })
 	}
 	mappingRow.RevertFn = func() {
 		for _, e := range rows {
@@ -398,7 +398,7 @@ func buildNewLoginUserMappingPage(sc *db.ServerConn, pf *nloginPrefetch, loginNa
 		reload()
 	}
 
-	f := propsheet.NewForm(
+	formRows := []propsheet.Row{
 		propsheet.Section("Users mapped to this login"),
 		mappingRow,
 		propsheet.Note("Space/Enter (or click) on Map toggles a database's user mapping. A newly mapped database uses the login's own name as the username."),
@@ -406,8 +406,16 @@ func buildNewLoginUserMappingPage(sc *db.ServerConn, pf *nloginPrefetch, loginNa
 		dbStatic, schemaPick,
 		propsheet.Section("Database role membership"),
 		rolesGrid,
+	}
+	// Shown when any database has a locked role, not only the selected one: the
+	// form's rows are fixed once built.
+	if slices.ContainsFunc(rows, func(e *nloginMapRow) bool { return slices.Contains(e.roleLocked, true) }) {
+		formRows = append(formRows, propsheet.Note(databaseRolesLockedNote))
+	}
+	formRows = append(formRows,
 		propsheet.Note("Schema/role changes only take effect for a mapped database. Space/Enter (or click) on Member toggles role membership."),
 	)
+	f := propsheet.NewForm(formRows...)
 	f.SetCommit(commitCurrent)
 
 	apply := func(ctx context.Context) error {
@@ -454,7 +462,7 @@ func buildNewLoginUserMappingPage(sc *db.ServerConn, pf *nloginPrefetch, loginNa
 }
 
 // buildNewServerPrincipalSecurablesPage reuses Login Properties' Securables
-// page idiom (pageLoginSecurables, login_props.go): same single SERVER-scope
+// page idiom (pagePrincipalSecurables, login_props.go): same single SERVER-scope
 // securable model and permission-state cycling grid, seeded with no explicit
 // permissions since the principal doesn't exist yet. New Login and New Server
 // Role both use it; principalName returns the typed name of either.
@@ -464,29 +472,17 @@ func buildNewServerPrincipalSecurablesPage(sc *db.ServerConn, principalName func
 		permission string
 		current    gosmo.PermissionState
 	}
-	edits := make([]*secEdit, len(catalog))
-	for i, perm := range catalog {
-		edits[i] = &secEdit{permission: perm}
-	}
+	edits := slicex.Map(catalog, func(perm string) *secEdit { return &secEdit{permission: perm} })
 
 	rowsFor := func() [][]string {
-		rows := make([][]string, len(edits))
-		for i, e := range edits {
-			rows[i] = []string{e.permission, displayPermState(e.current)}
-		}
-		return rows
+		return slicex.Map(edits, func(e *secEdit) []string { return []string{e.permission, displayPermState(e.current)} })
 	}
 	grid := propsheet.NewCellToggleGrid(permissionStateColumns, 1, func() int { return len(edits) },
 		func(row int) { edits[row].current = nextPermState(edits[row].current) }, rowsFor)
 
 	gridRow := propsheet.NewGridRow(grid, 12)
 	gridRow.DirtyFn = func() bool {
-		for _, e := range edits {
-			if e.current != permStateNone {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(edits, func(e *secEdit) bool { return e.current != permStateNone })
 	}
 	gridRow.RevertFn = func() {
 		for _, e := range edits {

@@ -3,8 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/scripting"
@@ -154,24 +156,15 @@ func pageStatisticColumns(sc *db.ServerConn, dbName, schema, table, name string)
 			nullableStatic := propsheet.Static("Nullable", "")
 			computedStatic := propsheet.Static("Computed", "")
 			collationStatic := propsheet.Static("Collation", "")
-			syncFromSelection := func(row int) {
-				if row < 0 || row >= len(statCols) {
-					return
-				}
-				nameStatic.SetValue(statCols[row])
+			detail := propsheet.NewStaticBlock(nameStatic, dataTypeStatic, nullableStatic, computedStatic, collationStatic)
+			detail.BindGrid(grid, func(row int) []string {
 				c, ok := colByName[statCols[row]]
 				if !ok {
-					return
+					return []string{statCols[row]}
 				}
-				dataTypeStatic.SetValue(c.TypeString())
-				nullableStatic.SetValue(boolStr(c.IsNullable))
-				computedStatic.SetValue(boolStr(c.IsComputed))
-				collationStatic.SetValue(orDefault(c.Collation, "n/a"))
-			}
-			grid.OnSelectRow = syncFromSelection
-			if len(statCols) > 0 {
-				syncFromSelection(0)
-			}
+				return []string{statCols[row], c.TypeString(), boolStr(c.IsNullable),
+					boolStr(c.IsComputed), orDefault(c.Collation, "n/a")}
+			})
 
 			f := propsheet.NewForm(
 				propsheet.Section("Statistics columns"),
@@ -201,6 +194,27 @@ func pageStatisticFilter(d *PropDialog, sc *db.ServerConn, dbName, schema, table
 	}
 }
 
+// statisticSamplingMethod describes how the last update actually sampled:
+// rows sampled over rows in the header. Not PersistedSamplePercent, which is
+// only the policy a future automatic update reuses — it once stood in here,
+// so a 50-of-100-row sample read "Sample 0.0 %" (or the persisted policy).
+// An empty header and a zero-row sample are named rather than shown as a
+// rate, and a sample short of full never rounds up to 100 %.
+func statisticSamplingMethod(hdr *gosmo.StatisticHeader) string {
+	switch {
+	case hdr.Updated == "":
+		return "Not yet computed"
+	case hdr.Rows <= 0:
+		return "No rows"
+	case hdr.RowsSampled >= hdr.Rows:
+		return "Full scan"
+	case hdr.RowsSampled <= 0:
+		return "No rows sampled"
+	}
+	pct := math.Floor(float64(hdr.RowsSampled)/float64(hdr.Rows)*1000) / 10
+	return fmt.Sprintf("Sample %.1f %%", pct)
+}
+
 // pageStatisticDetails is Statistics Properties' Details page:
 // DBCC SHOW_STATISTICS ... WITH STAT_HEADER's fields, plus Update
 // Statistics/Script actions that run immediately, independent of
@@ -218,13 +232,7 @@ func pageStatisticDetails(d *PropDialog, sc *db.ServerConn, dbName, schema, tabl
 				return nil, nil, err
 			}
 
-			samplingMethod := "Not yet computed"
-			if hdr.Updated != "" {
-				samplingMethod = fmt.Sprintf("Sample %.1f %%", hdr.PersistedSamplePercent)
-				if hdr.Rows > 0 && hdr.RowsSampled >= hdr.Rows {
-					samplingMethod = "Full scan"
-				}
-			}
+			samplingMethod := statisticSamplingMethod(hdr)
 
 			source := nodeData{Type: NodeStatistic, DBName: dbName, Schema: schema, TableName: table, Name: st.Name}
 			statusRow := propsheet.Static("Last action", "")
@@ -335,21 +343,12 @@ func pageStatisticHistogram(sc *db.ServerConn, dbName, schema, table, name strin
 			rangeStatic := propsheet.Static("Range rows", "")
 			distinctStatic := propsheet.Static("Distinct range rows", "")
 			avgStatic := propsheet.Static("Average range rows", "")
-			syncFromSelection := func(row int) {
-				if row < 0 || row >= len(steps) {
-					return
-				}
+			detail := propsheet.NewStaticBlock(rangeHiStatic, eqStatic, rangeStatic, distinctStatic, avgStatic)
+			detail.BindGrid(grid, func(row int) []string {
 				s := steps[row]
-				rangeHiStatic.SetValue(s.RangeHighKey)
-				eqStatic.SetValue(fmt.Sprintf("%.0f", s.EqRows))
-				rangeStatic.SetValue(fmt.Sprintf("%.0f", s.RangeRows))
-				distinctStatic.SetValue(strconv.FormatInt(s.DistinctRangeRows, 10))
-				avgStatic.SetValue(fmt.Sprintf("%.4f", s.AvgRangeRows))
-			}
-			grid.OnSelectRow = syncFromSelection
-			if len(steps) > 0 {
-				syncFromSelection(0)
-			}
+				return []string{s.RangeHighKey, fmt.Sprintf("%.0f", s.EqRows), fmt.Sprintf("%.0f", s.RangeRows),
+					strconv.FormatInt(s.DistinctRangeRows, 10), fmt.Sprintf("%.4f", s.AvgRangeRows)}
+			})
 
 			f := propsheet.NewForm(
 				propsheet.Section("Histogram on leading key column: "+leadCol),
@@ -376,10 +375,9 @@ func pageStatisticDensityVector(sc *db.ServerConn, dbName, schema, table, name s
 				return nil, nil, err
 			}
 
-			rows := make([][]string, len(densities))
-			for i, dv := range densities {
-				rows[i] = []string{dv.Columns, fmt.Sprintf("%.8f", dv.AllDensity), fmt.Sprintf("%.1f", dv.AverageLength)}
-			}
+			rows := slicex.Map(densities, func(dv *gosmo.StatisticDensity) []string {
+				return []string{dv.Columns, fmt.Sprintf("%.8f", dv.AllDensity), fmt.Sprintf("%.1f", dv.AverageLength)}
+			})
 			grid := controls.NewDataGrid()
 			grid.SetData([]string{"Columns", "All density", "Average length"}, rows)
 			grid.SetCellCursor(true)

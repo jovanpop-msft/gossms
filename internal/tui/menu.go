@@ -7,10 +7,11 @@ import (
 	gosmoversion "github.com/radix29/gosmo/version"
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/db"
-	"github.com/radix29/gossms/internal/tui/sqledit"
+	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/version"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/controls/editor"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/layout"
 )
 
@@ -18,25 +19,33 @@ import (
 // Help). It is the single place the structure is defined; MenuBar
 // (tuikit/controls) knows nothing about gossms and just renders and navigates
 // what it is given.
+//
+// An item marked Global owns its Shortcut app-wide (MenuBar.DispatchShortcut
+// from handleKey), gated by its Enabled; the rest are display-only, the key
+// belonging to the focused control (Copy, Undo) or to handleGlobalKey (F3,
+// F5, Ctrl+Q, Alt+P). Alt+Z and Alt+Shift+F follow VS Code; Alt+G and Alt+P
+// have no SSMS default (G for Group, P for Profiler).
 func (a *App) buildMenus() []controls.Menu {
 	return []controls.Menu{
 		{Label: "File", Items: []controls.MenuItem{
-			{Label: "Connect...", Shortcut: "F9", Action: func() { a.connectDialog().Show() }},
+			{Label: "Connect...", Shortcut: "F9", Global: true, Action: func() { a.connectDialog().Show() }},
 			{Label: "Disconnect", Action: func() { a.disconnectActive() },
 				Enabled: func() bool { return a.selectedServerConn() != nil }},
 			{Label: "Clear Microsoft Entra Sign-ins", Action: func() { a.clearEntraSignIns() },
 				Enabled: db.HasEntraSignIns},
 			{Divider: true},
-			{Label: "Open", Shortcut: "Ctrl+O", Action: func() { a.openQueryFile() }},
-			{Label: "Close", Shortcut: "Ctrl+W", Action: func() { a.closeActivePanel() },
+			{Label: "Open", Shortcut: "Ctrl+O", Global: true, Action: func() { a.openQueryFile() }},
+			{Label: "Close", Shortcut: "Ctrl+W", Global: true, Action: func() { a.closeActivePanel() },
 				Enabled: func() bool {
 					p := a.panels.ActivePanel()
 					return p != nil && layout.PanelClosable(p)
 				}},
-			{Label: "Save", Shortcut: "Ctrl+S", Action: func() { a.saveQuery(false) },
+			{Label: "Save", Shortcut: "Ctrl+S", Global: true, Action: func() { a.saveQuery(false) },
 				Enabled: a.canSaveActivePanel},
 			{Label: "Save As...", Action: func() { a.saveQuery(true) },
 				Enabled: a.canSaveActivePanel},
+			{Label: "Reopen as Windows-1252", Action: func() { a.reopenAsWindows1252() },
+				Enabled: a.canReopenAsWindows1252},
 			{Label: "Save Execution Plan As...", Action: func() { a.saveExecutionPlanAs() },
 				Enabled: func() bool { return a.activePlan() != nil }},
 			exportResultsMenu(a.activeQueryPanel),
@@ -48,21 +57,27 @@ func (a *App) buildMenus() []controls.Menu {
 		}},
 		{Label: "Edit", Items: []controls.MenuItem{
 			{Label: "Undo", Shortcut: "Ctrl+Z", Action: func() { a.editorUndo() },
-				Enabled: func() bool { _, ok := a.activeClipboardTarget().(*editor.Editor); return ok }},
+				Enabled: func() bool { t, ok := a.activeClipboardTarget().(undoTarget); return ok && t.CanUndo() }},
 			{Label: "Redo", Shortcut: "Ctrl+Y", Action: func() { a.editorRedo() },
-				Enabled: func() bool { _, ok := a.activeClipboardTarget().(*editor.Editor); return ok }},
+				Enabled: func() bool { t, ok := a.activeClipboardTarget().(undoTarget); return ok && t.CanRedo() }},
 			{Divider: true},
 			{Label: "Cut", Shortcut: "Ctrl+X", Action: func() { a.cutSelection() },
-				Enabled: func() bool { t := a.activeClipboardTarget(); return t != nil && t.HasSelection() }},
+				Enabled: func() bool {
+					t := a.activeClipboardTarget()
+					return t != nil && (t.CanCut() || t.CanPaste() && lineClipboardTarget(t) != nil)
+				}},
 			{Label: "Copy", Shortcut: "Ctrl+C", Action: func() { a.copySelection() },
-				Enabled: func() bool { t := a.activeClipboardTarget(); return t != nil && t.HasSelection() }},
+				Enabled: func() bool {
+					t := a.activeClipboardTarget()
+					return core.ClipboardCanCopy(t) || lineClipboardTarget(t) != nil
+				}},
 			{Label: "Paste", Shortcut: "Ctrl+V", Action: func() { a.pasteFromClipboard() },
-				Enabled: func() bool { return a.activeClipboardTarget() != nil }},
+				Enabled: func() bool { t := a.activeClipboardTarget(); return t != nil && t.CanPaste() }},
 			{Divider: true},
 			{Label: "Select All", Shortcut: "Ctrl+A", Action: func() { a.selectAllInTarget() },
 				Enabled: func() bool { return a.activeClipboardTarget() != nil }},
 			{Divider: true},
-			{Label: "Find...", Shortcut: "Ctrl+F", Action: func() { a.findDialog().ShowFind() },
+			{Label: "Find...", Shortcut: "Ctrl+F", Global: true, Action: func() { a.findDialog().ShowFind() },
 				Enabled: func() bool { return a.activeQueryPanel() != nil || a.activeXEventViewer() != nil }},
 			{Label: "Replace...", Action: func() { a.findDialog().ShowReplace() },
 				Enabled: func() bool { return a.activeQueryPanel() != nil }},
@@ -70,6 +85,8 @@ func (a *App) buildMenus() []controls.Menu {
 				Enabled: a.hasEditorSearch},
 			{Label: "Find Previous", Shortcut: "Shift+F3", Action: func() { a.findNextInEditor(-1) },
 				Enabled: a.hasEditorSearch},
+			{Label: "Go to Line...", Shortcut: "Ctrl+G", Global: true, Action: func() { a.promptGoToLine() },
+				Enabled: func() bool { return a.activeQueryPanel() != nil }},
 			{Divider: true},
 			{Label: "Duplicate Line", Shortcut: "Ctrl+D", Action: func() { a.editorAction(func(e *editor.Editor) { e.DuplicateLines() }) },
 				Enabled: func() bool { return a.activeQueryPanel() != nil }},
@@ -80,7 +97,7 @@ func (a *App) buildMenus() []controls.Menu {
 			{Label: "Move Line Down", Shortcut: "Ctrl+Shift+Down", Action: func() { a.editorAction(func(e *editor.Editor) { e.MoveLinesDown() }) },
 				Enabled: func() bool { return a.activeQueryPanel() != nil }},
 			{Label: "Comment/Uncomment Line", Shortcut: "Ctrl+/", Action: func() { a.editorAction(func(e *editor.Editor) { e.ToggleLineComments() }) },
-				Enabled: func() bool { return a.activeQueryPanel() != nil }},
+				Enabled: a.activePanelIsSQL},
 			{Label: "Uppercase Selection", Shortcut: "Ctrl+Shift+U", Action: func() { a.editorAction(func(e *editor.Editor) { e.UppercaseSelection() }) },
 				Enabled: func() bool { return a.activeQueryPanel() != nil }},
 			{Label: "Lowercase Selection", Shortcut: "Ctrl+U", Action: func() { a.editorAction(func(e *editor.Editor) { e.LowercaseSelection() }) },
@@ -88,18 +105,20 @@ func (a *App) buildMenus() []controls.Menu {
 			{Divider: true},
 			a.formatDocumentMenuItem(),
 			{Divider: true},
-			{Label: "Word Wrap", Shortcut: "Alt+Z", Action: func() { a.toggleWordWrap() },
+			{Label: "Word Wrap", Shortcut: "Alt+Z", Global: true, Action: func() { a.toggleWordWrap() },
 				Checked: func() bool { return a.wordWrap }},
 		}},
 		{Label: "View", Items: []controls.MenuItem{
 			{Label: "Object Explorer", Action: func() { a.focusExplorer() }},
 			{Label: "Object Explorer Details", Action: func() { a.showObjectExplorerDetails() }},
-			{Label: "Next Panel", Shortcut: "Ctrl+Shift+Right", Action: func() { a.nextPanel() },
+			{Label: "Next Panel", Shortcut: "Ctrl+Shift+Right", Global: true, Action: func() { a.nextPanel() },
 				Enabled: func() bool { return a.panels.Count() > 1 }},
-			{Label: "Prev Panel", Shortcut: "Ctrl+Shift+Left", Action: func() { a.prevPanel() },
+			{Label: "Prev Panel", Shortcut: "Ctrl+Shift+Left", Global: true, Action: func() { a.prevPanel() },
 				Enabled: func() bool { return a.panels.Count() > 1 }},
 			{Divider: true},
-			{Label: "Group by Schema", Shortcut: "Alt+G", Action: func() { a.toggleGroupBySchema() },
+			{Label: "Search Objects...", Shortcut: "Ctrl+P", Global: true, Action: func() { a.showObjectSearch() },
+				Enabled: func() bool { return a.activeServerConn() != nil }, Note: "not connected"},
+			{Label: "Group by Schema", Shortcut: "Alt+G", Global: true, Action: func() { a.toggleGroupBySchema() },
 				Checked: func() bool { return a.groupBySchema }},
 			{Divider: true},
 			{Label: "Refresh", Shortcut: "F5", Action: func() { a.refreshSelected() },
@@ -108,13 +127,13 @@ func (a *App) buildMenus() []controls.Menu {
 				Enabled: func() bool { return !a.explorerHidden() && a.explorer.Selected() != nil }},
 		}},
 		{Label: "Query", Items: []controls.MenuItem{
-			{Label: "New Query", Shortcut: "Ctrl+N", Action: func() { a.newQueryPanel() }},
+			{Label: "New Query", Shortcut: "Ctrl+N", Global: true, Action: func() { a.newQueryPanel() }},
 			{Divider: true},
 			{Label: "Execute", Shortcut: "F5", Action: func() { a.executeActiveQuery() },
-				Enabled: func() bool { return a.activeQueryPanel() != nil }},
+				Enabled: a.activeQueryCanRun},
 			{Label: "Execute at Cursor", Shortcut: "Ctrl+Enter", Action: func() {
-				a.editorAction(func(e *editor.Editor) { sqledit.SelectStatementAtCursor(e) })
-			}, Enabled: func() bool { return a.activeQueryPanel() != nil }},
+				a.withQueryPanel(func(qp *QueryPanel) { qp.selectStatementAtCursor() })
+			}, Enabled: a.activePanelIsSQL},
 			{Label: "Cancel Executing Query", Action: func() { a.cancelExecutingQuery() },
 				Enabled: func() bool { qp := a.activeQueryPanel(); return qp != nil && qp.cancellable() }},
 			{Label: "Reconnect", Action: func() { a.reconnectActiveQuery() },
@@ -123,11 +142,16 @@ func (a *App) buildMenus() []controls.Menu {
 					return qp != nil && qp.conn != nil && !qp.executing && qp.connectingTo == ""
 				}},
 			{Divider: true},
+			{Label: "Commit Transaction", Action: func() { a.commitActiveTransaction() },
+				Enabled: a.activeHasOpenTransaction},
+			{Label: "Rollback Transaction", Action: func() { a.rollbackActiveTransaction() },
+				Enabled: a.activeHasOpenTransaction},
+			{Divider: true},
 			{Label: "Refresh IntelliSense Cache", Shortcut: "Ctrl+R", Action: func() { a.refreshCompletionCache() },
 				Enabled: func() bool { return a.activeQueryPanel() != nil }},
 			{Divider: true},
 			{Label: "Estimated Execution Plan", Action: func() { a.showEstimatedExecutionPlan() },
-				Enabled: func() bool { return a.activeQueryPanel() != nil }},
+				Enabled: a.activeQueryCanRun},
 			{Label: "Actual Execution Plan", Action: func() { a.toggleActualExecutionPlan() },
 				Checked: func() bool { return a.actualPlanEnabled }, Enabled: a.actualPlanAvailable},
 			{Label: "Live Query Statistics", Action: func() { a.toggleLiveQueryStatistics() },
@@ -156,6 +180,8 @@ func (a *App) buildMenus() []controls.Menu {
 				}},
 			{Label: "Activity Monitor", Action: a.showActivityMonitor, Enabled: a.activityMonitorEnabled},
 			a.xeProfilerMenu(),
+			{Label: "Deadlocks", Action: func() { a.showDeadlocks(a.activeServerConn()) },
+				Enabled: func() bool { return deadlocksAvailable(a.activeServerConn()) }},
 			{Label: "Replication Monitor", Action: func() { a.showReplicationMonitor() },
 				Enabled: func() bool {
 					sc := a.activeServerConn()
@@ -168,7 +194,7 @@ func (a *App) buildMenus() []controls.Menu {
 			{Label: "Options", Action: func() { a.optionsDialog().Show() }},
 		}},
 		{Label: "Help", Items: []controls.MenuItem{
-			{Label: "Help", Shortcut: "F1", Action: func() { a.helpDialog().Show() }},
+			{Label: "Help", Shortcut: "F1", Global: true, Action: func() { a.helpDialog().Show() }},
 			{Label: "Key Diagnostics", Action: func() { a.keyDiagDialog().Show() }},
 			{Divider: true},
 			{Label: "Check for Updates", Action: func() { a.checkForUpdates() }},
@@ -177,9 +203,45 @@ func (a *App) buildMenus() []controls.Menu {
 	}
 }
 
+// newMenuBar builds the menu bar over buildMenus, wired as buildUI uses it.
+func (a *App) newMenuBar() *controls.MenuBar {
+	mb := controls.NewMenuBar()
+	mb.SetMenus(a.buildMenus())
+	// Rebuilt on every open, for Query > Compare with ▸: its submenu lists the
+	// plans open right now, which no toggle's rebuild would keep current. A
+	// Global shortcut rebuilds too, for Format Document's style cascade.
+	mb.OnBeforeOpen = func() { mb.SetMenus(a.buildMenus()) }
+	mb.OnShortcutDisabled = a.reportDisabledShortcut
+	return mb
+}
+
+// reportDisabledShortcut answers a Global item's key pressed while the item
+// is greyed (MenuBar.OnShortcutDisabled): the status line says what the grey
+// row would: "Save is not available", or the item's disabled note after its
+// label. path[0] is the menu header, left out.
+func (a *App) reportDisabledShortcut(path []string, note string) {
+	labels := make([]string, 0, len(path))
+	for _, l := range path[min(1, len(path)):] {
+		labels = append(labels, strings.TrimSuffix(l, "..."))
+	}
+	what := strings.Join(labels, " > ")
+	if note != "" {
+		a.setStatus(what + ": " + note)
+		return
+	}
+	a.setStatus(what + " is not available")
+}
+
+// activePanelIsSQL gates the entries that act on T-SQL text: the active panel is
+// a query panel whose language is SQL.
+func (a *App) activePanelIsSQL() bool {
+	qp := a.activeQueryPanel()
+	return qp != nil && qp.lang == format.LangSQL
+}
+
 // editorAction runs fn against the active query panel's editor, if any. For
 // entries meaningful only for the SQL editor (Duplicate/Delete Line, Move Line,
-// Comment/Uncomment, Uppercase/Lowercase, Execute at Cursor), unlike
+// Comment/Uncomment, Uppercase/Lowercase), unlike
 // Cut/Copy/Paste/Select All, which also work on dialog input fields via
 // activeClipboardTarget.
 func (a *App) editorAction(fn func(e *editor.Editor)) {
@@ -188,18 +250,26 @@ func (a *App) editorAction(fn func(e *editor.Editor)) {
 	}
 }
 
-// editorUndo and editorRedo act on whichever *editor.Editor Cut/Copy/Paste
-// would act on (the query editor, or a dialog's connection-string Editor)
-// rather than going through editorAction, which is query-editor-only.
-// InputField keeps no undo history, so a focused one has no effect here.
+// undoTarget is a clipboard target with an undo history: editor.Editor and
+// widgets.InputField.
+type undoTarget interface {
+	Undo()
+	Redo()
+	CanUndo() bool
+	CanRedo() bool
+}
+
+// editorUndo and editorRedo act on whichever text Cut/Copy/Paste would act on
+// (the query editor, a panel's Find or Filter field) rather than going through
+// editorAction, which is query-editor-only.
 func (a *App) editorUndo() {
-	if e, ok := a.activeClipboardTarget().(*editor.Editor); ok {
+	if e, ok := a.activeClipboardTarget().(undoTarget); ok {
 		e.Undo()
 	}
 }
 
 func (a *App) editorRedo() {
-	if e, ok := a.activeClipboardTarget().(*editor.Editor); ok {
+	if e, ok := a.activeClipboardTarget().(undoTarget); ok {
 		e.Redo()
 	}
 }
@@ -217,10 +287,11 @@ func (a *App) showAbout() {
 		{Key: "Commit", Value: version.Commit},
 		{Key: "Built", Value: version.Date},
 		{Key: "Author", Value: "Radu Colceriu"},
+		{Key: "Co-Author", Value: "Jovan Popovic"},
 		{Key: "Repository", Value: "github.com/radix29/gossms"},
 
 		PropertySection("Contributors"),
-		{Key: "Jovan Popovic", Value: "https://www.linkedin.com/in/jovan-popovic/"},
+		{Key: "Claudio Ferrari", Value: "https://github.com/cferr72"},
 
 		PropertySection("License"),
 		{Key: "License", Value: version.License},

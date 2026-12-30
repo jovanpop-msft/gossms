@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
 )
@@ -113,8 +112,8 @@ func twinScheduleResponses() []fakeResponse {
 		scheduleRow(8, "Daily", 4, 1, 0, "appuser"),
 	}
 	return append(scheduleByIDResponses(twins),
-		fakeResponse{match: "WHERE sch.name = @p1", cols: 16, rows: twins},
-		fakeResponse{match: "FROM   msdb.dbo.sysschedules sch", cols: 16, rows: twins},
+		fakeResponse{match: "WHERE sch.name = @p1", cols: 17, rows: twins},
+		fakeResponse{match: "FROM   msdb.dbo.sysschedules sch", cols: 17, rows: twins},
 		fakeResponse{match: "WHERE  js.schedule_id = @p1", cols: 3},
 	)
 }
@@ -143,7 +142,7 @@ func TestScheduleActionsOnATwinNameHitTheNodesOwnID(t *testing.T) {
 		{"delete", "sp_delete_schedule @schedule_id = 8",
 			func(a *App, sc *db.ServerConn, n *explorerNode) {
 				a.deleteAgentSchedule(sc, n)
-				a.confirmDialog().HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone)) // Yes
+				answerDelete(t, a, false)
 			}},
 	} {
 		t.Run(c.name, func(t *testing.T) {

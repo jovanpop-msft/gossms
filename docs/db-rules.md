@@ -5,6 +5,11 @@ Object Explorer filters, query execution. Each is a bug that shipped.
 
 ## Permission gating
 
+- **A DML trigger's toggle, Delete and Rename name the selected parent.** Pass
+  the node's captured table/view name to `Trigger.SetEnabledOn`, `DropOn` and
+  `RenameOn`, so the write itself checks that parent. Do not look up a
+  replacement trigger's parent after gating or confirmation. This is not an
+  object-id guard against recreation on the same parent.
 - **Every writable Properties page declares the rights its writes need — per
   page, not per dialog.** `withRequires` on the `[]propPage` constructor, or
   `withRequiresOn` when any right is schema- or object-scoped: an object right
@@ -49,11 +54,19 @@ Object Explorer filters, query execution. Each is a bug that shipped.
 - **Fixed-role contents vary by version**: db_ddladmin has ALTER ANY EXTERNAL
   DATA SOURCE / FILE FORMAT on major 17, not 13/14. A right's `role` must
   confer it on every supported major; one version's probe doesn't settle it.
+- **`ALTER` on a table, view, procedure, function, sequence or synonym renames
+  it and does not drop it** (Msg 3701; the drop needs CONTROL on it or ALTER on
+  its schema): Delete asks `objectDropRightGroups` (`gate.ClassOneDropRights`),
+  Rename `objectDataRightGroups`. DENY ALTER on the object withholds the rename
+  only. A column, key, constraint, index, statistic or trigger is dropped under
+  ALTER on its *table*: name the table to the gate, never the trigger.
+  `TestLiveObjectOpsGateMatchesTheServer` runs every Delete, Rename, Move and
+  Script As against the server; add a new family or right there.
 - **ALTER and DROP can take different rights — then they get different
   entries.** A Service Broker queue (majors 13, 14, 17): `ALTER ON
   OBJECT::<queue>` alters but can't drop (Msg 15151; drop needs CONTROL on the
   queue or ALTER on its schema), so `gate.QueueAlterRights` gates Properties and
-  `gate.QueueDropRights` Delete; Move to Schema is a third set
+  `gate.ClassOneDropRights` Delete; Move to Schema is a third set
   (`gate.ClassOneTransferRights`). Probe per verb, not per family.
 - **`gate.AlterOnObject` means ALTER *or* CONTROL; `gate.ControlOnObject` means
   CONTROL** (object owner included). gosmo's object block matches `CONTROL`
@@ -64,6 +77,15 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   permissions.** A script that grants CONTROL to several users then transfers
   once finds every later grantee refused, which looks like "CONTROL is not
   enough" (a wrong answer on 2026-09-16). Recreate or re-grant between cases.
+  A database's own transfer keeps them (13 and 17, 2026-12-28).
+- **An owner change is a run's last statement, except a schema's.** A login
+  that could alter a database, certificate or key only as its owner is refused
+  every later write once it is another's (Msg 5011, 916, 15151), so its page
+  sets `propPage.givesAway`, and New Database sets the owner after Options and
+  Filegroups. A schema's transfer drops its grants, so its General page stays
+  ahead of Permissions. A role's order does not matter: the rename needs ALTER
+  ANY ROLE / ANY SERVER ROLE, which owning the role does not give. Probed on 13
+  and 17; `TestLiveOwnerChangedLast`.
 - **Probing trap: a procedure that reads a visibility-filtered catalog
   succeeds and does the wrong thing.** As msdb db_owner,
   `sysmail_update_account_sp` (even with `@no_credential_change = 1`) and
@@ -86,6 +108,13 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   error with the change made. Gate such a write on `gate.Sysadmin`, and check
   the side effect as sa, not only the error. Likewise a registry write on
   Linux (`xp_instance_regwrite`) succeeds and stores nothing; read it back.
+- **msdb db_owner is not dbo to a procedure that asks either.** Every
+  `sp_syspolicy_*` write calls `sp_syspolicy_check_membership`, which takes
+  `PolicyAdministratorRole` or user id 1: msdb db_owner and CONTROL SERVER may
+  execute it and are refused Msg 15003 (13, 14, 17). Gate on
+  `gate.PolicyWriteRights`, never the Agent or Mail set's shape; the `Enabled`
+  setting is `gate.PolicyEnableRights` (`docs/policy-management.md`
+  § Permissions).
 - **SQL Agent alerts are SQLAgentOperatorRole's, not every Agent role's.**
   msdb grants `sysalerts`, `sysnotifications` and every alert-listing
   procedure to Operator only; jobs, operators (`sp_help_operator`), a job's
@@ -99,8 +128,9 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   15151; 13, 14, 17). Two sets, one per class: types and XML schema
   collections (class 6/10) use `securableTransferRights`; every other
   transferable family — table, view, procedure, function, sequence, synonym,
-  rule, default, queue — is a class-1 `sys.objects` row sharing
-  `gate.ClassOneTransferRights`. **A DENY of ALTER does not withhold the move**
+  queue — is a class-1 `sys.objects` row sharing
+  `gate.ClassOneTransferRights`. A rule or default needs nothing on itself, only
+  ALTER on the target schema, so its item is not gated. **A DENY of ALTER does not withhold the move**
   (CONTROL granted + ALTER denied reads `O:ALTER` 0, `O:CONTROL` 1 and
   transfers; probed 2026-09-17), a DENY of CONTROL does. ALTER-denial tests
   exempt Move to Schema, pointing at
@@ -156,6 +186,34 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   referenced table is not. Catalog reads keep those rows with nullable outer
   joins; unavailable related names stay blank (or `N/A`), never an invented
   owner or reference.
+
+- **Fabric blocking DMVs need explicit warehouse membership.** Workspace
+  Admins see sessions across the workspace, so verifying `DB_NAME()` does not
+  filter the snapshot. Both the snapshot and fresh termination lookup require
+  `s.database_id=DB_ID()`. Preserve a raw blocker ID that refers outside that
+  membership; do not broaden termination scope to retrieve its head.
+
+- **A statement on a whole table, view or TVF clears the same permission's
+  column entries**, whoever granted them, with no message (13 and 17,
+  2026-12-26): REVOKE all, DENY and GRANT too, except that a plain GRANT
+  leaves a column's Grant With Grant. Statements on the schema or database,
+  and CONTROL on the object, clear none. One column held WITH GRANT OPTION
+  makes a DENY or REVOKE without CASCADE fail (Msg 4611), nothing lost. Any
+  code issuing such a statement asks first through `db.ColumnEntriesTaken`; the
+  TUI adds the CASCADE itself (`db.CascadeOverColumns`), the CLI wants
+  `--cascade`.
+
+- **SSISDB refuses a SQL Server login every change to its contents**, a
+  sysadmin's and `sa`'s included (Msg 27123; 2025, 2026-12-30), and
+  `get_project` (Export) with them. Reads, creating the catalog and dropping it
+  work under either kind. So the login's kind is asked first
+  (`IntegrationServices().Access`, `SQLLogin`): menus withhold through
+  `ssisItem`, property pages through `ssisRefusal`. From Linux a Windows login
+  is SQL Server Authentication with a `DOMAIN\user` name (NTLM).
+- **SSISDB's rights are its own**, not `HAS_PERMS_BY_NAME`'s: held per folder,
+  project and environment, all held by `ssis_admin` and sysadmin. A page asks
+  `Rights` on its object; a menu command is left to the server, whose refusal
+  reads the same for a missing object and a missing right.
 
 ## T-SQL and filters
 
@@ -237,8 +295,10 @@ Object Explorer filters, query execution. Each is a bug that shipped.
   behind (17, 2026-11-27). Back Up, Restore's tail log and standby file, the
   CLI's backup default and gosmo's sparse files all do this now.
 
-- **A statement the server ignores answers with a warning, and gosmo's exec
-  drops warnings** — a nil error is not "it happened". `ALTER FULLTEXT INDEX
+- **A statement the server ignores answers with a warning, which only
+  `gosmo.WithMessages` delivers** — a nil error is not "it happened". Apply and
+  the New dialogs report the numbers in `serverWarnings`
+  (`internal/tui/server_warnings.go`); a write anywhere else still drops them. `ALTER FULLTEXT INDEX
   … STOP POPULATION` under AUTO/MANUAL tracking and `START … POPULATION`
   while one runs both return cleanly and do nothing (17, 2026-10-07); so does
   START FULL/INCREMENTAL under AUTO tracking, where the "running" population

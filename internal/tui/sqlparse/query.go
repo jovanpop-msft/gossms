@@ -1,6 +1,9 @@
 package sqlparse
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // ---------------------------------------------------------------------------
 // Query tree: CTEs, derived tables and subqueries
@@ -18,6 +21,7 @@ type Query struct {
 	CTEs   []CTE        // WITH-bound names this query and its children see
 	Select []SelectItem // the select list, in order
 	From   []FromRef    // FROM/JOIN/APPLY refs at this query's own level
+	Joins  []Join       // this query's ON conditions, in order
 
 	// Subqueries holds parenthesised sub-SELECTs that bind no name into this query
 	// (an EXISTS or IN predicate, a scalar subquery in the select list) plus the
@@ -25,6 +29,10 @@ type Query struct {
 	// names T-SQL takes from the first branch. Nothing resolves against them; they
 	// are kept so a cursor inside one still finds its own scope.
 	Subqueries []*Query
+
+	// spans is every entry of the select list, the ones Select leaves out
+	// included, with the text each covers (select_shape.go).
+	spans []selectSpan
 
 	Start int // rune offset of the query's first token
 	End   int // rune offset just past its last token, or of its closing ')'
@@ -35,9 +43,78 @@ type Query struct {
 	// for.
 	bounded bool
 
+	// applies are its CROSS and OUTER APPLYs, in order.
+	applies []apply
+
+	// parenJoins bound the inside of each parenthesised join in From
+	// (paren_join.go).
+	parenJoins []parenJoin
+
+	// sourceAt is where a MERGE's source starts in From, its target being before
+	// it; 0 for any other query. arms are its WHEN clauses.
+	sourceAt int
+	arms     []mergeArm
+
 	// tokStart/tokEnd bound this query's own tokens within the stream ScopeAt
 	// was handed, for the clause scan.
 	tokStart, tokEnd int
+}
+
+// Join is one ON condition and the two sides it joins, as indexes into the
+// query's From. In "a JOIN b JOIN c ON … ON …" the first ON joins b to c, the
+// second a to both.
+type Join struct {
+	On          int // rune offset of the ON keyword
+	Left, Right []int
+}
+
+// apply is one APPLY: the ref it brought in and those of its left operand, the
+// only ones of its FROM that ref's query can read (Msg 4104 for the rest: the
+// items before a comma, and a in "a JOIN b CROSS APPLY (...) ON").
+type apply struct {
+	ref  int
+	left []int
+}
+
+// joinOperands is the stack of join sides still waiting for their ON.
+type joinOperands [][]int
+
+// add stacks the refs that the introducer at toks[at] brought in: the last item
+// of its list, q.From[item:], several refs for a parenthesised join. first is
+// where the list started. An item that did not parse still takes its place,
+// empty, so the ONs after it keep their own sides.
+func (ops *joinOperands) add(q *Query, toks []Token, at, first, item int) {
+	var side []int
+	for i := item; i < len(q.From); i++ {
+		side = append(side, i)
+	}
+	word := toks[at].Text
+	cross := word == "APPLY" || word == "JOIN" && at > 0 && toks[at-1].Kind == TokenKeyword && toks[at-1].Text == "CROSS"
+	switch {
+	case cross && len(*ops) > 0:
+		// No ON of its own: it extends the side before it.
+		top := &(*ops)[len(*ops)-1]
+		if word == "APPLY" {
+			q.applies = append(q.applies, apply{ref: item, left: *top})
+		}
+		*top = slices.Concat(*top, side)
+	case word == "JOIN" && item == first:
+		*ops = append(*ops, side)
+	default:
+		// A new FROM, or a comma: joins do not reach back past either.
+		*ops = joinOperands{side}
+	}
+}
+
+// on closes the innermost open join with the ON at offset off.
+func (ops *joinOperands) on(q *Query, off int) {
+	n := len(*ops)
+	if n < 2 {
+		return
+	}
+	left, right := (*ops)[n-2], (*ops)[n-1]
+	q.Joins = append(q.Joins, Join{On: off, Left: left, Right: right})
+	*ops = append((*ops)[:n-2], slices.Concat(left, right))
 }
 
 // SelectItem is one entry of a select list.
@@ -58,10 +135,11 @@ type CTE struct {
 
 // Scope is what is in scope at one cursor offset.
 type Scope struct {
-	Query  *Query  // innermost query containing the offset; nil if none parsed
-	CTEs   []CTE   // visible CTE definitions, innermost first
-	Clause Clause  // clause state within Query, not within the statement
-	Outer  []Scope // visible correlation scopes, nearest first
+	Query  *Query    // innermost query containing the offset; nil if none parsed
+	Refs   []FromRef // the refs of Query's From an expression there can read
+	CTEs   []CTE     // visible CTE definitions, innermost first
+	Clause Clause    // clause state within Query, not within the statement
+	Outer  []Scope   // visible correlation scopes, nearest first; no Clause
 }
 
 // ScopeAt parses one statement's tokens into a Query tree and returns what is in
@@ -83,7 +161,7 @@ func ScopeAt(tokens []Token, upTo int) Scope {
 	if f.best == nil {
 		return Scope{}
 	}
-	return Scope{Query: f.best, CTEs: f.ctes, Clause: clauseWithin(tokens, f.best, upTo), Outer: f.outer}
+	return Scope{Query: f.best, Refs: f.best.refsAt(upTo), CTEs: f.ctes, Clause: clauseWithin(tokens, f.best, upTo), Outer: f.outer}
 }
 
 // scopeFinder walks the tree for the deepest query containing upTo, carrying
@@ -112,16 +190,27 @@ func (f *scopeFinder) visit(q *Query, enclosing []CTE, outer []Scope, depth int)
 			f.visit(q.CTEs[i].Body, visible, nil, depth+1)
 		}
 	}
-	for _, r := range q.From {
-		if r.Derived != nil {
-			f.visit(r.Derived, visible, nil, depth+1)
+	for i, r := range q.From {
+		if r.Derived == nil {
+			continue
 		}
+		// A derived table reads the queries around q but not its siblings in q's
+		// FROM; one under APPLY reads its left operand too.
+		correlated := outer
+		if a := slices.IndexFunc(q.applies, func(a apply) bool { return a.ref == i }); a >= 0 {
+			left := make([]FromRef, len(q.applies[a].left))
+			for n, ref := range q.applies[a].left {
+				left[n] = q.From[ref]
+			}
+			correlated = append([]Scope{{Query: q, Refs: left, CTEs: visible}}, outer...)
+		}
+		f.visit(r.Derived, visible, correlated, depth+1)
 	}
 	for _, s := range q.Subqueries {
 		correlated := outer
 		// Set-operation branches are siblings, not correlation parents.
 		if q.contains(s.Start) {
-			correlated = append([]Scope{{Query: q, CTEs: visible}}, outer...)
+			correlated = append([]Scope{{Query: q, Refs: q.refsAt(s.Start), CTEs: visible}}, outer...)
 		}
 		f.visit(s, visible, correlated, depth+1)
 	}
@@ -164,6 +253,7 @@ func clauseWithin(tokens []Token, q *Query, upTo int) Clause {
 type queryParser struct {
 	toks []Token
 	i    int
+	item int // where in From the last FROM item parsed starts (parseRef)
 }
 
 func (p *queryParser) cur() (Token, bool) {
@@ -206,6 +296,14 @@ func IsDistinctFrom(tokens []Token, i int) bool {
 		(is(i-2, "IS") || is(i-2, "NOT") && is(i-3, "IS"))
 }
 
+// IsWithinGroup reports whether tokens[i] is the GROUP in an ordered
+// aggregate's "f(...) WITHIN GROUP (ORDER BY ...)", not the GROUP BY clause
+// after an alias spelled "within".
+func IsWithinGroup(tokens []Token, i int) bool {
+	return i >= 2 && isKeyword(tokens[i], "GROUP") && !tokens[i-1].Quoted && identFold(tokens[i-1], "WITHIN") &&
+		tokens[i-2].Kind == TokenParenClose && !(i+1 < len(tokens) && isKeyword(tokens[i+1], "BY"))
+}
+
 // isJoinHint reports whether the MERGE at toks[i] is a join hint ("INNER
 // MERGE JOIN") rather than a MERGE statement.
 func isJoinHint(toks []Token, i int) bool {
@@ -222,6 +320,14 @@ func atMergeUsing(toks []Token, i int, inMerge bool) bool {
 // select list with no FROM at all.
 var selectListEnders = map[string]bool{
 	"FROM": true, "INTO": true, "WHERE": true, "GROUP": true, "ORDER": true, "HAVING": true, "QUALIFY": true,
+}
+
+// endsSelectList reports whether toks[i] is a word that ends the select list
+// before it, not one inside an item (IS DISTINCT FROM, WITHIN GROUP).
+func endsSelectList(toks []Token, i int) bool {
+	t := toks[i]
+	return t.Kind == TokenKeyword && (selectListEnders[t.Text] || setOperators[t.Text]) &&
+		!IsDistinctFrom(toks, i) && !IsWithinGroup(toks, i)
 }
 
 func windowClauseAt(toks []Token, i int) bool {
@@ -264,24 +370,63 @@ func (p *queryParser) parseBranch() *Query {
 		p.parseCTEs(q)
 	}
 	merge := false
+	var ops joinOperands
+	var joins JoinComma
 	for p.i < len(p.toks) {
 		t := p.toks[p.i]
 		if t.Kind == TokenParenClose || (t.Kind == TokenKeyword && setOperators[t.Text]) {
 			break
 		}
+		if joins.At(p.toks, p.i) {
+			at, first := p.i, len(q.From)
+			p.i++
+			p.parseFromRefs(q)
+			ops.add(q, p.toks, at, first, p.item)
+			continue
+		}
 		switch {
 		case t.Kind == TokenKeyword && t.Text == "SELECT":
 			p.i++
 			q.Select = p.parseSelectList(q)
+		case len(q.arms) > 0 && (isKeyword(t, "UPDATE") || isKeyword(t, "DELETE")):
+			p.i++ // a WHEN clause's action names no table: "DELETE OUTPUT …"
 		case t.Kind == TokenKeyword && refIntroducers[t.Text] && !IsDistinctFrom(p.toks, p.i):
 			if t.Text == "MERGE" && !isJoinHint(p.toks, p.i) {
 				merge = true
 			}
+			hint := t.Text == "MERGE" && isJoinHint(p.toks, p.i)
+			at, first := p.i, len(q.From)
 			p.i++
 			p.parseFromRefs(q)
+			if t.Text == "INTO" {
+				for i := first; i < len(q.From); i++ {
+					q.From[i].Into = true
+				}
+			}
+			if !hint {
+				ops.add(q, p.toks, at, first, p.item)
+			}
+		case t.Kind == TokenKeyword && t.Text == "ON":
+			ops.on(q, t.Start)
+			p.i++
 		case atMergeUsing(p.toks, p.i, merge):
+			q.sourceAt = len(q.From)
 			p.i++
 			p.parseFromRefs(q)
+		case merge && isKeyword(t, "WHEN"):
+			if arm, ok := mergeArmAt(p.toks, p.i); ok {
+				q.endArm(t.Start)
+				q.arms = append(q.arms, arm)
+			}
+			p.i++
+		case merge && endsMergeArms(p.toks, p.i):
+			q.endArm(t.Start)
+			p.i++
+		case merge && isKeyword(t, "INSERT") && len(q.arms) > 0:
+			p.i++
+			if p.at(TokenParenOpen) {
+				p.parseInsertColumns(q)
+			}
 		case t.Kind == TokenParenOpen:
 			p.parseParenGroup(q)
 		default:
@@ -392,10 +537,18 @@ func (p *queryParser) parseSelectList(q *Query) []SelectItem {
 	p.skipSelectModifiers()
 	var items []SelectItem
 	var item []Token
+	q.spans = nil
+	start := tokenEnd(p.toks[p.i-1])
 	flush := func() {
-		if it, ok := classifySelectItem(item); ok {
+		it, ok := classifySelectItem(item)
+		if ok {
 			items = append(items, it)
 		}
+		span := selectSpan{item: it, named: ok, start: start, end: -1}
+		if t, more := p.cur(); more {
+			span.end, start = t.Start, t.Start+1
+		}
+		q.spans = append(q.spans, span)
 		item = item[:0]
 	}
 	for p.i < len(p.toks) {
@@ -404,7 +557,7 @@ func (p *queryParser) parseSelectList(q *Query) []SelectItem {
 		case t.Kind == TokenParenClose:
 			flush()
 			return items
-		case t.Kind == TokenKeyword && (selectListEnders[t.Text] || setOperators[t.Text]) && !IsDistinctFrom(p.toks, p.i):
+		case endsSelectList(p.toks, p.i):
 			flush()
 			return items
 		case windowClauseAt(p.toks, p.i):
@@ -521,16 +674,24 @@ func (p *queryParser) parseFromRefs(q *Query) {
 	}
 }
 
-// parseRef parses one table reference: "( query ) [AS] alias" into a Derived
-// ref, or "[schema.]name [[AS] alias]" into an ordinary one.
+// parseRef parses one FROM item: "( query ) [AS] alias" into a Derived ref,
+// "[schema.]name [[AS] alias]" into an ordinary one, and a parenthesised join
+// into the refs it holds.
 func (p *queryParser) parseRef(q *Query) bool {
+	p.item = len(q.From)
 	t, ok := p.cur()
 	if !ok {
 		return false
 	}
+	if opensJoin(p.toks, p.i) {
+		p.parseParenJoin(q)
+		return true
+	}
 	if t.Kind == TokenParenOpen {
 		p.i++
+		item := p.item
 		sub := p.parseChain()
+		p.item = item
 		if p.at(TokenParenClose) {
 			p.i++
 		}
@@ -547,6 +708,7 @@ func (p *queryParser) parseRef(q *Query) bool {
 	}
 	parts, next := multipartName(p.toks, p.i)
 	ref := refFromParts(parts)
+	ref.Start, ref.Last = t.Start, p.toks[next-1].Start
 	p.i = next
 	if p.at(TokenParenOpen) {
 		// A table-valued function's argument list, or a legacy "t (NOLOCK)" hint.
@@ -645,6 +807,7 @@ func (p *queryParser) parseRefTail(ref *FromRef) {
 	p.skipSystemTime()
 	ref.Pivot = p.parsePivot()
 	ref.Alias = p.parseAlias()
+	ref.Renamed = ref.Alias != "" && p.at(TokenParenOpen)
 	if ref.Pivot != nil {
 		return
 	}

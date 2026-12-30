@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/radix29/tuikit/controls/editor"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/dialogs"
+	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/widgets"
 )
 
@@ -33,47 +35,41 @@ const (
 	connectOnePaneWidth = connectRightWidth + 4
 	// border + history pane + rule + gap + right pane + border.
 	connectTwoPaneWidth = connectHistoryPane + connectRightWidth + 5
-	connectDialogHeight = 24
+	connectDialogHeight = 27
 	connectDialogTitle  = "Connect to Server"
+
+	// The tab's own rows above its fields: tabs, separator, caption.
+	connectTabChromeRows = 3
+	// Fields the tab keeps in view before Custom Properties, normally
+	// connectExtraPropsRows tall, gives up rows (layoutFields).
+	connectMinFieldRows   = 3
+	connectExtraPropsRows = 3
 )
 
-// connectTab is which of the right pane's two tabs is showing.
-type connectTab int
-
 const (
-	connectTabProperties connectTab = iota
+	connectTabProperties = iota
 	connectTabString
 )
 
 var connectTabLabels = [...]string{"Connection Properties", "Connection String"}
 
-// Button row. Indices are what btnFocus holds, left to right as drawn;
-// drawing, gating and hit-testing all use the two label lists so a click
-// never lands one button off.
-//
 // Delete and Profile... act on the History row selected, so they sit at the
 // left end under it, away from Connect: Delete destroys a saved connection and
 // its password, and a misclick beside Connect cannot be undone.
 const (
-	connectBtnDelete = iota
-	connectBtnProfile
-	connectBtnNew
-	connectBtnConnect
-	connectBtnCancel
-	connectButtonCount
-)
-
-var (
-	connectLeftButtons  = []string{"Delete", "Profile..."}
-	connectRightButtons = []string{"New", "Connect", "Cancel"}
+	connectBtnDelete  widgets.ButtonID = "delete"
+	connectBtnProfile widgets.ButtonID = "profile"
+	connectBtnNew     widgets.ButtonID = "new"
+	connectBtnConnect widgets.ButtonID = "connect"
+	connectBtnCancel  widgets.ButtonID = "cancel"
 )
 
 // ConnectDialog is the "Connect to Server" modal dialog, embedding
 // dialogs.ModalDialog and composing tuikit/widgets controls for its fields.
 //
 // The layout follows SSMS 21: a History list on the left, and on the right
-// a tabbed pane (properties or the built connection string) over a Custom
-// Properties section both tabs share.
+// a tabbed pane (properties or the built connection string) over the Custom
+// Properties and Appearance (Theme) sections both tabs share.
 type ConnectDialog struct {
 	dialogs.ModalDialog
 	app *App
@@ -96,10 +92,11 @@ type ConnectDialog struct {
 	cbTrust    *widgets.CheckBox
 	ddEncrypt  *widgets.DropDown
 	fHostCert  *widgets.InputField
+	ddTheme    *widgets.DropDown
 
-	// encryptModes are the modes behind ddEncrypt's rows: AllEncryptModes,
-	// plus a saved mode gossms does not know as a last row (setEncryptMode).
-	encryptModes []config.EncryptMode
+	authChoice    *widgets.DropDownBinding[config.AuthMethod]
+	encryptChoice *widgets.DropDownBinding[config.EncryptMode]
+	themeChoice   *widgets.DropDownBinding[config.ColorTheme]
 
 	// fExtraProps holds extra "key=value" driver parameters separated by ';',
 	// '&' or line breaks (db.ParseExtraProperties). A key a dialog field
@@ -110,30 +107,43 @@ type ConnectDialog struct {
 	// Focusable so text can be copied, but rebuilt on every blur (setFocus), so
 	// manual edits do not survive.
 	fConnStrPreview *editor.Editor
+	properties      *propsheet.Form
+	tabs            *controls.TabGroup
 
 	// history is the saved-connection picker; historyConns the connections
 	// behind its rows, most recent first (config.Config.MatchByServer("")).
 	history      *controls.ListBox
 	historyConns []config.Connection
+	historyItems []string // history's labels, historyConns' in order
+
+	// isNew is set by New: the form is a connection not yet saved, and History
+	// leads with a [NEW] row (historyConns[0], a zero Connection; newRowShown)
+	// standing for it, so Profile... names the connection being typed instead
+	// of the saved one still highlighted. newProfile and newAllow are that name
+	// and ceiling, saved with the connection once it succeeds
+	// (config.Config.AddOrUpdate); newTried is the last attempt that failed,
+	// which the row then names. Choosing a saved row, or any PreFill, leaves
+	// the mode; the row itself stays until the next Show or New (applyHistory).
+	isNew       bool
+	newRowShown bool
+	newProfile  string
+	newAllow    config.AllowClass
+	newTried    config.Connection
 
 	// Layout, computed by layoutFields and read back by Draw. rightX is the
-	// left edge of the tabbed pane; paneRuleX is the vertical rule's column,
-	// or -1 in one-pane mode.
+	// left edge of the tabbed pane; paneRuleX is the vertical rule's column in
+	// two-pane mode.
 	twoPane          bool
 	rightX           int
 	paneRuleX        int
-	historyHeaderY   int
-	tabRect          core.Rect
 	extraPropsLabelY int
-	connStrLabelY    int
+	themeLabelY      int
+	layoutRect       core.Rect
 
-	tab connectTab
 	// focusIdx == len(focusable) is the button row, the stop after the last
-	// field (dialogs.RingStep, ButtonRowKey); every field is blurred while it
-	// holds focus.
+	// outer scope. Form owns focus among the properties fields.
 	focusIdx  int
 	focusable []focusable
-	btnFocus  int // an index into the button row; see connectBtnDelete
 
 	// connecting is set from Connect until the attempt resolves: the dialog
 	// stays open, every control but Cancel is inert, a spinner runs.
@@ -162,25 +172,19 @@ type ConnectDialog struct {
 	forPeer  bool
 	peerThen func()
 
-	// drag is the text-selection gesture a field click starts; see
-	// dialogs.FieldGesture for call ordering.
-	drag dialogs.FieldGesture
+	gesture core.Gesture[focusable]
 }
 
 // NewConnectDialog creates the connection dialog.
 func NewConnectDialog(app *App) *ConnectDialog {
 	d := &ConnectDialog{app: app}
 	d.InitModal(connectDialogTitle, connectOnePaneWidth, connectDialogHeight)
-
-	methods := config.AllAuthMethods()
-	authItems := make([]string, len(methods))
-	for i, m := range methods {
-		authItems[i] = config.AuthMethodName(m)
-	}
+	d.SetContainer(true) // hosts Connection Profile
 
 	label := func(s string) string { return core.PadRight(s, connectLabelWidth) }
 	d.fServer = widgets.NewInputField(label("Server Name"), connectValueWidth, false)
-	d.ddAuth = widgets.NewDropDown(label("Authentication"), authItems, connectValueWidth)
+	d.ddAuth = widgets.NewDropDown(label("Authentication"), nil, connectValueWidth)
+	d.authChoice = widgets.BindDropDown(d.ddAuth, config.AllAuthMethods(), config.AuthMethodName)
 	d.fUser = widgets.NewInputField(label("User Name"), connectValueWidth, false)
 	d.fPassword = widgets.NewInputField(label("Password"), connectValueWidth, true)
 	d.cbRemember = widgets.NewCheckBox("Remember Password")
@@ -189,9 +193,12 @@ func NewConnectDialog(app *App) *ConnectDialog {
 	d.fDatabase = widgets.NewInputField(label("Database Name"), connectValueWidth, false)
 
 	d.ddEncrypt = widgets.NewDropDown(label("Encrypt"), nil, connectValueWidth)
+	d.encryptChoice = widgets.BindDropDown(d.ddEncrypt, nil, config.EncryptModeName)
 	d.setEncryptMode(config.EncryptMandatory)
 	d.cbTrust = widgets.NewCheckBox("Trust Server Certificate (skip validation)")
 	d.fHostCert = widgets.NewInputField(label("Host Name In Certificate"), connectValueWidth, false)
+	d.ddTheme = widgets.NewDropDown(label("Theme"), nil, connectValueWidth)
+	d.themeChoice = widgets.BindDropDown(d.ddTheme, config.AllColorThemes(), config.ColorThemeName)
 
 	d.fExtraProps = editor.NewEditor(nil)
 	d.fExtraProps.SetGutterVisible(false)
@@ -202,16 +209,51 @@ func NewConnectDialog(app *App) *ConnectDialog {
 	d.fConnStrPreview.SetWrapMode(true)
 	d.fConnStrPreview.OnRightClick = d.showConnStrMenu
 
+	fields := []propsheet.Field{
+		d.fServer, d.ddAuth, d.fUser, d.fPassword, d.cbRemember,
+		d.fTenantID, d.fClientID, d.fDatabase, d.ddEncrypt, d.cbTrust, d.fHostCert,
+	}
+	d.properties = propsheet.NewForm()
+	for _, field := range fields {
+		d.properties.Add(propsheet.NewFieldRow(field))
+	}
+	d.tabs = controls.NewTabGroupWithPages([]controls.TabPage{
+		{Label: connectTabLabels[0], Content: d.properties},
+		{Label: connectTabLabels[1], Text: "Connection String:", Content: d.fConnStrPreview},
+	}, func(int) { d.refreshConnStrPreview() })
+	d.tabs.Layout = controls.TabGroupLayout{CaptionRows: 1}
+	d.tabs.Separator = true
+	d.tabs.ContentFocusOnly = true
+	d.tabs.Navigation = controls.TabNavigation{Paging: true, ConsumeBoundary: true}
+
+	d.authChoice.OnChange = func(config.AuthMethod) {
+		d.applyAuthFields()
+		d.refreshConnStrPreview()
+	}
+	d.encryptChoice.OnChange = func(config.EncryptMode) { d.refreshConnStrPreview() }
+	// The app's theme, not part of the connection: applied and saved as
+	// Options applies it, rebuild included (the tree's style follows it).
+	d.themeChoice.OnChange = func(t config.ColorTheme) {
+		app.setColorTheme(t)
+		app.explorer.rebuild()
+		app.saveConfig(func(err error) {
+			if err != nil {
+				app.logStatus("save config: %v", err)
+			}
+		})
+	}
+	d.cbRemember.OnChange = func(bool) { d.refreshConnStrPreview() }
+	d.cbTrust.OnChange = func(bool) { d.refreshConnStrPreview() }
+
 	d.history = controls.NewListBox()
 	d.history.OnSelect = func(i int) { d.applyHistory(i) }
 	d.history.OnActivate = func(i int) {
 		d.applyHistory(i)
-		d.btnFocus = connectBtnConnect
-		d.doButton()
+		d.ButtonGroup().Run(connectBtnConnect)
 	}
 
+	d.setButtons()
 	d.applySize()
-	d.rebuildFocusable()
 	d.applyAuthFields()
 	return d
 }
@@ -221,37 +263,35 @@ func NewConnectDialog(app *App) *ConnectDialog {
 // across an open dialog switches modes.
 func (d *ConnectDialog) applySize() {
 	w := connectOnePaneWidth
-	if d.app != nil && d.app.screen != nil {
+	if d.app.screen != nil {
 		if sw, _ := d.app.screen.Size(); sw >= connectTwoPaneWidth {
 			w = connectTwoPaneWidth
 		}
 	}
 	d.SetSize(w, connectDialogHeight)
+	d.layoutFields()
 }
 
 // Relayout re-fits the dialog to a resized terminal, re-deciding the pane mode
 // first: ModalDialog.Relayout only recentres at the size last requested.
 func (d *ConnectDialog) Relayout() { d.applySize() }
 
-// rebuildFocusable rebuilds the focus ring for the current pane mode and
-// tab; a hidden tab's controls must not be reachable by Tab (the Custom
-// Properties editor is in both rings). Focus stays on the same widget if it
-// survives, else the first entry, and on the button row if it was there.
+// historyStop reports whether History takes focus: only while it shows rows.
+// A list with none would still move and activate an unseen selection.
+func (d *ConnectDialog) historyStop() bool {
+	return d.history.Bounds().H > 0
+}
+
+// rebuildFocusable maintains only the outer stops; TabGroup and Form own the
+// active page and its fields. A disappearing History stop cannot retain focus.
 func (d *ConnectDialog) rebuildFocusable() {
 	onButtons := d.focusable != nil && d.onButtons()
-	prev := d.focusedWidget()
+	prev := d.focusedScope()
 	var list []focusable
-	if d.twoPane {
+	if d.historyStop() {
 		list = append(list, d.history)
 	}
-	if d.tab == connectTabString {
-		list = append(list, d.fConnStrPreview, d.fExtraProps)
-	} else {
-		list = append(list,
-			d.fServer, d.ddAuth, d.fUser, d.fPassword, d.cbRemember,
-			d.fTenantID, d.fClientID, d.fDatabase, d.ddEncrypt, d.cbTrust,
-			d.fHostCert, d.fExtraProps)
-	}
+	list = append(list, d.tabs, d.fExtraProps, d.ddTheme)
 	d.focusable = list
 	if onButtons {
 		// A resize switching the pane mode is no reason to leave the buttons.
@@ -264,30 +304,49 @@ func (d *ConnectDialog) rebuildFocusable() {
 // onButtons reports whether the button row has focus.
 func (d *ConnectDialog) onButtons() bool { return d.focusIdx == len(d.focusable) }
 
-// focusedWidget is the ring entry that has focus, or nil on the button row and
-// before the first rebuild.
-func (d *ConnectDialog) focusedWidget() focusable {
+func (d *ConnectDialog) focusedScope() focusable {
 	if d.focusIdx < 0 || d.focusIdx >= len(d.focusable) {
 		return nil
 	}
 	return d.focusable[d.focusIdx]
 }
 
-// setTab switches the right pane and rebuilds the focus ring for it.
-func (d *ConnectDialog) setTab(t connectTab) {
-	if d.tab == t {
-		return
+// focusedWidget resolves inner form focus without keeping a second field index.
+func (d *ConnectDialog) focusedWidget() focusable {
+	w := d.focusedScope()
+	if w == d.tabs {
+		if d.tabs.ActiveContent() == d.properties {
+			if row, ok := d.properties.FocusedRow().(*propsheet.FieldRow); ok {
+				return row.Field
+			}
+			return nil
+		}
+		return d.fConnStrPreview
 	}
-	d.tab = t
-	// The preview is what the other tab shows; rebuild it before it is looked
-	// at rather than waiting for the next blur.
-	d.refreshConnStrPreview()
-	d.rebuildFocusable()
+	return w
+}
+
+// focusWidget also serves domain actions which need a specific credential field.
+func (d *ConnectDialog) focusWidget(w focusable) {
+	for i, row := range d.properties.Rows() {
+		if field, ok := row.(*propsheet.FieldRow); ok && field.Field == w {
+			d.tabs.SetActiveIndex(connectTabProperties)
+			d.properties.FocusRow(i)
+			d.setFocus(dialogs.IndexOfFocusable(d.focusable, d.tabs))
+			return
+		}
+	}
+	if w == d.fConnStrPreview {
+		d.tabs.SetActiveIndex(connectTabString)
+		w = d.tabs
+	}
+	d.setFocus(dialogs.IndexOfFocusable(d.focusable, w))
 }
 
 // authMethod is the method selected in ddAuth.
 func (d *ConnectDialog) authMethod() config.AuthMethod {
-	return config.AllAuthMethods()[d.ddAuth.Selected()]
+	method, _ := d.authChoice.Selected()
+	return method
 }
 
 // applyAuthFields enables the credential fields the selected method reads
@@ -304,10 +363,9 @@ func (d *ConnectDialog) applyAuthFields() {
 	d.cbRemember.SetEnabled(f.Password)
 	d.fTenantID.SetEnabled(f.Tenant)
 	d.fClientID.SetEnabled(f.Client)
-	// The dropdown is only in the ring on the properties tab; on the other one
-	// nothing focusable can be disabled, so there is nothing to move off.
-	if i := dialogs.IndexOfFocusable(d.focusable, d.ddAuth); i >= 0 && !d.onButtons() && !dialogs.FocusableEnabled(d.focusedWidget()) {
-		d.setFocus(i)
+	// Only the properties page can have a newly disabled focused field.
+	if d.properties.Focused() && !dialogs.FocusableEnabled(d.focusedWidget()) {
+		d.focusWidget(d.ddAuth)
 	}
 }
 
@@ -316,8 +374,15 @@ func (d *ConnectDialog) applyAuthFields() {
 // Enter presses from a field.
 func (d *ConnectDialog) moveFocus(dir int) {
 	d.setFocus(dialogs.RingStep(d.focusable, d.focusIdx, dir))
+	if d.focusedScope() == d.tabs && d.tabs.ActiveContent() == d.properties {
+		if dir < 0 {
+			d.properties.FocusLast()
+		} else {
+			d.properties.FocusFirst()
+		}
+	}
 	if !d.onButtons() {
-		d.btnFocus = connectBtnConnect
+		d.ButtonGroup().SetFocusedID(connectBtnConnect)
 	}
 }
 
@@ -330,26 +395,16 @@ func (d *ConnectDialog) moveFocus(dir int) {
 // repair. Showing it as Mandatory instead would let Connect quietly dial a mode
 // the file does not say. config.json is never rewritten for it.
 //
-// The "" fallback resolves an index rather than recursing with Mandatory:
-// recursion relies on AllEncryptModes containing Mandatory, and dropping a mode
-// would turn into a stack overflow. The final 0 keeps that local.
+// The "" fallback is nonrecursive. If Mandatory is ever removed, the fresh
+// binding retains its first offered mode rather than retrying indefinitely.
 func (d *ConnectDialog) setEncryptMode(m config.EncryptMode) {
 	modes := config.AllEncryptModes()
-	i := slices.Index(modes, m)
-	switch {
-	case m == "":
-		i = max(slices.Index(modes, config.EncryptMandatory), 0)
-	case i < 0:
-		i = len(modes)
+	if m != "" && !slices.Contains(modes, m) {
 		modes = append(modes, m)
 	}
-	items := make([]string, len(modes))
-	for j, mode := range modes {
-		items[j] = config.EncryptModeName(mode)
-	}
-	d.encryptModes = modes
-	d.ddEncrypt.SetItems(items)
-	d.ddEncrypt.SetSelected(i)
+	d.encryptChoice.SetValues(modes)
+	m = cmp.Or(m, config.EncryptMandatory)
+	d.encryptChoice.Select(m)
 }
 
 // PreFill pre-fills the dialog from an existing connection (the History
@@ -360,6 +415,7 @@ func (d *ConnectDialog) setEncryptMode(m config.EncryptMode) {
 // dialled. Remember Password is ticked for an entry carrying a password (or
 // an unreadable one) so older entries keep it until deliberately unticked.
 func (d *ConnectDialog) PreFill(c *config.Connection) {
+	d.isNew = false
 	d.fServer.SetValue(config.ResolveServer(c.Server, c.Port))
 	d.fDatabase.SetValue(c.Database)
 	d.fUser.SetValue(c.User)
@@ -371,12 +427,7 @@ func (d *ConnectDialog) PreFill(c *config.Connection) {
 	d.setEncryptMode(c.Encrypt)
 	d.fHostCert.SetValue(c.HostNameInCertificate)
 	d.fExtraProps.SetText(c.ExtraProperties)
-	for i, m := range config.AllAuthMethods() {
-		if m == c.AuthMethod {
-			d.ddAuth.SetSelected(i)
-			break
-		}
-	}
+	d.authChoice.Select(c.AuthMethod)
 	// A service principal saved before the dialog greyed User for it carries
 	// its application id there; db.toGosmoOptions falls back to it, and the
 	// field it now belongs in shows it.
@@ -396,18 +447,6 @@ func (d *ConnectDialog) PreFill(c *config.Connection) {
 	d.refreshConnStrPreview()
 }
 
-// buttonsDisabled is the gating DrawButtonsGated paints and doButton enforces.
-// Cancel is never gated — it is the only way out of an attempt in flight.
-func (d *ConnectDialog) buttonsDisabled() []bool {
-	gated := make([]bool, connectButtonCount)
-	gated[connectBtnDelete] = d.connecting || d.history.Selected() < 0
-	gated[connectBtnProfile] = gated[connectBtnDelete]
-	gated[connectBtnNew] = d.connecting
-	gated[connectBtnConnect] = !d.canConnect() || d.connecting
-	gated[connectBtnCancel] = false
-	return gated
-}
-
 // resetForm clears the right pane to its built state: empty fields, SQL
 // Server Authentication, Trust Server Certificate off, Encrypt Mandatory,
 // Remember Password off. History is left alone.
@@ -416,6 +455,14 @@ func (d *ConnectDialog) buttonsDisabled() []bool {
 // pre-fill, so a reset-and-dismissed dialog reopens on the latest
 // connection.
 func (d *ConnectDialog) resetForm() {
+	d.clearForm()
+	d.ButtonGroup().SetFocusedID(connectBtnConnect)
+	d.focusWidget(d.fServer)
+}
+
+// clearForm is resetForm leaving focus where it is (choosing the [NEW] row
+// from the History list keeps the list focused).
+func (d *ConnectDialog) clearForm() {
 	d.fServer.SetValue("")
 	d.fDatabase.SetValue("")
 	d.fUser.SetValue("")
@@ -426,14 +473,9 @@ func (d *ConnectDialog) resetForm() {
 	d.fExtraProps.SetText("")
 	d.cbRemember.SetChecked(false)
 	d.cbTrust.SetChecked(false)
-	d.ddAuth.SetSelected(0)
+	d.authChoice.Select(config.AuthSQLServer)
 	d.setEncryptMode(config.EncryptMandatory)
-	d.setTab(connectTabProperties)
 	d.applyAuthFields()
-	d.btnFocus = connectBtnConnect
-	if i := dialogs.IndexOfFocusable(d.focusable, d.fServer); i >= 0 {
-		d.setFocus(i)
-	}
 	d.refreshConnStrPreview()
 }
 
@@ -444,24 +486,44 @@ func (d *ConnectDialog) Show() {
 	d.ModalDialog.Show()
 	// A latch must not survive into the next showing (it would route every
 	// click to that field).
-	d.drag.Clear()
+	d.cancelInput()
+	d.gesture.Release()
+	d.tabs.CancelMouseDrag()
 	// Back onto Connect: an attempt moves focus to Cancel, and one that
 	// succeeded or was cancelled closed the dialog with it still there, so Enter
 	// would close instead of connecting.
-	d.btnFocus = connectBtnConnect
-	d.twoPane = d.Rect().W >= connectTwoPaneWidth
-	d.reloadHistory()
+	d.ButtonGroup().SetFocusedID(connectBtnConnect)
+	d.themeChoice.Select(d.app.cfg.Theme)
 	// Open on the most recent connection (as SSMS does), but only into an empty
 	// form: fields persist across Show/Hide and a half-typed server name must
-	// not be replaced.
+	// not be replaced. An empty New form is nothing to come back to either.
+	if d.isNew && strings.TrimSpace(d.fServer.Value()) == "" {
+		d.isNew = false
+	}
+	// Dropping the [NEW] row moves every saved row up one: the highlight with
+	// them, or a form edited off its row would reopen on the next connection.
+	sel, dropped := d.history.Selected(), d.newRowShown && !d.isNew
+	d.newRowShown = d.isNew
+	d.reloadHistory()
+	if dropped {
+		d.history.SetSelected(max(0, sel-1))
+	}
 	if len(d.historyConns) > 0 && strings.TrimSpace(d.fServer.Value()) == "" {
 		d.history.SetSelected(0)
 		d.applyHistory(0)
 	} else {
 		d.syncHistorySelection()
 	}
-	d.rebuildFocusable()
 	d.setFocus(0)
+}
+
+// startNew is New: an empty form on a [NEW] History row of its own (isNew).
+func (d *ConnectDialog) startNew() {
+	d.resetForm()
+	d.isNew, d.newRowShown = true, true
+	d.newProfile, d.newAllow, d.newTried = "", "", config.Connection{}
+	d.reloadHistory()
+	d.history.SetSelected(0)
 }
 
 // ShowForQueryPanel opens the dialog to connect qp (an Execute in a window
@@ -481,7 +543,7 @@ func (d *ConnectDialog) ShowForQueryPanel(qp *QueryPanel, then func()) {
 	d.Show()
 	// Onto the form, not History: Enter there re-fills from the highlighted row,
 	// which carries no database and, unremembered, no password.
-	d.setFocus(dialogs.IndexOfFocusable(d.focusable, d.fServer))
+	d.focusWidget(d.fServer)
 	d.target, d.targetThen = qp, then
 }
 
@@ -499,7 +561,7 @@ func (d *ConnectDialog) ShowForPeer(opts config.Connection, then func()) {
 	d.SetTitle("Connect to " + opts.Server)
 	// Onto the form, as ShowForQueryPanel: Enter on History would replace the
 	// pre-fill with an unrelated row.
-	d.setFocus(dialogs.IndexOfFocusable(d.focusable, d.fServer))
+	d.focusWidget(d.fServer)
 	d.forPeer, d.peerThen = true, then
 }
 
@@ -549,6 +611,7 @@ func (d *ConnectDialog) showConnStrMenu(x, y int) {
 		{Label: "Select All", Shortcut: "Ctrl+A", Action: a.selectAllInTarget,
 			Enabled: func() bool { return ed.Text() != "" }},
 	})
+	a.contextMenu.MarkContext()
 }
 
 // serverParts splits the Server Name field into the server (host plus named
@@ -557,15 +620,15 @@ func (d *ConnectDialog) showConnStrMenu(x, y int) {
 // An empty port is 0 (unspecified; a named instance gets its port from SQL
 // Browser). A non-numeric trailing port stays in the host per
 // gosmo.ParseServerAddress and the driver's error surfaces. A numeric port
-// outside 1-65535 is rejected, not defaulted to 1433, which would look like the
-// typo worked.
+// above 65535 is rejected, not defaulted to 1433, which would look like the
+// typo worked; a written 0 reads as no port.
 func (d *ConnectDialog) serverParts() (server string, port int, ok bool) {
 	host, instance, port := gosmo.ParseServerAddress(strings.TrimSpace(d.fServer.Value()))
 	server = host
 	if instance != "" {
 		server = host + `\` + instance
 	}
-	if port != 0 && (port < 1 || port > 65535) {
+	if port > 65535 {
 		return server, 0, false
 	}
 	return server, port, true
@@ -578,11 +641,9 @@ func (d *ConnectDialog) serverParts() (server string, port int, ok bool) {
 // whatever it holds, so a password typed before switching to Managed
 // Identity is not saved. The widget keeps its text.
 func (d *ConnectDialog) currentOptions() config.Connection {
-	server, port, ok := d.serverParts()
-	if !ok {
-		port = 0
-	}
+	server, port, _ := d.serverParts()
 	authMethod := d.authMethod()
+	encrypt, _ := d.encryptChoice.Selected()
 	f := config.FieldsFor(authMethod)
 	only := func(on bool, v string) string {
 		if on {
@@ -601,7 +662,7 @@ func (d *ConnectDialog) currentOptions() config.Connection {
 		TenantID:               only(f.Tenant, d.fTenantID.Value()),
 		ClientID:               only(f.Client, d.fClientID.Value()),
 		TrustServerCertificate: d.cbTrust.Checked(),
-		Encrypt:                d.encryptModes[d.ddEncrypt.Selected()],
+		Encrypt:                encrypt,
 		HostNameInCertificate:  d.fHostCert.Value(),
 		ExtraProperties:        d.fExtraProps.Text(),
 	}
@@ -615,86 +676,12 @@ func (d *ConnectDialog) canConnect() bool {
 	return server != ""
 }
 
-// connectSpinner is the busy indicator (Braille: one cell wide, so the
-// label after it never moves).
-var connectSpinner = widgets.SpinnerBraille
-
-// startConnect enters the connecting state and dials. The dialog closes on
-// success; on failure it returns to normal with fields as typed.
-func (d *ConnectDialog) startConnect(opts config.Connection) {
-	d.stopConnecting()
-	attempt := make(chan struct{})
-	// Background is deliberate: this dial produces the first ServerConn, so
-	// ARCHITECTURE.md § Threading model's "derive from sc.Server.Context()"
-	// cannot apply. Cancel/Escape abort through this cancel func; quitting
-	// mid-dial leaves it running but Run returns straight into exit.
-	ctx, cancel := context.WithCancel(context.Background())
-	d.connecting = true
-	d.connectStarted = time.Now()
-	d.connectAttempt = attempt
-	d.connectCancel = cancel
-	d.connectLabel = "Connecting..."
-	// Cancel is the only live control from here, so focus is moved onto it.
-	d.btnFocus = connectBtnCancel
-
-	d.app.animateUntil("animating the connect dialog spinner", connectSpinner.Period, attempt)
-
-	phase := func(label string) {
-		if d.connectAttempt == attempt {
-			d.connectLabel = label
-		}
-	}
-	done := func(err error) bool {
-		if d.connectAttempt != attempt {
-			// Cancelled, or superseded by a later attempt — this one no
-			// longer owns the dialog, and connectServer winds it back.
-			return false
-		}
-		d.stopConnecting()
-		if err == nil {
-			d.Hide()
-			return true
-		}
-		// Back onto Connect: startConnect moved focus to Cancel, and leaving it
-		// would let the Enter dismissing the error alert close the dialog.
-		d.btnFocus = connectBtnConnect
-		return true
-	}
-	if d.forPeer {
-		d.app.registerPeer(ctx, opts, phase, done, d.peerThen)
-		return
-	}
-	if qp := d.target; qp != nil {
-		then := d.targetThen
-		d.app.dialQueryPanel(ctx, qp, opts, d.app.profileOf(opts), phase, done, func() {
-			d.app.rememberConnection(opts)
-			if then != nil {
-				then()
-			}
-		})
-		return
-	}
-	d.app.connectServer(ctx, opts, phase, done)
-}
-
-// stopConnecting leaves the connecting state, stopping the spinner and
-// aborting any attempt in flight. Idempotent; after a finished attempt the
-// cancel is a no-op.
-func (d *ConnectDialog) stopConnecting() {
-	if d.connectAttempt != nil {
-		close(d.connectAttempt)
-		d.connectAttempt = nil
-	}
-	if d.connectCancel != nil {
-		d.connectCancel()
-		d.connectCancel = nil
-	}
-	d.connecting = false
-}
-
 // Hide leaves the connecting state so a dismissed dialog does not reopen
 // with a spinner running.
 func (d *ConnectDialog) Hide() {
+	d.cancelInput()
+	d.tabs.Focus(false)
+	d.fExtraProps.Focus(false)
 	d.stopConnecting()
 	d.target, d.targetThen = nil, nil
 	d.forPeer, d.peerThen = false, nil
@@ -711,8 +698,15 @@ func (d *ConnectDialog) FocusClipboardTargetAt(x, y int) bool {
 	if d.connecting {
 		return false
 	}
+	if d.tabs.OverlayActive() || d.ddTheme.OverlayActive() {
+		return false
+	}
+	if d.tabs.ActiveContent() == d.properties && d.properties.FocusCopyableAt(x, y) {
+		d.setFocus(dialogs.IndexOfFocusable(d.focusable, d.tabs))
+		return true
+	}
 	i := dialogs.ClipboardFieldAt(d.focusable, x, y)
-	if i < 0 || d.focusable[i] == focusable(d.fConnStrPreview) {
+	if i < 0 {
 		return false
 	}
 	d.setFocus(i)
@@ -722,5 +716,11 @@ func (d *ConnectDialog) FocusClipboardTargetAt(x, y int) bool {
 // FocusedClipboardTarget implements core.ClipboardHost: whichever text field or
 // editor has focus. A dropdown, checkbox, list or button answers nil.
 func (d *ConnectDialog) FocusedClipboardTarget() core.ClipboardTarget {
+	if d.connecting {
+		return nil
+	}
+	if d.focusedScope() == d.tabs {
+		return d.tabs.FocusedClipboardTarget()
+	}
 	return dialogs.FocusedClipboardTarget(d.focusable, d.focusIdx)
 }

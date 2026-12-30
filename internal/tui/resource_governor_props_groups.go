@@ -6,9 +6,11 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // resource_governor_props_groups.go is Resource Governor Properties > Workload
@@ -179,14 +181,8 @@ func pageRGGroups(sc *db.ServerConn, model *rgModel, focus rgFocus) propPage {
 			fractional := serverAtLeast(sc, gosmo.SQLServer2019)
 			tempdb := serverAtLeast(sc, gosmo.SQLServer2025)
 
-			loadedPools := make([]string, len(pools))
-			for i, p := range pools {
-				loadedPools[i] = p.Name
-			}
-			loadedExternals := make([]string, len(externals))
-			for i, p := range externals {
-				loadedExternals[i] = p.Name
-			}
+			loadedPools := slicex.Map(pools, func(p *gosmo.ResourcePool) string { return p.Name })
+			loadedExternals := slicex.Map(externals, func(p *gosmo.ExternalResourcePool) string { return p.Name })
 			// These are read and replaced on the UI goroutine only.
 			var poolNames, movable, externalNames []string
 			readModel := func() {
@@ -301,6 +297,7 @@ func pageRGGroups(sc *db.ServerConn, model *rgModel, focus rgFocus) propPage {
 				list.Reselect(0)
 				warnRemoved()
 			})
+			onDetailEdit(d.gridRows, func() { previewEdit(list.Current(), list.Commit, list.Redraw) })
 			d.moveRow.SetOnChange(func(to string) {
 				cur := list.Current()
 				if cur == nil {
@@ -361,9 +358,11 @@ func rgGroupColumns(tempdb bool) ([]string, func(*rgGroupEdit) []string) {
 // group may move to and the external pools, which the pool pages change.
 type rgGroupDetail struct {
 	moveRow *propsheet.SelectRow
-	rows    []propsheet.Row
-	show    func(e *rgGroupEdit, movable, externalNames []string)
-	commit  func(e *rgGroupEdit)
+	// gridRows are the rows with a column in the grid.
+	gridRows []propsheet.Row
+	rows     []propsheet.Row
+	show     func(e *rgGroupEdit, movable, externalNames []string)
+	commit   func(e *rgGroupEdit)
 }
 
 // newRGGroupDetail builds the Workload Groups detail form; fractional allows
@@ -383,6 +382,11 @@ func newRGGroupDetail(fractional, tempdb bool, movable, externalNames []string) 
 	tempdbPctRow.SetValidate(rgFloatValidator(0, 100, false, true))
 	tempdbMBRow := propsheet.Text("Tempdb data limit (MB)", "", 14)
 	tempdbMBRow.SetValidate(rgFloatValidator(0, 1e15, false, true))
+	// The decimal rows are Text, not Int: take only what a decimal can hold (the
+	// validator still checks range), right-aligned with the Int rows' digits.
+	for _, r := range []*propsheet.TextRow{grantRow, tempdbPctRow, tempdbMBRow} {
+		r.SetInputKind(widgets.InputDecimal)
+	}
 	textRows := []*propsheet.TextRow{grantRow, cpuRow, timeoutRow, dopRow, requestsRow}
 	if tempdb {
 		textRows = append(textRows, tempdbPctRow, tempdbMBRow)
@@ -460,6 +464,10 @@ func newRGGroupDetail(fractional, tempdb bool, movable, externalNames []string) 
 		tempdbPctRow.SetValue(v.tempdbPercent)
 		tempdbMBRow.SetValue(v.tempdbMB)
 	}
+	gridRows := []propsheet.Row{importanceRow, externalRow}
+	for _, row := range textRows {
+		gridRows = append(gridRows, row)
+	}
 	rows := []propsheet.Row{
 		propsheet.Section("Selected workload group"),
 		selectedRow,
@@ -470,13 +478,13 @@ func newRGGroupDetail(fractional, tempdb bool, movable, externalNames []string) 
 		rows = append(rows, tempdbPctRow, tempdbMBRow,
 			propsheet.Note("Tempdb data limits: blank is no limit."))
 	}
-	return &rgGroupDetail{moveRow: moveRow, rows: rows, show: show, commit: commit}
+	return &rgGroupDetail{moveRow: moveRow, gridRows: gridRows, rows: rows, show: show, commit: commit}
 }
 
 // rgGroupsApply plans the Workload Groups page's creates, drops and alters.
 func rgGroupsApply(sc *db.ServerConn, edits *propsheet.PendingEdits[*rgGroupEdit]) propApply {
 	return func(ctx context.Context) error {
-		plan, err := rgPlanFrom(ctx)
+		plan, err := planFrom(ctx)
 		if err != nil {
 			return err
 		}

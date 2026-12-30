@@ -3,9 +3,11 @@ package tui
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/gdamore/tcell/v3"
 
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/tui/dashboard"
 	"github.com/radix29/tuikit/charts"
@@ -15,8 +17,7 @@ import (
 // held.
 const maxSessionRows = 10
 
-// maxFileBars caps drawn tempdb files; more than this is a configuration
-// problem the advisory line names.
+// maxFileBars bounds the file readout; the advisory names any omitted files.
 const maxFileBars = 12
 
 // tempdbObjectColors give each object kind a fixed colour, indexed by
@@ -100,11 +101,7 @@ func (am *ActivityMonitor) buildTempDBView() dashboard.TempDBView {
 // tooltips.
 func (am *ActivityMonitor) tempdbTimes() []string {
 	samples := am.tdStore.Samples()
-	out := make([]string, len(samples))
-	for i, s := range samples {
-		out[i] = s.At.Format("15:04:05")
-	}
-	return out
+	return slicex.Map(samples, func(s activity.TempDBSample) string { return s.At.Format("15:04:05") })
 }
 
 // tempdbObjectSeries is one stacked series per object kind, in declaration
@@ -159,10 +156,7 @@ func tempdbFileBars(s activity.TempDBSample) []charts.Bar {
 	}
 	bars := make([]charts.Bar, 0, len(files))
 	for _, f := range files {
-		free := f.SizeMB - f.UsedMB
-		if free < 0 {
-			free = 0
-		}
+		free := max(f.SizeMB-f.UsedMB, 0)
 		label := f.Name
 		if f.Type == "LOG" {
 			label += " (log)"
@@ -187,22 +181,28 @@ const maxRecommendedFiles = 8
 // Standard guidance: one data file per core up to eight, all the same size (an
 // oversized file takes more allocations, reintroducing the contention).
 func tempdbFileAdvice(s activity.TempDBSample) string {
+	var advice []string
+	if len(s.Files) > maxFileBars {
+		advice = append(advice, fmt.Sprintf("Showing %d of %d files.", maxFileBars, len(s.Files)))
+	}
 	data := s.DataFiles()
 	if len(data) == 0 {
-		return ""
+		return strings.Join(advice, " ")
 	}
 	want := min(s.Cores, maxRecommendedFiles)
 	if s.Cores > 0 && len(data) < want {
-		return fmt.Sprintf("%d data files for %d cores — one file per core up to %d is the usual recommendation.",
-			len(data), s.Cores, maxRecommendedFiles)
-	}
-	first := data[0].SizeMB
-	for _, f := range data[1:] {
-		if f.SizeMB != first {
-			return "Data files are not all the same size — the largest takes a disproportionate share of allocations."
+		advice = append(advice, fmt.Sprintf("%d data files for %d cores — one file per core up to %d is the usual recommendation.",
+			len(data), s.Cores, maxRecommendedFiles))
+	} else {
+		first := data[0].SizeMB
+		for _, f := range data[1:] {
+			if f.SizeMB != first {
+				advice = append(advice, "Data files are not all the same size — the largest takes a disproportionate share of allocations.")
+				break
+			}
 		}
 	}
-	return ""
+	return strings.Join(advice, " ")
 }
 
 // tempdbSessionRows formats the busiest sessions for the usage grid.

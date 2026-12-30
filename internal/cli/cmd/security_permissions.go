@@ -7,15 +7,19 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
+	"github.com/radix29/gossms/internal/db"
 )
 
 // security grant/deny/revoke and security role add-member/remove-member
-// (phase 8, D6): all admin, as query run classes GRANT, DENY, REVOKE and
-// ALTER [SERVER] ROLE (D1). None takes --confirm (D3): each is undone by its
-// opposite, and --dry-run is the safeguard.
+// are all admin, as query run classes GRANT, DENY, REVOKE and
+// ALTER [SERVER] ROLE. Each is undone by its opposite, with --dry-run the
+// safeguard, so none asks for --confirm — but for a permission on a whole
+// object that takes the principal's column entries with it: those its opposite
+// does not bring back (columnEntriesConfirmed).
 
 // The security writes' own options.
 const (
@@ -66,6 +70,7 @@ func securityWriteCommands(d Deps) []*spec.Command {
 			{Name: optOn, Type: spec.TypeString, Help: onHelp},
 			{Name: principalOpt, Type: spec.TypeString, Help: principalHelp},
 			{Name: optColumns, Type: spec.TypeList, Help: "Only these columns of a table, view or table-valued function"},
+			{Name: optConfirm, Type: spec.TypeString, Help: "The --on value again, exactly as given: accepts losing the principal's column entries"},
 		})
 	}
 	const principalHelp = "the user, database role or application role; with --on SERVER, the login or server role"
@@ -78,7 +83,10 @@ func securityWriteCommands(d Deps) []*spec.Command {
 		"permission the securable's class does not take — EXECUTE on a table, SELECT on a procedure — is exit 2 " +
 		"before anything is sent, the hint listing the ones it does. Several permissions, comma-separated, are one " +
 		"statement each, in the order given. --columns narrows the permission to columns of a table, view or " +
-		"table-valued function (each table or view column read first). The set permissions is the principal's " +
+		"table-valued function (each table or view column read first). Without it, a statement on such an object also " +
+		"clears the principal's entries for the same permission on single columns — a REVOKE all of them, a DENY the " +
+		"GRANTs, a GRANT the DENYs — and its opposite does not bring them back: that is refused, naming them, " +
+		"without --confirm and the --on value (exit 7, with --dry-run too). The set permissions is the principal's " +
 		"explicit entries on the securable (its columns included): after the change, or with --dry-run as they " +
 		"stand. A change the set does not show is a warning: SQL Server ignores, with an informational message " +
 		"only, a statement naming sa, dbo, the securable's owner or the caller itself. Needs --allow admin, and on the server CONTROL on the securable, the permission itself WITH GRANT " +
@@ -251,6 +259,8 @@ type permissionRequest struct {
 	principal string
 	columns   []string
 	opts      gosmo.PermissionOptions
+	onText    string // --on as given, which --confirm repeats
+	confirmed bool
 }
 
 func newPermissionRequest(inv *spec.Invocation, verb gosmo.PermissionVerb) (permissionRequest, error) {
@@ -262,8 +272,16 @@ func newPermissionRequest(inv *spec.Invocation, verb gosmo.PermissionVerb) (perm
 	if !inv.Given[optOn] {
 		return req, usageError("--on is required", onHelp+".")
 	}
-	if req.on, err = parseOn(inv.Values[optOn].(string)); err != nil {
+	req.onText = inv.Values[optOn].(string)
+	if req.on, err = parseOn(req.onText); err != nil {
 		return req, err
+	}
+	if inv.Given[optConfirm] {
+		confirm := inv.Values[optConfirm].(string)
+		if req.confirmed = confirm == req.onText; !req.confirmed {
+			return req, output.NewError(output.CodeBlocked, fmt.Sprintf("--confirm %q is not the --on value as given", confirm),
+				fmt.Sprintf("Add --confirm %q to accept losing the principal's column entries on it.", req.onText))
+		}
 	}
 	principalOpt := optTo
 	if verb == gosmo.VerbRevoke {
@@ -344,6 +362,10 @@ func (d Deps) securityPermissionWrite(verb gosmo.PermissionVerb) spec.Handler {
 			return res, err
 		}
 
+		if err := columnEntriesConfirmed(ctx, res, dbase, sec, p.name, req); err != nil {
+			return res, err
+		}
+
 		scope := scopeDatabase
 		if dbase == nil {
 			scope = scopeServer
@@ -387,6 +409,42 @@ func (d Deps) securityPermissionWrite(verb gosmo.PermissionVerb) spec.Handler {
 		}
 		return res, werr
 	}
+}
+
+// columnEntriesConfirmed refuses req on a whole object, --confirm not given,
+// when it would take principal's column entries there with it
+// (db.ColumnEntriesTaken); confirmed, it names them in a warning. A dry run is
+// refused alike: its statement does not show the loss.
+func columnEntriesConfirmed(ctx context.Context, res *output.Result, dbase *gosmo.Database, sec gosmo.Securable,
+	principal string, req permissionRequest) error {
+	if !sec.Class.HasColumns() || len(sec.Columns) > 0 {
+		return nil
+	}
+	entries, err := dbase.ColumnPermissionsForPrincipal(ctx, principal)
+	if err != nil {
+		return readError(err)
+	}
+	// Both names are the catalog's own spelling.
+	entries = slices.DeleteFunc(entries, func(e *gosmo.ColumnPermissionEntry) bool {
+		return e.ObjectType != sec.Class || e.Schema != sec.Schema || e.Object != sec.Name
+	})
+	var taken []string
+	for _, perm := range req.perms {
+		if lost := db.ColumnEntriesTaken(req.verb, req.opts, perm, entries); len(lost) > 0 {
+			taken = append(taken, db.ColumnEntriesText(lost, req.opts, 0))
+		}
+	}
+	if len(taken) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("a %s on the whole of %s also takes %s's column entries: %s", req.verb, securableText(sec),
+		gosmo.QuoteName(principal), strings.Join(taken, "; "))
+	if !req.confirmed {
+		return output.NewError(output.CodeBlocked, msg,
+			fmt.Sprintf("Add --confirm %q to accept it, or name the columns to change with --columns.", req.onText))
+	}
+	res.Warnings = append(res.Warnings, strings.ToUpper(msg[:1])+msg[1:]+".")
+	return nil
 }
 
 // permissionFields is grant/deny/revoke's record, before dryRun.
@@ -524,10 +582,7 @@ func resolveSecurable(ctx context.Context, dbase *gosmo.Database, on onSpec) (go
 		if err != nil {
 			return gosmo.Securable{}, readError(err)
 		}
-		names := make([]string, len(schemas))
-		for i, s := range schemas {
-			names[i] = s.Name
-		}
+		names := slicex.Map(schemas, func(s *gosmo.Schema) string { return s.Name })
 		name, ok := matchName(names, n)
 		if !ok {
 			return gosmo.Securable{}, output.NewError(output.CodeNotFound,
@@ -553,7 +608,7 @@ func resolveSecurable(ctx context.Context, dbase *gosmo.Database, on onSpec) (go
 	case onType:
 		return resolveType(ctx, dbase, on)
 	}
-	n, err := parseObjectName(on.name, dbase.Name)
+	n, err := parseObjectName(on.name, dbase.Name, serverCollation(dbase.Server()))
 	if err != nil {
 		return gosmo.Securable{}, err
 	}
@@ -572,7 +627,7 @@ func resolveSecurable(ctx context.Context, dbase *gosmo.Database, on onSpec) (go
 
 // onePartName is on's name as one unquoted part.
 func onePartName(on onSpec, dbase *gosmo.Database) (string, error) {
-	n, err := parseObjectName(on.name, dbase.Name)
+	n, err := parseObjectName(on.name, dbase.Name, serverCollation(dbase.Server()))
 	if err != nil {
 		return "", err
 	}
@@ -604,7 +659,7 @@ func matchName(names []string, name string) (string, bool) {
 // resolveType finds TYPE::'s user-defined data, table or CLR type: a
 // two-part name as given, a one-part one across schemas.
 func resolveType(ctx context.Context, dbase *gosmo.Database, on onSpec) (gosmo.Securable, error) {
-	n, err := parseObjectName(on.name, dbase.Name)
+	n, err := parseObjectName(on.name, dbase.Name, serverCollation(dbase.Server()))
 	if err != nil {
 		return gosmo.Securable{}, err
 	}
@@ -653,10 +708,7 @@ func resolveType(ctx context.Context, dbase *gosmo.Database, on onSpec) (gosmo.S
 	case 1:
 		return gosmo.Securable{Class: gosmo.SecurableUserType, Schema: found[0].Schema, Name: found[0].Name}, nil
 	}
-	names := make([]string, len(found))
-	for i, t := range found {
-		names[i] = t.String()
-	}
+	names := slicex.Map(found, func(t ObjectName) string { return t.String() })
 	return gosmo.Securable{}, usageError(fmt.Sprintf("type %s is in %d schemas: %s", n, len(found), strings.Join(names, ", ")),
 		"Name the schema: TYPE::schema.name.")
 }
@@ -694,10 +746,7 @@ func resolveColumns(ctx context.Context, dbase *gosmo.Database, sec gosmo.Secura
 		}
 		return out, nil
 	}
-	names := make([]string, len(cols))
-	for i, c := range cols {
-		names[i] = c.Name
-	}
+	names := slicex.Map(cols, func(c *gosmo.Column) string { return c.Name })
 	out := make([]string, 0, len(asked))
 	for _, a := range asked {
 		name, ok := matchName(names, a)

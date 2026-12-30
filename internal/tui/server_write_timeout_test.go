@@ -71,6 +71,8 @@ func TestServerWriteContextOutlivesAFolderRead(t *testing.T) {
 // failed restore, deliberately on the short budget. The repair is gosmo's now
 // (RestoreOptions.CloseExistingConnections), on gosmo's own 10s.
 var readTimeoutSites = map[string]int{
+	// Which delete applies, read before the question is asked.
+	"ag_delete.go":       1,
 	"alwayson_menu.go":   2,
 	"app_connections.go": 1,
 	// 4: includes refreshStateLabel, the Resource Governor and Database Mail
@@ -88,25 +90,43 @@ var readTimeoutSites = map[string]int{
 	"detail_browser_backfill.go": 1,
 	// 2: the Databases folder's list-and-backfill loader, and one database's
 	// own properties-plus-disk-usage fetch.
-	"detail_browser_databases.go": 2,
-	"detail_browser_logins.go":    1,
+	"detail_browser_databases.go":    2,
+	"detail_browser_dependencies.go": 1,
+	// A storage folder listing's half of the node-detail budget.
+	"detail_browser_external.go": 1,
+	"detail_browser_logins.go":   1,
 	// 2: a schema group's narrowed folder listing, a grouped folder's schema counts.
 	"detail_browser_group_schema.go": 2,
 	// The node-detail fetch — see DetailBrowser.fetch.
-	"detail_browser_runs.go":          1,
-	"detail_browser_server.go":        1,
-	"detail_browser_tables.go":        1,
-	"detail_browser_object_pane.go": 1,
-	"explorer_object_actions.go":      1,
+	"detail_browser_runs.go":        1,
+	"detail_browser_schema.go":      1,
+	"detail_browser_server.go":      1,
+	"detail_browser_snapshots.go":   1,
+	"detail_browser_tables.go":      1,
+	"detail_browser_object_pane.go": 2,
+	"detail_browser_principal.go":   1,
+	// A group node's Refresh re-reading its role.
+	"explorer_alwayson.go": 1,
+	// A database node's Refresh re-reading its state.
+	"explorer_databases.go":        1,
+	"explorer_listings.go":         1,
+	"explorer_listings_details.go": 1,
+	"explorer_object_actions.go":   1,
 	// 3: the index read before each cascade action, the check for a
 	// population after one that may start it, and each read of a followed
 	// population.
 	"fulltext_index_ops.go": 3,
+	"policy_export.go":      1, // reads the policy to export; the file write has none
 	"properties_dialog.go":  1,
+	// The folders to move to, and a project's versions.
+	"explorer_ssis.go":       1,
+	"ssis_object_dialogs.go": 1,
 	// The default data and log directories — RestoreDialog.loadDefaultPaths.
 	"restore_dialog_files.go": 1,
 	"restore_dialog_ops.go":   6,
 	"scripting.go":            1,
+	// The Objects page's checklist.
+	"generate_scripts_dialog.go": 1,
 }
 
 // TestOnlyReadsUseTheReadTimeout pins readTimeoutSites against the package.

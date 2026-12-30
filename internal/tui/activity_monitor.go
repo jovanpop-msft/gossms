@@ -1,20 +1,24 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/radix29/gossms/internal/activity"
+	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
 	fabricdata "github.com/radix29/gossms/internal/fabricdw"
 	"github.com/radix29/gossms/internal/tui/dashboard"
 	fabricui "github.com/radix29/gossms/internal/tui/fabricdw"
 	"github.com/radix29/tuikit/charts"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/layout"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // amTab identifies an Activity Monitor tab. Which tabs a connection offers is
@@ -25,6 +29,7 @@ const (
 	amTabHistory amTab = iota
 	amTabSample
 	amTabTempDB
+	amTabWaits
 	amTabSessions
 	amTabBlock
 	amTabInstance
@@ -34,17 +39,17 @@ const (
 )
 
 // amTabLabels are the tab-bar labels, indexed by amTab.
-var amTabLabels = [amTabCount]string{"History", "Sample", "TempDB", "Sessions", "Block", "Instance", "Pool Activity", "Warehouse Activity"}
+var amTabLabels = [amTabCount]string{"History", "Sample", "TempDB", "Waits", "Sessions", "Block", "Instance", "Pool Activity", "Warehouse Activity"}
 
 // amAllTabs is every tab in bar order. Per-tab arrays stay indexed by amTab and
 // sized amTabCount (an unoffered tab just keeps an unreachable scroll
 // position); only the bar is a slice.
-var amAllTabs = []amTab{amTabHistory, amTabSample, amTabTempDB, amTabSessions, amTabBlock, amTabInstance, amTabFabricPools, amTabFabricWarehouse}
+var amAllTabs = []amTab{amTabHistory, amTabSample, amTabTempDB, amTabWaits, amTabSessions, amTabBlock, amTabInstance, amTabFabricPools, amTabFabricWarehouse}
 
 // dashboardTab reports whether t is fed by the shared activity collector
-// (History and Sample, one rate and Pause). TempDB and Instance have their own
+// (History, Sample and Waits, one rate and Pause). TempDB and Instance have their own
 // feeds.
-func (t amTab) dashboardTab() bool { return t == amTabHistory || t == amTabSample }
+func (t amTab) dashboardTab() bool { return t == amTabHistory || t == amTabSample || t == amTabWaits }
 
 func (t amTab) fabricTab() bool { return t == amTabFabricPools || t == amTabFabricWarehouse }
 
@@ -53,11 +58,6 @@ func (t amTab) fabricTab() bool { return t == amTabFabricPools || t == amTabFabr
 func (t amTab) canvasTab() bool {
 	return t.dashboardTab() || t == amTabTempDB || t == amTabInstance || t.fabricTab()
 }
-
-// azureOnly reports whether t needs an Azure engine edition. Instance reads
-// sys.server_resource_stats, sys.dm_instance_resource_governance and
-// sys.dm_os_job_object, which exist only there (gosmo refuses them elsewhere).
-func (t amTab) azureOnly() bool { return t == amTabInstance }
 
 // amRates are the refresh intervals the rate selector offers.
 var amRates = []time.Duration{
@@ -96,12 +96,12 @@ var amTempDBRateLabels = []string{"10 s", "30 s", "60 s"}
 const defaultTempDBRateIdx = 1
 
 // ActivityMonitor is a multi-tab view of one server's live activity, hosted by
-// layout.PanelManager. History, Sample and TempDB render internal/tui/dashboard
+// layout.PanelManager. History, Sample, TempDB and Waits render internal/tui/dashboard
 // into a fixed-size off-screen canvas scrolled by a viewport; Sessions and
-// Block are grids over sp_WhoIsActive and sp_block.
+// Block are grids over sp_WhoIsActive and sp_block (read-only DMV SQL on Fabric).
 //
-// One collector feeds History and Sample (Sample draws History's newest
-// sample), so one rate and Pause govern both. TempDB has its own collector,
+// One collector feeds History, Sample (which draws History's newest sample) and
+// Waits, so one rate and Pause govern all three. TempDB has its own collector,
 // store and rate.
 type ActivityMonitor struct {
 	app  *App
@@ -110,11 +110,12 @@ type ActivityMonitor struct {
 	rect   core.Rect
 	active bool
 
-	tab amTab
+	tab           amTab
+	tabs          []amTab
+	group         *controls.TabGroup
+	collectorNote widgets.StateRegion
 
-	// vp is per tab, so returning to a tab restores its position; viewport
-	// sets the active one's geometry. Each holds its scrollbar drag latches.
-	vp [amTabCount]core.Viewport
+	canvases [amTabCount]charts.ChartCanvas[amCanvasKey]
 
 	// act, td and inst own the native dashboard feeds. Fabric reads Query
 	// Insights instead; feed() selects the active feed.
@@ -130,6 +131,10 @@ type ActivityMonitor struct {
 
 	history dashboard.HistoryView
 	sample  dashboard.SampleView
+	waits   dashboard.WaitsView
+
+	// waitsPane is the Waits tab: its charts over two grids.
+	waitsPane *amWaitsPane
 
 	// The TempDB tab's own store (slow ticks, hours retained).
 	tdStore activity.TempDBStore
@@ -144,6 +149,9 @@ type ActivityMonitor struct {
 	blk  *amProcTab
 	sess *amProcTab
 
+	// Only the latest session lookup may open a termination question.
+	killLookup latest
+
 	// feedConn is the dashboard collectors' connection (also in owned), kept so a
 	// stopped collector can restart without reopening the panel.
 	feedConn   *db.ServerConn
@@ -155,7 +163,6 @@ type ActivityMonitor struct {
 	tabRect     core.Rect
 	toolRect    core.Rect
 	contentRect core.Rect // everything below the toolbar, scrollbars included
-	viewRect    core.Rect // the dashboard viewport, scrollbars excluded
 
 	// tools is the panel's toolbar row (not App's icon strip). Rate controls
 	// disable only once their collector has started and stopped
@@ -164,25 +171,13 @@ type ActivityMonitor struct {
 	// cell holds controls the row is too narrow for: a dashboard row needs 47
 	// columns and the pane gets 70% of the terminal, so Pause (no key binding)
 	// would vanish below 68 columns.
-	tools      controls.ToolRow
-	toolPrefix string
-	// toolsEnd is the column past the last control (More included); the
-	// collector state fits into what's left.
-	toolsEnd     int
+	tools        controls.ToolRow
+	rateChoice   containers.ChoiceSelector[time.Duration]
+	toolPrefix   string
 	refreshTools controls.ToolRow
 	refreshRect  core.Rect
 	loadingDone  chan struct{}
 	loadingAt    time.Time
-
-	// hits records where each History chart's plot landed, in canvas
-	// coordinates, on the last draw.
-	hits []charts.PlotHit
-
-	// canvas is the last rendered dashboard and canvasKey its inputs. Draw runs
-	// every event and a full render costs milliseconds, while views change only per
-	// sample.
-	canvas    *core.Buffer
-	canvasKey amCanvasKey
 
 	// viewGen counts view-model rebuilds and marks the canvas stale: store Len
 	// stops changing once pruning starts, but contents keep moving.
@@ -192,8 +187,6 @@ type ActivityMonitor struct {
 	// redraws, so a paused dashboard keeps it; refreshTooltip moves it onto its
 	// sample's column each draw.
 	tooltip *charts.Pin
-
-	dragZone core.Gesture[amDragZone]
 }
 
 // amFeed is one dashboard's collector state: rates, Pause, running, last
@@ -286,17 +279,12 @@ type amInstanceFeed struct {
 	sample amInstanceSample
 }
 
-// amCanvasKey is everything a rendered canvas depends on; any change forces a
-// redraw.
+// amCanvasKey supplies domain render inputs; ChartCanvas adds size and palette.
 type amCanvasKey struct {
 	tab      amTab
-	w, h     int
 	gen      uint64
 	header   dashboard.Header
 	interval time.Duration
-	// palette re-renders on a theme switch; without it a paused monitor (no new
-	// gen) keeps the old theme's colours.
-	palette theme.Palette
 }
 
 // NewActivityMonitor creates the panel for one server connection.
@@ -323,31 +311,84 @@ func NewActivityMonitor(app *App, sc *db.ServerConn) *ActivityMonitor {
 			status:     noSamplesStatus,
 		}},
 	})
+	am.collectorNote.Style = widgets.PanelStateStyle
 	am.act.restart = am.startActivityCollector
 	am.td.restart = am.startTempDBCollector
 	am.inst.restart = am.startInstancePoller
 	if sc.IsFabricDW() {
 		am.initFabric()
 	}
+	am.waitsPane = newAMWaitsPane(am)
 	am.blk = am.newProcTab(activity.BlockProc, "")
 	am.sess = am.newProcTab(activity.WhoIsActiveProc, whoIsActiveCredit())
+	if sc.IsFabricDW() {
+		am.blk.credit = fabricui.BlockingCredit
+	}
 	// The gate is the cells' own Disabled and Reason, which buildTools latches.
 	am.tools.Status = app.setStatus
+	am.fabric.PoolPicker.Row.Status = app.setStatus
 	am.refreshTools = controls.ToolRow{
 		NoOverflow: true,
 		Status:     app.setStatus,
-		Cells:      []controls.ToolCell{{Label: "Refresh", Action: am.refresh}},
+		Cells:      []controls.ToolCell{{ID: amRefreshID, Label: "Refresh", Action: am.refresh}},
 	}
+	am.bindRateChoices()
 	am.buildTools()
 	return am
 }
 
-// Title implements Panel.
-func (am *ActivityMonitor) Title() string { return "Activity Monitor" }
+// amTitleNameMax caps the profile or server in a shortened tab title.
+const amTitleNameMax = 20
+
+// Title implements Panel. With several Activity Monitors open it is shortened
+// and names its server, so their tabs can be told apart.
+func (am *ActivityMonitor) Title() string {
+	first := am.app.panels.FindIndex(isActivityMonitor)
+	if first < 0 || am.app.panels.FindIndex(func(p layout.Panel) bool {
+		return isActivityMonitor(p) && p != am.app.panels.PanelAt(first)
+	}) < 0 {
+		return "Activity Monitor"
+	}
+	name := am.app.profileOf(am.conn.Opts)
+	if name != "" {
+		name = shortName(name, amTitleNameMax)
+	} else {
+		name = shortAddress(config.ConnectionAddress(am.conn.Opts), amTitleNameMax)
+	}
+	// One Fabric server has a monitor per warehouse.
+	if am.warehouse != "" {
+		name += "/" + shortName(am.warehouse, amTitleNameMax)
+	}
+	return "ActMon — " + name
+}
+
+// ListPreview implements layout.ListPreviewer: the server in full, which the
+// title may cut.
+func (am *ActivityMonitor) ListPreview() string {
+	name := am.app.profileOf(am.conn.Opts)
+	if name == "" {
+		name = config.ConnectionAddress(am.conn.Opts)
+	}
+	return "Activity Monitor - " + name
+}
+
+func isActivityMonitor(p layout.Panel) bool {
+	_, ok := p.(*ActivityMonitor)
+	return ok
+}
 
 // SetActive implements Activatable.
 func (am *ActivityMonitor) SetActive(v bool) {
+	if am.active && !v {
+		am.rateChoice.Invalidate()
+	}
+	if !v {
+		am.killLookup.Abandon()
+	}
 	am.active = v
+	if am.group != nil {
+		am.group.Focus(v)
+	}
 	am.syncLoading()
 	if am.conn.IsFabricDW() {
 		am.fabric.State.SetActive(v)
@@ -357,6 +398,8 @@ func (am *ActivityMonitor) SetActive(v bool) {
 // Close releases the collector goroutines, per-tab connections and samples.
 func (am *ActivityMonitor) Close() {
 	am.SetActive(false)
+	am.rateChoice.SetConfig(containers.ChoiceConfig[time.Duration]{})
+	am.group.SetPages(nil)
 	if am.fabric.stopDial != nil {
 		am.fabric.stopDial()
 		am.fabric.stopDial = nil
@@ -389,6 +432,8 @@ func (am *ActivityMonitor) Close() {
 	am.inst.sample = amInstanceSample{}
 	am.history = dashboard.HistoryView{}
 	am.sample = dashboard.SampleView{}
+	am.waits = dashboard.WaitsView{}
+	am.waitsPane.release()
 	am.tempdb = dashboard.TempDBView{}
 	am.instance = dashboard.InstanceView{}
 	am.fabric.State.Close()
@@ -396,7 +441,10 @@ func (am *ActivityMonitor) Close() {
 	am.invalidateView()
 	// The views are empty now, so drop it outright.
 	am.tooltip = nil
-	am.canvas = nil
+	for i := range am.canvases {
+		am.canvases[i].Invalidate()
+		am.canvases[i].CancelMouseDrag()
+	}
 }
 
 // startCollector takes ownership of the connection and starts its engine's
@@ -423,7 +471,7 @@ func (am *ActivityMonitor) feeds() []*amFeed {
 	return []*amFeed{&am.act, &am.td, &am.inst.amFeed}
 }
 
-// startActivityCollector starts the History/Sample collector.
+// startActivityCollector starts the History/Sample/Waits collector.
 func (am *ActivityMonitor) startActivityCollector() {
 	conn := am.feedConn
 	if conn == nil || conn.Server == nil {
@@ -452,10 +500,10 @@ func (am *ActivityMonitor) startTempDBCollector() {
 // Poller, not a Collector, because the reading is already a history (see
 // activity_monitor_instance.go).
 //
-// No-op off Azure: the views don't exist and visibleTabs withholds the tab.
+// No-op off Managed Instance: visibleTabs withholds the unsupported tab.
 func (am *ActivityMonitor) startInstancePoller() {
 	conn := am.feedConn
-	if conn == nil || conn.Server == nil || !serverIsAzure(conn) {
+	if conn == nil || conn.Server == nil || !conn.Server.Info().IsManagedInstance() {
 		return
 	}
 	// Captured outside the probe, which runs on the poller's goroutine and
@@ -546,9 +594,7 @@ func (am *ActivityMonitor) feedStopped(f *amFeed, r amRunner) {
 		return
 	}
 	f.collecting = false
-	if f.status == "" {
-		f.status = collectionStoppedStatus
-	}
+	f.status = cmp.Or(f.status, collectionStoppedStatus)
 	am.buildTools()
 }
 
@@ -616,22 +662,25 @@ func (am *ActivityMonitor) applyTempDBSample(s activity.TempDBSample) {
 	am.invalidateView()
 }
 
-// applySample stores a tick and rebuilds both dashboards. UI goroutine, via
+// applySample stores a tick and rebuilds its dashboards. UI goroutine, via
 // postAndWake.
 func (am *ActivityMonitor) applySample(s activity.Sample) {
 	if !am.app.panelHosted(am) {
 		return
 	}
+	am.waitsPane.setTasks(s.Waiting)
+	s.Waiting = activity.WaitingTasks{}
 	am.store.Append(s)
 	am.act.setSampleTime(s.At)
 	am.act.status = ""
 	am.rebuild()
 }
 
-// rebuild refreshes both dashboards' view models.
+// rebuild refreshes the activity feed's view models.
 func (am *ActivityMonitor) rebuild() {
 	am.history = am.buildHistoryView()
 	am.sample = am.buildSampleView()
+	am.waits = am.buildWaitsView()
 	am.invalidateView()
 }
 
@@ -651,65 +700,46 @@ func (am *ActivityMonitor) adopt(sc *db.ServerConn) {
 
 // SetBounds lays out the shared heading, tab/tool rows and active content.
 func (am *ActivityMonitor) SetBounds(x, y, w, h int) {
-	oldWidth := am.viewRect.W
 	am.rect = core.Rect{X: x, Y: y, W: w, H: h}
-	am.tabRect = core.Rect{X: x, Y: y + 2, W: w, H: min(max(h-2, 0), 1)}
-	am.toolRect = core.Rect{X: x, Y: y + 3, W: w, H: min(max(h-3, 0), 1)}
-	am.contentRect = core.Rect{X: x, Y: y + 4, W: w, H: max(h-4, 0)}
+	r := am.tabBar().Rects()
+	am.tabRect, am.toolRect = r.Tabs, r.Tools
 	if am.tab.fabricTab() {
-		am.fabric.HeaderRect = core.Rect{X: x, Y: y, W: w, H: min(h, 1)}
-		am.contentRect = core.Rect{X: x, Y: y + 5, W: w, H: max(h-5, 0)}
+		am.fabric.HeaderRect = r.Header
+		am.fabric.HeaderRect.H = min(am.fabric.HeaderRect.H, 1)
 	}
 
-	// Scrollbars are always present: bars appearing on overflow change the
-	// viewport, which changes overflow, oscillating at certain sizes.
-	am.viewRect = core.Rect{
-		X: am.contentRect.X,
-		Y: am.contentRect.Y,
-		W: max(am.contentRect.W-1, 0),
-		H: max(am.contentRect.H-1, 0),
-	}
-	am.blk.layout()
-	am.sess.layout()
-	if am.tab.fabricTab() && oldWidth != am.viewRect.W {
+	if am.tab.fabricTab() {
 		am.resizeFabric()
 	}
 	am.buildTools()
 }
 
-// canvasSize keeps Fabric's selected history independently of viewport width.
+// canvasSizeFor keeps Fabric's selected history independently of viewport width.
 // Native dashboards widen their time series when the viewport grows.
-func (am *ActivityMonitor) canvasSize() (int, int) {
+func (am *ActivityMonitor) canvasSizeFor(tab amTab, view core.Rect) (int, int) {
 	var cw, ch int
-	switch am.tab {
+	switch tab {
 	case amTabFabricPools, amTabFabricWarehouse:
-		cw = am.viewRect.W
-		return cw, fabricui.FabricCanvasHeight(1, am.tab == amTabFabricWarehouse)
+		return view.W, fabricui.FabricCanvasHeight(1, tab == amTabFabricWarehouse)
 	case amTabSample:
 		cw, ch = dashboard.SampleCanvasW, dashboard.SampleCanvasH-1
 	case amTabTempDB:
-		cw, ch = dashboard.TempDBCanvasW, dashboard.TempDBCanvasH
+		cw, ch = dashboard.TempDBCanvasW, dashboard.TempDBHeight(am.tempdb)
+	case amTabWaits:
+		cw, ch = dashboard.WaitsCanvasW, dashboard.WaitsHeight(am.waits)
 	case amTabInstance:
 		cw, ch = dashboard.InstanceCanvasW, dashboard.InstanceCanvasH
-	default:
+	case amTabHistory:
 		cw, ch = dashboard.HistoryCanvasW, dashboard.HistoryCanvasH
+	default:
+		return 0, 0
 	}
-	return max(cw, am.viewRect.W), ch - 1
+	return max(cw, view.W), ch - 1
 }
 
-// viewport is the active tab's viewport, its geometry refreshed from viewRect
-// and the tab's canvas (none on non-canvas tabs, making scroll keys return
-// false). The offset is not clamped here: every scroll clamps and goes through
-// panned, and Draw's clamp after a resize does too, so it drops the tooltip
-// like any other pan.
+// viewport is the active native canvas's retained scroll model.
 func (am *ActivityMonitor) viewport() *core.Viewport {
-	vp := &am.vp[am.tab]
-	vp.View = am.viewRect
-	vp.ContentW, vp.ContentH = 0, 0
-	if am.tab.canvasTab() {
-		vp.ContentW, vp.ContentH = am.canvasSize()
-	}
-	return vp
+	return am.canvas().Viewport()
 }
 
 // panned drops the pinned tooltip after a pan (it would cover what the user
@@ -722,19 +752,19 @@ func (am *ActivityMonitor) panned(moved bool) bool {
 }
 
 // visibleTabs is this connection's tab bar, in order: every tab minus those the
-// engine edition has no data for (Instance is Azure-only). Per-tab arrays stay
+// engine edition has no data for (Instance is MI-only). Per-tab arrays stay
 // indexed by amTab.
 func (am *ActivityMonitor) visibleTabs() []amTab {
 	if am.conn.IsFabricDW() {
-		return []amTab{amTabFabricPools, amTabFabricWarehouse}
+		return []amTab{amTabFabricPools, amTabFabricWarehouse, amTabBlock}
 	}
-	azure := serverIsAzure(am.conn)
+	managedInstance := am.conn != nil && am.conn.Server != nil && am.conn.Server.Info().IsManagedInstance()
 	out := make([]amTab, 0, len(amAllTabs))
 	for _, t := range amAllTabs {
 		if t.fabricTab() {
 			continue
 		}
-		if t.azureOnly() && !azure {
+		if t == amTabInstance && !managedInstance {
 			continue
 		}
 		out = append(out, t)
@@ -752,33 +782,22 @@ func (am *ActivityMonitor) setTab(t amTab) {
 	if t == am.tab || !am.tabVisible(t) {
 		return
 	}
-	am.tab = t
-	am.tooltip = nil
-	if t.fabricTab() {
-		am.resizeFabric()
-		am.SetBounds(am.rect.X, am.rect.Y, am.rect.W, am.rect.H)
-	} else {
-		am.buildTools()
+	am.killLookup.Abandon()
+	if pt := am.procTab(); pt != nil && pt.grid != nil {
+		pt.closeFilter()
+		pt.grid.ClearCellTooltip()
 	}
+	am.waitsPane.types.ClearCellTooltip()
+	am.waitsPane.tasks.ClearCellTooltip()
+	am.tab = t
+	am.rateChoice.Invalidate()
+	am.fabric.PoolPicker.Choice.Invalidate()
+	am.fabric.HistoryChoice.Invalidate()
+	am.tooltip = nil
+	am.SetBounds(am.rect.X, am.rect.Y, am.rect.W, am.rect.H)
 	if pt := am.procTab(); pt != nil {
 		pt.activate()
 	}
-}
-
-// stepTab moves d places along visibleTabs, wrapping, so Tab never lands on an
-// undrawn tab.
-func (am *ActivityMonitor) stepTab(d int) {
-	tabs := am.visibleTabs()
-	if len(tabs) == 0 {
-		return
-	}
-	i := slices.Index(tabs, am.tab)
-	if i < 0 {
-		// The active tab is no longer offered; land on the first visible one.
-		am.setTab(tabs[0])
-		return
-	}
-	am.setTab(tabs[((i+d)%len(tabs)+len(tabs))%len(tabs)])
 }
 
 // feed selects the active dashboard's collector. Procedure headers use their

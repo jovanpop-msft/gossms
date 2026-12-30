@@ -4,9 +4,10 @@ import (
 	"fmt"
 
 	"github.com/gdamore/tcell/v3"
-	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/dialogs"
 	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // ---------------------------------------------------------------------------
@@ -17,88 +18,50 @@ import (
 // are computed here rather than in Draw, so the mouse code reads the same
 // geometry that was painted.
 func (d *ConnectDialog) layoutFields() {
-	if want := d.Rect().W >= connectTwoPaneWidth; want != d.twoPane {
-		d.twoPane = want
-		d.rebuildFocusable()
+	if d.Rect() != d.layoutRect {
+		d.cancelInput()
+		d.layoutRect = d.Rect()
 	}
+	wasHistoryStop := d.historyStop()
+	d.twoPane = d.Rect().W >= connectTwoPaneWidth
 	inner := d.InnerRect()
 	// The last row content may use: the separator sits one above the button
 	// row, and nothing a dialog draws belongs at or below it.
 	bottom := d.ButtonRowY() - 2
 
 	rx := inner.X + 1
-	d.paneRuleX = -1
 	if d.twoPane {
 		d.paneRuleX = inner.X + connectHistoryPane
 		rx = d.paneRuleX + 2
-		d.historyHeaderY = inner.Y
 		listY := inner.Y + 2
 		d.history.SetBounds(inner.X, listY, connectHistoryPane, max(0, bottom-listY+1))
+	} else {
+		d.history.SetBounds(0, 0, 0, 0)
 	}
 	d.rightX = rx
-	d.tabRect = core.Rect{X: rx, Y: inner.Y, W: max(0, inner.Right()-rx), H: 1}
+	w := max(0, min(connectRightWidth, inner.Right()-rx))
 
-	row := inner.Y + 2
-	d.fServer.SetBounds(rx, row)
-	row++
-	d.ddAuth.SetBounds(rx, row)
-	row++
-	d.fUser.SetBounds(rx, row)
-	row++
-	d.fPassword.SetBounds(rx, row)
-	row++
-	d.cbRemember.SetBounds(rx, row)
-	row++
-	d.fTenantID.SetBounds(rx, row)
-	row++
-	d.fClientID.SetBounds(rx, row)
-	row++
-	d.fDatabase.SetBounds(rx, row)
-	row++
-	d.ddEncrypt.SetBounds(rx, row)
-	row++
-	d.cbTrust.SetBounds(rx, row)
-	row++
-	d.fHostCert.SetBounds(rx, row)
-
-	// Same on-screen width as the Password field's whole visible box (label +
-	// brackets + content), from real widget geometry.
-	w := d.rightWidth()
-
-	// The Custom Properties section is anchored to the bottom of the pane, so
-	// it stays put as the tab above it changes height.
-	d.extraPropsLabelY = bottom - 3
-	d.fExtraProps.SetBounds(rx, d.extraPropsLabelY+1, w, 3)
-
-	// The Connection String tab's own editor fills everything the shared
-	// section leaves, under its label.
-	d.connStrLabelY = inner.Y + 2
-	d.fConnStrPreview.SetBounds(rx, d.connStrLabelY+1, w, max(1, d.extraPropsLabelY-1-(d.connStrLabelY+1)))
-}
-
-// rightWidth is the tabbed pane's content width, taken from real widget
-// geometry rather than recomputed from the column constants.
-func (d *ConnectDialog) rightWidth() int {
-	return d.fPassword.InputX() + d.fPassword.Width() + 2 - d.rightX
-}
-
-// drawButtonRow paints both button groups, laid out together so a clamped
-// dialog drops the left group to the row below rather than overlapping them.
-func (d *ConnectDialog) drawButtonRow(s tcell.Screen) {
-	d.DrawSplitButtons(s, connectLeftButtons, connectRightButtons, d.btnFocus, d.buttonsDisabled())
-}
-
-// tabBar returns the right pane's Login/Connection String tab bar, built fresh
-// each call; drawing and hit-testing share it so clicks land where they look.
-func (d *ConnectDialog) tabBar() *controls.TabBar {
-	b := &controls.TabBar{
-		Labels:   connectTabLabels[:],
-		Active:   int(d.tab),
-		BarStyle: theme.StyleDialog(),
-		OnSelect: func(i int) { d.setTab(connectTab(i)) },
+	// The Custom Properties and Appearance sections are anchored to the bottom
+	// of the pane, so they stay put as the tab above them changes height. On a
+	// short terminal Custom Properties gives up editor rows, then the blank
+	// rows above the sections, to keep connectMinFieldRows in the tab; past
+	// that the tab shrinks (to one scrolling field row at 80x12, where it once
+	// had none). One editor row and the Theme row always stay, so both keep
+	// their focus stop and click.
+	rows := max(0, bottom-inner.Y+1)
+	spare := rows - connectTabChromeRows - connectMinFieldRows - 3 // -3: two rules, Theme
+	editorRows := min(connectExtraPropsRows, max(1, spare-2))
+	gaps := max(0, spare-editorRows)
+	gap, themeGap := min(1, gaps), min(1, max(0, gaps-1))
+	d.themeLabelY = max(inner.Y, bottom-1)
+	d.ddTheme.SetBounds(rx, d.themeLabelY+1)
+	propsBottom := d.themeLabelY - 1 - themeGap
+	d.extraPropsLabelY = max(inner.Y, propsBottom-editorRows)
+	d.fExtraProps.SetBounds(rx, d.extraPropsLabelY+1, w, max(0, propsBottom-d.extraPropsLabelY))
+	d.tabs.SetBounds(rx, inner.Y, w, max(0, d.extraPropsLabelY-gap-inner.Y))
+	if d.focusable == nil || wasHistoryStop != d.historyStop() {
+		d.rebuildFocusable()
 	}
-	b.SetBounds(d.tabRect.X, d.tabRect.Y, d.tabRect.W)
-	return b
 }
 
 // Draw renders the dialog.
@@ -107,97 +70,58 @@ func (d *ConnectDialog) Draw(s tcell.Screen) {
 		return
 	}
 	d.DrawBase(s)
-	d.layoutFields()
 
 	labelStyle := theme.StyleDialog()
 
 	if d.twoPane {
 		d.drawHistoryPane(s, labelStyle)
 	}
-	d.drawTabBar(s)
+	d.tabs.BarStyle = labelStyle
+	d.tabs.CaptionStyle = labelStyle
+	d.tabs.SeparatorStyle = theme.StyleDialogLine()
+	d.tabs.DrawContent(s)
 
-	switch d.tab {
-	case connectTabString:
-		core.DrawText(s, d.rightX, d.connStrLabelY, labelStyle, "Connection String:")
-		d.fConnStrPreview.Draw(s)
-	default:
-		d.fServer.Draw(s)
-		d.ddAuth.Draw(s)
-		d.fUser.Draw(s)
-		d.fPassword.Draw(s)
-		d.cbRemember.Draw(s)
-		d.fTenantID.Draw(s)
-		d.fClientID.Draw(s)
-		d.fDatabase.Draw(s)
-		d.ddEncrypt.Draw(s)
-		d.cbTrust.Draw(s)
-		d.fHostCert.Draw(s)
-	}
-
-	d.drawSection(s, "Custom Properties", d.extraPropsLabelY)
+	dialogs.DrawSectionRule(s, d.rightX, d.extraPropsLabelY, d.fExtraProps.Bounds().W, "Custom Properties")
 	d.fExtraProps.Draw(s)
+	dialogs.DrawSectionRule(s, d.rightX, d.themeLabelY, d.fExtraProps.Bounds().W, "Appearance")
+	d.ddTheme.Draw(s)
 
 	d.DrawSeparator(s)
-	d.drawButtonRow(s)
-	// After the buttons, never before: on a clamped rect DrawButtonsGated
+	d.DrawButtonGroup(s)
+	// After the buttons, never before: on a clamped rect DrawButtonGroup
 	// clears the whole button row, which would wipe the spinner.
-	d.drawConnecting(s, labelStyle)
+	d.drawConnecting(s)
 
-	// Drawn last, so neither dropdown's open list is painted over by the
-	// fields and buttons below it.
-	if d.tab == connectTabProperties {
-		d.ddAuth.DrawOverlay(s)
-		d.ddEncrypt.DrawOverlay(s)
-	}
+	// Drawn last, so no open dropdown list is painted over by the fields and
+	// buttons below it.
+	d.tabs.DrawOverlay(s)
+	d.ddTheme.DrawOverlay(s)
 }
 
 // drawHistoryPane renders the saved-connection list, its count header and the
 // vertical rule dividing it from the tabbed pane.
 func (d *ConnectDialog) drawHistoryPane(s tcell.Screen, labelStyle tcell.Style) {
-	core.DrawTextClipped(s, d.InnerRect().X, d.historyHeaderY, connectHistoryPane,
-		labelStyle.Bold(true), fmt.Sprintf("Recent Connections (%d)", len(d.historyConns)))
+	core.DrawTextClipped(s, d.InnerRect().X, d.InnerRect().Y, connectHistoryPane,
+		theme.StyleTitleWeight(labelStyle), fmt.Sprintf("Recent Connections (%d)", d.savedCount()))
 	ruleStyle := theme.StyleDialogLine()
-	for y := d.InnerRect().Y; y <= d.ButtonRowY()-2; y++ {
-		core.DrawText(s, d.paneRuleX, y, ruleStyle, "│")
-	}
+	core.DrawVLine(s, d.paneRuleX, d.InnerRect().Y, max(0, d.ButtonRowY()-1-d.InnerRect().Y), ruleStyle)
 	d.history.Draw(s)
 }
 
-// drawTabBar renders the right pane's two tabs and the rule under them, styled
-// like the query panel's result tabs.
-func (d *ConnectDialog) drawTabBar(s tcell.Screen) {
-	d.tabBar().Draw(s)
-	ruleStyle := theme.StyleDialogLine()
-	core.DrawHLine(s, d.rightX, d.tabRect.Y+1, d.rightWidth(), ruleStyle)
-}
-
-// drawSection draws a titled horizontal rule across the tabbed pane.
-func (d *ConnectDialog) drawSection(s tcell.Screen, title string, y int) {
-	ruleStyle := theme.StyleDialogLine()
-	titleStyle := theme.StyleDialogHighlight()
-	core.DrawHLine(s, d.rightX, y, d.rightWidth(), ruleStyle)
-	core.DrawText(s, d.rightX+1, y, titleStyle, " "+title+" ")
-}
-
-// drawConnecting paints the spinner and its label in the gap between Profile...
-// and the right-hand button group.
-//
-// The label is clipped to what is left before that group. A one-pane dialog is
-// only just wide enough for the four buttons, and drawn last — after
-// DrawButtonsGated, so the spinner survives a clamped rect's row clear — an
-// unclipped "Connecting..." painted over the leading '[' of New.
-func (d *ConnectDialog) drawConnecting(s tcell.Screen, style tcell.Style) {
+// drawConnecting borrows the actual free gap after the button group is drawn.
+func (d *ConnectDialog) drawConnecting(s tcell.Screen) {
 	if !d.connecting {
 		return
 	}
-	// Between the two groups: Delete and Profile... hold the left end of the
-	// row, unless a narrow terminal dropped them to the row below.
-	l := d.SplitButtonLayout(connectLeftButtons, connectRightButtons)
-	if l.GapW <= 0 {
-		return
+	l := d.ButtonGroup().Layout()
+	region := widgets.StateRegion{
+		Rect: core.Rect{X: l.GapX, Y: l.RightY, W: l.GapW, H: 1},
+		StateOptions: widgets.StateOptions{
+			Frame: func() widgets.StateFrame {
+				return widgets.StateFrame{Text: d.connectLabel, BusySince: d.connectStarted, Animate: true}
+			},
+			Spinner: connectSpinner,
+		},
 	}
-	x, y := l.GapX, l.RightY
-	connectSpinner.DrawSince(s, x, y, style, d.connectStarted)
-	lx := x + connectSpinner.Width() + 1
-	core.DrawText(s, lx, y, style, core.Truncate(d.connectLabel, max(0, l.GapX+l.GapW-lx)))
+	region.Draw(s)
 }

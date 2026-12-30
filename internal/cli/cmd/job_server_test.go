@@ -50,7 +50,12 @@ type jobServer struct {
 	clockRead int
 	started   [][2]string
 	stopped   []string
+	updated   []string // sp_update_job's text
+	deleted   []string
+	added     []string // the sp_add_job* statements, bound
 	err       error
+	failOn    string // when set, err fails only the writes holding it
+	failReads bool   // a failed sp_add_job* fails every later job read too
 
 	// states is Agent's live state per lower-cased job id, as of the job
 	// rows last served.
@@ -72,6 +77,8 @@ func argAt(q gosmotest.Query, n string) any {
 }
 
 func (s *jobServer) rules() {
+	// sp_add_jobschedule reads its new id back, so it is a query, not an Exec.
+	s.OnFunc(func(q gosmotest.Query) bool { return has(q, "sp_add_jobschedule") }, s.addSchedule)
 	s.OnFunc(func(q gosmotest.Query) bool { return q.Exec }, s.applyWrite)
 	read := func(rows func(q gosmotest.Query) [][]any, subs ...string) {
 		s.OnFunc(func(q gosmotest.Query) bool { return has(q, subs...) }, func(q gosmotest.Query) gosmotest.Result {
@@ -117,6 +124,41 @@ func (s *jobServer) rules() {
 		}
 		return rows
 	}, "JOIN   msdb.dbo.sysjobschedules js ON", "WHERE  js.job_id = @p1")
+	read(func(q gosmotest.Query) [][]any {
+		for _, st := range s.steps[argString(q, 0)] {
+			if st.Name == argString(q, 1) {
+				return [][]any{clitest.JobStepRow(st)}
+			}
+		}
+		return nil
+	}, "FROM   msdb.dbo.sysjobsteps s", "WHERE  j.name = @p1 AND s.step_name = @p2")
+	read(func(q gosmotest.Query) [][]any {
+		for _, schs := range s.schedules {
+			for _, sch := range schs {
+				if int64(sch.ID) == q.Arg(0).(int64) {
+					return [][]any{clitest.ScheduleRow(sch)}
+				}
+			}
+		}
+		return nil
+	}, "FROM   msdb.dbo.sysschedules sch", "WHERE sch.schedule_id = @p1")
+	read(func(q gosmotest.Query) [][]any {
+		var rows [][]any
+		for _, j := range s.jobs {
+			for _, sch := range s.schedules[j.Name] {
+				if int64(sch.ID) == q.Arg(0).(int64) {
+					rows = append(rows, []any{j.JobID, j.Name, j.IsEnabled})
+				}
+			}
+		}
+		return rows
+	}, "JOIN   msdb.dbo.sysjobschedules js ON js.job_id = j.job_id", "WHERE  js.schedule_id = @p1")
+	read(func(q gosmotest.Query) [][]any {
+		if argString(q, 0) != "CmdExec" {
+			return nil
+		}
+		return [][]any{{1, "files", true, ""}, {2, "Ops", true, ""}}
+	}, "msdb.dbo.sysproxysubsystem")
 	read(s.historyRows, "FROM   msdb.dbo.sysjobhistory h")
 	s.OnFunc(func(q gosmotest.Query) bool { return has(q, "FROM   sys.dm_server_services") }, func(gosmotest.Query) gosmotest.Result {
 		if s.agentErr != nil {
@@ -146,7 +188,7 @@ func (s *jobServer) jobRows(q gosmotest.Query) [][]any {
 		s.reads[name]++
 		if n := s.reads[name]; n > 1 && len(s.polls) > 0 {
 			served = []*gosmo.Job{s.polls[min(n-2, len(s.polls)-1)]}
-		} else if i := slices.IndexFunc(s.jobs, func(j *gosmo.Job) bool { return j.Name == name }); i >= 0 {
+		} else if i := slices.IndexFunc(s.jobs, func(j *gosmo.Job) bool { return strings.EqualFold(j.Name, name) }); i >= 0 {
 			served = []*gosmo.Job{s.jobs[i]}
 		}
 	} else {
@@ -204,9 +246,121 @@ func (s *jobServer) historyRows(q gosmotest.Query) [][]any {
 
 var jobWrite = regexp.MustCompile(`^EXEC msdb\.dbo\.sp_(start|stop)_job @job_name = @p1(?:, @step_name = @p2)?$`)
 
-// applyWrite is the server taking sp_start_job or sp_stop_job: recorded,
-// then failed with err.
+var (
+	jobUpdate = regexp.MustCompile(`^EXEC msdb\.dbo\.sp_update_job @job_name = @p(\d+)(?:, @new_name = @p(\d+))?(?:, @enabled = ([01]))?$`)
+	jobDrop   = regexp.MustCompile(`^EXEC msdb\.dbo\.sp_delete_job @job_name = @p1$`)
+)
+
+// applyChange is the server taking sp_update_job or sp_delete_job: recorded,
+// then failed with err, or done to jobs. It reports whether q is one.
+func (s *jobServer) applyChange(q gosmotest.Query) bool {
+	index := func(name string) int {
+		return slices.IndexFunc(s.jobs, func(j *gosmo.Job) bool { return strings.EqualFold(j.Name, name) })
+	}
+	if m := jobUpdate.FindStringSubmatch(q.Text); m != nil {
+		s.updated = append(s.updated, q.Text)
+		if s.err != nil {
+			return true
+		}
+		j := s.jobs[index(argAt(q, m[1]).(string))]
+		if m[2] != "" {
+			j.Name = argAt(q, m[2]).(string)
+		}
+		if m[3] != "" {
+			j.IsEnabled = m[3] == "1"
+		}
+		return true
+	}
+	if jobDrop.MatchString(q.Text) {
+		s.deleted = append(s.deleted, argString(q, 0))
+		if s.err == nil {
+			i := index(argString(q, 0))
+			s.jobs = slices.Delete(s.jobs, i, i+1)
+		}
+		return true
+	}
+	return false
+}
+
+var agentParam = regexp.MustCompile(`@(\w+) = (N'(?:[^']|'')*'|\d+)`)
+
+// agentParams is a bound sp_add_job* statement's parameters, strings
+// unquoted; a name passed to two procedures keeps the last value.
+func agentParams(q gosmotest.Query) map[string]string {
+	p := map[string]string{}
+	for _, m := range agentParam.FindAllStringSubmatch(q.Bound(), -1) {
+		p[m[1]] = m[2]
+		if v, ok := strings.CutPrefix(m[2], "N'"); ok {
+			p[m[1]] = strings.ReplaceAll(strings.TrimSuffix(v, "'"), "''", "'")
+		}
+	}
+	return p
+}
+
+// addErr records an sp_add_job* statement and is the error it fails with.
+func (s *jobServer) addErr(q gosmotest.Query) error {
+	s.added = append(s.added, q.Bound())
+	if s.failOn == "" || has(q, s.failOn) {
+		if s.failReads {
+			s.readErr = s.err
+		}
+		return s.err
+	}
+	return nil
+}
+
+func (s *jobServer) addSchedule(q gosmotest.Query) gosmotest.Result {
+	if err := s.addErr(q); err != nil {
+		return gosmotest.Result{Err: err}
+	}
+	p := agentParams(q)
+	n := func(name string) int { v, _ := strconv.Atoi(p[name]); return v }
+	start := agentDate("2026-11-03 00:00:00") // the server's today
+	if d := n("active_start_date"); d != 0 {
+		start = time.Date(d/10000, time.Month(d%10000/100), d%100, 0, 0, 0, 0, time.UTC)
+	}
+	s.schedules[p["job_name"]] = append(s.schedules[p["job_name"]], &gosmo.Schedule{ID: 99, Name: p["name"], Enabled: true,
+		FreqType: gosmo.ScheduleFreqType(n("freq_type")), FreqInterval: n("freq_interval"),
+		FreqSubdayType: gosmo.ScheduleSubdayType(n("freq_subday_type")), FreqSubdayInterval: n("freq_subday_interval"),
+		FreqRecurrenceFactor: n("freq_recurrence_factor"), ActiveStartDate: start, ActiveStartTime: n("active_start_time"),
+		ActiveEndTime: 235959})
+	return gosmotest.Result{Sets: []gosmotest.Set{{Rows: [][]any{{99}}}}}
+}
+
+// addJob is the server taking sp_add_job or sp_add_jobstep; it reports
+// whether q is one.
+func (s *jobServer) addJob(q gosmotest.Query) (gosmotest.Result, bool) {
+	step := has(q, "sp_add_jobstep ")
+	if !step && !has(q, "sp_add_job ", "sp_add_jobserver ") {
+		return gosmotest.Result{}, false
+	}
+	if err := s.addErr(q); err != nil {
+		return gosmotest.Result{Err: err}, true
+	}
+	p := agentParams(q)
+	if step {
+		s.steps[p["job_name"]] = append(s.steps[p["job_name"]], &gosmo.JobStep{StepID: 1, Name: p["step_name"],
+			Subsystem: p["subsystem"], ProxyName: p["proxy_name"], Command: p["command"], Database: p["database_name"], OnSuccessAction: 1, OnFailAction: 2})
+		return gosmotest.Result{}, true
+	}
+	owner := p["owner_login_name"]
+	if owner == "" {
+		owner = "sa"
+	}
+	s.jobs = append(s.jobs, &gosmo.Job{JobID: "6F1C0000-0000-0000-0000-000000000009", Name: p["job_name"], Description: p["description"],
+		Category: p["category_name"], IsEnabled: p["enabled"] == "1", OwnerLoginName: owner, StartStepID: 1, CurrentState: gosmo.JobStateIdle})
+	return gosmotest.Result{}, true
+}
+
+// applyWrite is the server taking one of the job procedures: recorded, then
+// failed with err.
 func (s *jobServer) applyWrite(q gosmotest.Query) gosmotest.Result {
+	if r, ok := s.addJob(q); ok {
+		return r
+	}
+	if s.applyChange(q) {
+		return gosmotest.Result{Err: s.err}
+	}
 	m := jobWrite.FindStringSubmatch(q.Text)
 	if m == nil {
 		s.t.Errorf("jobServer: a write it does not know: %s", q)
@@ -273,6 +427,8 @@ func newJobServer(t *testing.T) *jobServer {
 		clock: time.Date(2026, 11, 3, 10, 0, 0, 0, jobServerZone),
 	}
 	newCatalogServerWith(t, "master", func(c *catalogServer) { s.catalogServer = c; s.rules() })
+	// Windows: Agent on Linux has T-SQL steps only.
+	s.Info.Version = strings.Replace(s.Info.Version, "on Linux (Ubuntu 22.04.4 LTS)", "on Windows Server 2022 Standard 10.0", 1)
 	return s
 }
 

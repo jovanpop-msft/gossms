@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -36,18 +37,18 @@ func loginPropPages(d *PropDialog, sc *db.ServerConn, loginName string) []propPa
 		// DENY that would change the answer refuses the rename anyway.
 		// docs/decisions.md § Permission gating, The rest.
 		withRequiresOn(pageLoginGeneral(sc, namePtr), "", "", loginName, gate.AlterAnyLogin),
-		// Server Roles declares the plain right, deliberately. Its write is ALTER
-		// SERVER ROLE r ADD/DROP MEMBER, which a DENY on *this login* does not withhold
-		// (verified live on majors 13 and 17, unlike the database scope). What
-		// withholds it is a DENY on the role, a different answer per list row that one
-		// page-level banner cannot state. See gate.AlterAnyServerRoleMembers.
-		withRequires(pageLoginServerRoles(sc, namePtr), "", gate.AlterAnyServerRole),
+		// Server Roles declares nothing, deliberately. Its write is ALTER SERVER ROLE r
+		// ADD/DROP MEMBER, and what permits it depends on the role: a member of one
+		// fixed role, or the owner of one role, holds no server-wide right and may still
+		// change that one. The page locks the other rows itself. See
+		// gate.MayChangeServerRoleMembers.
+		pageLoginServerRoles(sc, namePtr),
 		// User Mapping deliberately declares nothing. Its writes create and drop
 		// *database* users, permitted by ALTER ANY USER in each mapped database: a
 		// different answer per grid row that one banner cannot state. A wrong banner
 		// would tell a db_accessadmin they cannot do the one thing they can.
 		pageLoginUserMapping(sc, namePtr),
-		withRequires(pageLoginSecurables(sc, namePtr), "", gate.ControlServer),
+		withRequires(pagePrincipalSecurables(sc, namePtr), "", gate.ControlServer),
 		pageLoginEffectivePermissions(d, sc, namePtr),
 		withRequiresOn(pageLoginStatus(sc, namePtr), "", "", loginName, gate.AlterAnyLogin),
 	}
@@ -108,10 +109,7 @@ func pageLoginGeneral(sc *db.ServerConn, loginName *string) propPage {
 			if err != nil {
 				return nil, nil, err
 			}
-			langNames := make([]string, len(langs))
-			for i, lg := range langs {
-				langNames[i] = lg.Name
-			}
+			langNames := slicex.Map(langs, func(lg *gosmo.Language) string { return lg.Name })
 			creds, err := sc.Server.Credentials(ctx)
 			if err != nil {
 				return nil, nil, err
@@ -311,40 +309,43 @@ func pageLoginServerRoles(sc *db.ServerConn, loginName *string) propPage {
 			ratings := serverRoleRatings(roles, serverPermissionsForRating(ctx, sc))
 			text := make([][]string, len(roles))
 			values := make([][]bool, len(roles))
+			// Every login is in public, which lists no members.
+			isMember := func(r *gosmo.ServerRole) bool {
+				return r.Name == "public" || slices.Contains(r.Members, *loginName)
+			}
 			for i, r := range roles {
 				text[i] = []string{r.Name, ratings[r.Name].impact}
-				values[i] = []bool{slices.Contains(r.Members, *loginName)}
+				values[i] = []bool{isMember(r)}
 			}
 			rolesGrid := propsheet.NewToggleGrid([]string{"Member", "Role", "Impact"}, []int{0}, 10)
 			rolesGrid.SetRows(text, values)
+			caps := sc.Capabilities()
+			locked := lockRoleRows(rolesGrid, len(roles), func(i int) bool {
+				return gate.MayChangeServerRoleMembers(caps, roles[i])
+			})
+			// public is locked for everyone and says so in its description; the note
+			// is about what this connection lacks.
+			locked = slices.DeleteFunc(locked, func(i int) bool { return roles[i].Name == "public" })
 
 			roleNameStatic := propsheet.Static("Role name", "")
 			descStatic := propsheet.Static("Description", "")
 			membersStatic := propsheet.Static("Members", "")
-			syncFromSelection := func(row int) {
-				if row < 0 || row >= len(roles) {
-					roleNameStatic.SetValue("")
-					descStatic.SetValue("")
-					membersStatic.SetValue("")
-					return
-				}
+			detail := propsheet.NewStaticBlock(roleNameStatic, descStatic, membersStatic)
+			detail.BindGrid(rolesGrid.Grid, func(row int) []string {
 				r := roles[row]
-				roleNameStatic.SetValue(r.Name)
-				descStatic.SetValue(ratings[r.Name].description)
-				membersStatic.SetValue(strconv.Itoa(len(r.Members)))
-			}
-			rolesGrid.Grid.OnSelectRow = syncFromSelection
-			if len(roles) > 0 {
-				syncFromSelection(0)
-			}
+				return []string{r.Name, ratings[r.Name].description, strconv.Itoa(len(r.Members))}
+			})
 
-			f := propsheet.NewForm(
-				propsheet.Section("Server role membership"),
-				rolesGrid,
+			rows := []propsheet.Row{propsheet.Section("Server role membership"), rolesGrid}
+			if len(locked) > 0 {
+				rows = append(rows, propsheet.Note(serverRolesLockedNote))
+			}
+			rows = append(rows,
 				propsheet.Section("Selected role"),
 				roleNameStatic, descStatic, membersStatic,
 				propsheet.Note("Membership in sysadmin grants unrestricted control over the SQL Server instance."),
 			)
+			f := propsheet.NewForm(rows...)
 
 			apply := func(ctx context.Context) error {
 				l, err := findLogin(ctx, sc, *loginName)
@@ -353,8 +354,7 @@ func pageLoginServerRoles(sc *db.ServerConn, loginName *string) propPage {
 				}
 				for i, v := range rolesGrid.Values() {
 					member := v[0]
-					wasMember := slices.Contains(roles[i].Members, *loginName)
-					if member == wasMember {
+					if member == isMember(roles[i]) {
 						continue
 					}
 					if member {
@@ -387,6 +387,10 @@ type mapEdit struct {
 	roleNames  []string
 	origRoles  []bool
 	roles      []bool
+
+	// roleLocked marks, parallel to roleNames, the roles whose members this
+	// connection may not change (gate.MayChangeDatabaseRoleMembers).
+	roleLocked []bool
 }
 
 // setRoleToggles fills a one-checkbox-per-role toggle grid from the parallel
@@ -425,7 +429,7 @@ func pageLoginUserMapping(sc *db.ServerConn, loginName *string) propPage {
 			if err != nil {
 				return nil, nil, err
 			}
-			edits, err := loginUserMappingEdits(ctx, l, dbs, *loginName)
+			edits, err := loginUserMappingEdits(ctx, sc, l, dbs, *loginName)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -436,7 +440,7 @@ func pageLoginUserMapping(sc *db.ServerConn, loginName *string) propPage {
 
 // loginUserMappingEdits is the User Mapping page's rows, one per online
 // database, as the login is mapped there now.
-func loginUserMappingEdits(ctx context.Context, l *gosmo.Login, dbs []*gosmo.Database, loginName string) ([]*mapEdit, error) {
+func loginUserMappingEdits(ctx context.Context, sc *db.ServerConn, l *gosmo.Login, dbs []*gosmo.Database, loginName string) ([]*mapEdit, error) {
 	mappings, err := l.UserMappingsIn(ctx, dbs)
 	if err != nil {
 		return nil, err
@@ -447,7 +451,8 @@ func loginUserMappingEdits(ctx context.Context, l *gosmo.Login, dbs []*gosmo.Dat
 	}
 
 	// One round trip per ONLINE database on top of the one batch UserMappings reads
-	// them in, so this page is N+2 latencies deep. A database whose roles can't be
+	// them in, plus two for a capability probe not yet cached, so this page is up
+	// to 3N+2 latencies deep. A database whose roles can't be
 	// read drops out of the list as an offline one does: one unreadable
 	// availability-group secondary must not fail a page with every other database
 	// to show.
@@ -465,8 +470,9 @@ func loginUserMappingEdits(ctx context.Context, l *gosmo.Login, dbs []*gosmo.Dat
 		if err != nil {
 			return nil, err
 		}
+		caps := sc.DatabaseCapabilities(ctx, d.Name)
 		var roleNames []string
-		var origRoles []bool
+		var origRoles, roleLocked []bool
 		for _, r := range roles {
 			// public's membership is implicit and ALTER ROLE public ADD/DROP MEMBER is a
 			// syntax error; same exclusion as user_props.go's Membership page.
@@ -475,12 +481,16 @@ func loginUserMappingEdits(ctx context.Context, l *gosmo.Login, dbs []*gosmo.Dat
 			}
 			roleNames = append(roleNames, r.Name)
 			origRoles = append(origRoles, isMapped && slices.Contains(m.Roles, r.Name))
+			// Locked, as on New Login: the refusal would arrive after the database
+			// user was created.
+			roleLocked = append(roleLocked, !gate.MayChangeDatabaseRoleMembers(sc.Capabilities(), caps, d.Name, r))
 		}
 		return &mapEdit{
 			dbName: d.Name, origMapped: isMapped, mapped: isMapped,
 			user: user, origSchema: schema, schema: schema,
 			roleNames: roleNames, origRoles: origRoles,
-			roles: append([]bool(nil), origRoles...),
+			roles:      append([]bool(nil), origRoles...),
+			roleLocked: roleLocked,
 		}, nil
 	})
 }
@@ -531,8 +541,13 @@ func loginUserMappingForm(edits []*mapEdit) *propsheet.Form {
 		dbStatic.SetValue(e.dbName)
 		schemaText.SetValue(e.schema)
 		setRoleToggles(rolesGrid, e.roleNames, e.roles)
+		lockRoleRows(rolesGrid, len(e.roleLocked), func(i int) bool { return !e.roleLocked[i] })
 	}
 	reload := propsheet.BindGridDetail(grid, userMappingColumns, rowsFor, commitCurrent, syncFromSelection)
+	onDetailEdit([]propsheet.Row{schemaText}, func() {
+		commitCurrent()
+		redrawGrid(grid, userMappingColumns, rowsFor())
+	})
 
 	mappingRow := propsheet.NewGridRow(grid, 10)
 	mappingRow.DirtyFn = func() bool {
@@ -561,7 +576,7 @@ func loginUserMappingForm(edits []*mapEdit) *propsheet.Form {
 		reload()
 	}
 
-	f := propsheet.NewForm(
+	rows := []propsheet.Row{
 		propsheet.Section("Users mapped to this login"),
 		mappingRow,
 		propsheet.Note("Space/Enter (or click) on Map toggles a database's user mapping. A newly mapped database uses the login's own name as the username."),
@@ -569,8 +584,16 @@ func loginUserMappingForm(edits []*mapEdit) *propsheet.Form {
 		dbStatic, schemaText,
 		propsheet.Section("Database role membership"),
 		rolesGrid,
+	}
+	// Shown when any database has a locked role, not only the selected one: the
+	// form's rows are fixed once built.
+	if slices.ContainsFunc(edits, func(e *mapEdit) bool { return slices.Contains(e.roleLocked, true) }) {
+		rows = append(rows, propsheet.Note(databaseRolesLockedNote))
+	}
+	rows = append(rows,
 		propsheet.Note("Schema/role changes only take effect for a mapped database. Space/Enter (or click) on Member toggles role membership."),
 	)
+	f := propsheet.NewForm(rows...)
 	f.SetCommit(commitCurrent)
 	return f
 }
@@ -644,15 +667,6 @@ func loginUserMappingApply(sc *db.ServerConn, loginName *string, edits []*mapEdi
 			}
 		}
 		return nil
-	}
-}
-
-func pageLoginSecurables(sc *db.ServerConn, loginName *string) propPage {
-	return propPage{
-		title: "Securables",
-		load: func(ctx context.Context) (*propsheet.Form, propApply, error) {
-			return pagePrincipalServerPermissions(sc, *loginName).load(ctx)
-		},
 	}
 }
 

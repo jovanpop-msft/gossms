@@ -27,7 +27,7 @@ func twoPaneConnectDialog(t *testing.T, saved ...config.Connection) *ConnectDial
 	}
 	d := withScreen(NewConnectDialog(a), a.screen)
 	d.Show()
-	d.layoutFields()
+	d.Draw(a.screen)
 	if !d.twoPane {
 		t.Fatalf("a %d-column terminal did not get the History pane", 120)
 	}
@@ -60,6 +60,13 @@ func TestMatchLabelClipsServerAndDatabase(t *testing.T) {
 			"[dev] win10…,1433,Healt…,sa"},
 		{config.Connection{Profile: "a-very-long-profile", Server: "srv", User: "sa"},
 			"[a-very-lo…] srv,1433,,sa"},
+		// A named instance keeps its name: two on one host stay two rows.
+		{config.Connection{Server: `win10cli\SQL2016`, Database: "HealthClinic", User: "sa"},
+			`win…\SQL2016,1433,Healt…,sa`},
+		{config.Connection{Server: `win10cli\SQL2017`, Database: "HealthClinic", User: "sa"},
+			`win…\SQL2017,1433,Healt…,sa`},
+		{config.Connection{Profile: "dev", Server: `win10cli\SQL2017`, Database: "HealthClinic", User: "sa"},
+			"[dev] …L2017,1433,Healt…,sa"},
 	}
 	for _, c := range cases {
 		got := matchLabel(c.c)
@@ -184,8 +191,8 @@ func TestConnectDialogNarrowTerminalDropsTheHistoryPane(t *testing.T) {
 	if got := d.Rect().W; got > 80 {
 		t.Errorf("dialog width = %d on an 80-column terminal", got)
 	}
-	if d.focusable[0] != focusable(d.fServer) {
-		t.Errorf("focus ring starts at %T, want the Server Name field", d.focusable[0])
+	if d.focusable[0] != focusable(d.tabs) || d.focusedWidget() != d.fServer {
+		t.Errorf("focus = %T, want the hosted Server Name field", d.focusedWidget())
 	}
 
 	// Widening brings it back, on the resize the host reports.
@@ -200,30 +207,74 @@ func TestConnectDialogNarrowTerminalDropsTheHistoryPane(t *testing.T) {
 	}
 }
 
+// A terminal wide enough for two panes but too short for a History row must
+// not leave the empty list as the first stop: Down and Enter there would pick
+// and connect to a saved entry nobody can see.
+func TestConnectDialogShortTerminalKeepsAnEmptyHistoryOutOfTheRing(t *testing.T) {
+	a := newTestApp()
+	a.setScreen(tuikittest.NewScreen(120, 7))
+	a.cfg.Connections = []config.Connection{{Server: "unseen", User: "sa"}, {Server: "other", User: "sa"}}
+	d := withScreen(NewConnectDialog(a), a.screen)
+	d.Show()
+	d.layoutFields()
+
+	if !d.twoPane || d.history.Bounds().H != 0 {
+		t.Fatalf("setup: twoPane=%v History rows=%d, want two panes with no History row",
+			d.twoPane, d.history.Bounds().H)
+	}
+	if i := dialogs.IndexOfFocusable(d.focusable, d.history); i >= 0 {
+		t.Errorf("an empty History pane is in the focus ring at %d", i)
+	}
+	before := d.history.Selected()
+	d.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone))
+	if got := d.history.Selected(); got != before {
+		t.Errorf("Down moved the unseen History selection %d -> %d", before, got)
+	}
+
+	// Growing the terminal gives History rows, and the ring takes it back.
+	a.screen.(*tuikittest.Screen).SetSize(120, 30)
+	d.Relayout()
+	d.layoutFields()
+	if d.history.Bounds().H == 0 || dialogs.IndexOfFocusable(d.focusable, d.history) < 0 {
+		t.Errorf("History has %d rows but is not in the focus ring", d.history.Bounds().H)
+	}
+}
+
 // Tab must never land on a control the hidden tab owns. The Custom Properties
 // editor is on both tabs and stays reachable from either.
 func TestConnectDialogTabRingHoldsOnlyTheVisibleTab(t *testing.T) {
 	d := twoPaneConnectDialog(t)
 
+	visit := func() map[focusable]bool {
+		seen := make(map[focusable]bool)
+		for range len(d.properties.Rows()) + len(d.focusable) + 1 {
+			seen[d.focusedWidget()] = true
+			d.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone))
+		}
+		return seen
+	}
+	d.focusWidget(d.fServer)
+	seen := visit()
 	for _, w := range []focusable{d.fServer, d.ddAuth, d.fPassword, d.fExtraProps} {
-		if dialogs.IndexOfFocusable(d.focusable, w) < 0 {
+		if !seen[w] {
 			t.Errorf("%T is not reachable on the Connection Properties tab", w)
 		}
 	}
-	if dialogs.IndexOfFocusable(d.focusable, d.fConnStrPreview) >= 0 {
+	if seen[d.fConnStrPreview] {
 		t.Error("the connection-string editor is reachable from the properties tab")
 	}
 
-	d.setTab(connectTabString)
-	if dialogs.IndexOfFocusable(d.focusable, d.fConnStrPreview) < 0 {
+	d.focusWidget(d.fConnStrPreview)
+	seen = visit()
+	if !seen[d.fConnStrPreview] {
 		t.Error("the connection-string editor is not reachable on its own tab")
 	}
-	if dialogs.IndexOfFocusable(d.focusable, d.fExtraProps) < 0 {
+	if !seen[d.fExtraProps] {
 		t.Error("the Custom Properties editor is on both tabs but not in the ring")
 	}
 	for _, w := range []focusable{d.fServer, d.ddAuth, d.fPassword, d.cbRemember, d.ddEncrypt} {
-		if i := dialogs.IndexOfFocusable(d.focusable, w); i >= 0 {
-			t.Errorf("%T (properties tab) is reachable at %d from the connection-string tab", w, i)
+		if seen[w] {
+			t.Errorf("%T (properties tab) is reachable from the connection-string tab", w)
 		}
 	}
 
@@ -238,38 +289,40 @@ func TestConnectDialogTabRingHoldsOnlyTheVisibleTab(t *testing.T) {
 }
 
 // Clicking a tab switches the pane, and the columns hit-tested are the ones
-// drawn — both come from the same tabBar layout.
+// drawn — TabGroup supplies both.
 func TestConnectDialogTabBarClickSwitchesPanes(t *testing.T) {
 	d := twoPaneConnectDialog(t)
-	segs := d.tabBar().Segments()
+	segs := d.tabs.Segments()
 	if len(segs) != len(connectTabLabels) {
 		t.Fatalf("laid out %d tabs, want %d — the pane is too narrow for both", len(segs), len(connectTabLabels))
 	}
 	click := func(i int) {
-		d.HandleMouse(tcell.NewEventMouse(segs[i][0].X+1, d.tabRect.Y, tcell.Button1, tcell.ModNone))
-		d.HandleMouse(tcell.NewEventMouse(segs[i][0].X+1, d.tabRect.Y, tcell.ButtonNone, tcell.ModNone))
+		d.HandleMouse(tcell.NewEventMouse(segs[i][0].X+1, d.tabs.Rects().Tabs.Y, tcell.Button1, tcell.ModNone))
+		d.HandleMouse(tcell.NewEventMouse(segs[i][0].X+1, d.tabs.Rects().Tabs.Y, tcell.ButtonNone, tcell.ModNone))
 	}
 	click(1)
-	if d.tab != connectTabString {
-		t.Errorf("clicking %q left the tab at %d", connectTabLabels[1], d.tab)
+	if d.tabs.ActiveIndex() != connectTabString {
+		t.Errorf("clicking %q left the tab at %d", connectTabLabels[1], d.tabs.ActiveIndex())
 	}
 	click(0)
-	if d.tab != connectTabProperties {
-		t.Errorf("clicking %q left the tab at %d", connectTabLabels[0], d.tab)
+	if d.tabs.ActiveIndex() != connectTabProperties {
+		t.Errorf("clicking %q left the tab at %d", connectTabLabels[0], d.tabs.ActiveIndex())
 	}
 }
 
 // The dialog's own geometry must fit what it lays out: every field row, the
-// tab bar and the Custom Properties section sit above the separator, and the
-// widest label is exactly connectLabelWidth.
+// tab bar, the Custom Properties section and the Appearance section with Theme
+// sit above the separator, and the widest label is exactly connectLabelWidth.
 func TestConnectDialogRowsFitAboveTheButtonRow(t *testing.T) {
 	d := twoPaneConnectDialog(t)
 	bottom := d.ButtonRowY() - 2
 	rows := map[string]int{
-		"tab bar":           d.tabRect.Y,
+		"tab bar":           d.tabs.Rects().Tabs.Y,
 		"Server Name":       d.fServer.Bounds().Y,
 		"Host Name In Cert": d.fHostCert.Bounds().Y,
 		"Custom Properties": d.extraPropsLabelY,
+		"Appearance":        d.themeLabelY,
+		"Theme":             d.ddTheme.Bounds().Y,
 	}
 	for name, y := range rows {
 		if y < d.InnerRect().Y || y > bottom {
@@ -316,7 +369,7 @@ func TestConnectDialogOpensOnTheMostRecentConnection(t *testing.T) {
 func TestConnectDialogPreviewKeepsAMouseSelection(t *testing.T) {
 	d := twoPaneConnectDialog(t)
 	d.fServer.SetValue("myhost")
-	d.setTab(connectTabString)
+	d.tabs.SetActiveIndex(connectTabString)
 	d.layoutFields()
 	r := d.fConnStrPreview.Bounds()
 	mouse := func(x, y int, b tcell.ButtonMask) {
@@ -339,7 +392,7 @@ func TestConnectDialogPreviewKeepsAMouseSelection(t *testing.T) {
 func TestConnectDialogPreviewRightClickMenu(t *testing.T) {
 	d := twoPaneConnectDialog(t)
 	d.fServer.SetValue("myhost")
-	d.setTab(connectTabString)
+	d.tabs.SetActiveIndex(connectTabString)
 	d.layoutFields()
 	r := d.fConnStrPreview.Bounds()
 	d.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y, tcell.Button2, tcell.ModNone))
@@ -367,5 +420,182 @@ func TestConnectDialogPreviewRightClickMenu(t *testing.T) {
 		if it.Label == "Copy" && !it.Enabled() {
 			t.Error("Copy is disabled with the preview selected")
 		}
+	}
+}
+
+func TestConnectDeclinedOverlayDoesNotCaptureNextFieldClick(t *testing.T) {
+	d := twoPaneConnectDialog(t, config.Connection{Server: "saved", User: "fixture"})
+	d.focusWidget(d.ddAuth)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyF4, "", 0))
+	if !d.tabs.OverlayActive() {
+		t.Fatal("fixture did not open the Authentication list")
+	}
+	click := func(x, y int) {
+		d.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+		d.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+	}
+	history := d.history.Bounds()
+	click(history.X+1, history.Y)
+	if d.tabs.OverlayActive() || d.focusedWidget() != d.history {
+		t.Fatal("clicking History did not close the list and focus History")
+	}
+	click(d.fServer.InputX()+1, d.fServer.Bounds().Y)
+	if d.focusedWidget() != d.fServer {
+		t.Fatal("a declined overlay click captured the next fresh field click")
+	}
+}
+
+func TestConnectFormOverlayOwnsRightClick(t *testing.T) {
+	d := twoPaneConnectDialog(t)
+	d.focusWidget(d.ddAuth)
+	d.HandleKey(tcell.NewEventKey(tcell.KeyF4, "", 0))
+	d.Draw(d.app.screen)
+	if !d.tabs.OverlayActive() {
+		t.Fatal("fixture did not open the Authentication list")
+	}
+	x, y := d.fHostCert.InputX()+1, d.fHostCert.Bounds().Y
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button2, 0))
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+	if !d.tabs.OverlayActive() || d.focusedWidget() != d.ddAuth {
+		t.Fatal("right-click passed through the open list to another field")
+	}
+	d.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0))
+	if d.tabs.OverlayActive() || !d.Visible() {
+		t.Fatal("Escape did not dismiss only the Authentication list")
+	}
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+	if d.focusedWidget() != d.fHostCert {
+		t.Fatal("the dismissed overlay captured the next fresh field click")
+	}
+}
+
+func TestConnectHostedPagesKeepSharedAndButtonFocus(t *testing.T) {
+	a, d := connectDialogOnStack(t)
+	d.fServer.SetValue("hosted-server")
+	d.fExtraProps.SetText("ApplicationIntent=ReadOnly")
+	d.focusWidget(d.fExtraProps)
+	d.fExtraProps.SelectAll()
+	key := func(k tcell.Key) { a.handleKey(tcell.NewEventKey(k, "", tcell.ModCtrl)) }
+	key(tcell.KeyPgDn)
+	d.Draw(a.screen)
+	if d.tabs.ActiveContent() != d.fConnStrPreview || !strings.Contains(d.fConnStrPreview.Text(), "hosted-server") {
+		t.Fatal("Ctrl+PgDn did not host the populated preview")
+	}
+	if d.FocusedClipboardTarget() != d.fExtraProps || d.fExtraProps.SelectedText() != "ApplicationIntent=ReadOnly" {
+		t.Fatal("switching pages lost the shared editor's focus or selection")
+	}
+	key(tcell.KeyPgDn)
+	if d.tabs.ActiveIndex() != connectTabString {
+		t.Fatal("Ctrl+PgDn wrapped rather than staying on Connection String")
+	}
+	key(tcell.KeyPgUp)
+	if !d.fExtraProps.Focused() || d.properties.Focused() || d.fConnStrPreview.Focused() {
+		t.Fatal("the page stole focus from the shared editor")
+	}
+	d.setFocus(len(d.focusable))
+	key(tcell.KeyPgDn)
+	if !d.onButtons() || d.fConnStrPreview.Focused() {
+		t.Fatal("global page navigation stole button-row focus")
+	}
+	d.focusWidget(d.fConnStrPreview)
+	a.handleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if d.focusedWidget() != d.fExtraProps || strings.Contains(d.fConnStrPreview.Text(), "\t") {
+		t.Fatal("Tab indented the preview rather than leaving its page")
+	}
+}
+
+func TestConnectHostedFormScrollResizeAndHeldInput(t *testing.T) {
+	d := twoPaneConnectDialog(t)
+	screen := d.app.screen.(*tuikittest.Screen)
+	d.fServer.SetValue("abcdefgh")
+	screen.SetSize(120, 22)
+	d.Relayout()
+	d.focusWidget(d.fHostCert)
+	d.Draw(screen)
+	r := d.fHostCert.Bounds()
+	if !d.tabs.Rects().Content.Contains(r.X, r.Y) || !strings.Contains(screenRow(screen, r.Y, r.X, r.Right()), "Host Name In Certificate") {
+		t.Fatal("the short form did not scroll its last credential field into view")
+	}
+	d.focusWidget(d.fServer)
+	d.Draw(screen)
+	r = d.fServer.Bounds()
+	d.HandleMouse(tcell.NewEventMouse(d.fServer.InputX()+1, r.Y, tcell.Button1, 0))
+	if !d.tabs.MouseCaptured() {
+		t.Fatal("the native field did not capture its press")
+	}
+	screen.SetSize(72, 20)
+	d.Relayout()
+	d.Draw(screen)
+	segs := d.tabs.Segments()
+	if len(segs) != 2 || len(segs[1]) == 0 {
+		t.Fatal("fixture requires both actual tabs after the narrow resize")
+	}
+	x, y := segs[1][0].X+1, d.tabs.Rects().Tabs.Y
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+	if d.tabs.ActiveIndex() != connectTabProperties || d.fServer.Value() != "abcdefgh" {
+		t.Fatal("a resize transferred held field input onto a different tab")
+	}
+	d.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+	d.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, 0))
+	if d.tabs.ActiveContent() != d.fConnStrPreview {
+		t.Fatal("a fresh tab click did not work after the discarded drag")
+	}
+	for _, size := range [][2]int{{24, 8}, {120, 40}} {
+		screen.SetSize(size[0], size[1])
+		d.Relayout()
+		d.Draw(screen)
+	}
+	d.tabs.SetActiveIndex(connectTabProperties)
+	d.focusWidget(d.fServer)
+	d.Draw(screen)
+	if !d.twoPane || d.fServer.Width() != connectValueWidth || d.fServer.Value() != "abcdefgh" {
+		t.Fatal("restoring the terminal lost the form's layout or field state")
+	}
+}
+
+func TestConnectResizeRetiresSharedEditorDrag(t *testing.T) {
+	d := twoPaneConnectDialog(t)
+	screen := d.app.screen.(*tuikittest.Screen)
+	d.fExtraProps.SetText("abcdefgh")
+	d.Draw(screen)
+	r := d.fExtraProps.Bounds()
+	d.HandleMouse(tcell.NewEventMouse(r.X+1, r.Y, tcell.Button1, 0))
+	d.HandleMouse(tcell.NewEventMouse(r.X+4, r.Y, tcell.Button1, 0))
+	selected := d.fExtraProps.SelectedText()
+	if selected == "" {
+		t.Fatal("fixture did not select shared editor text")
+	}
+	screen.SetSize(72, 20)
+	d.Relayout()
+	d.Draw(screen)
+	r = d.fExtraProps.Bounds()
+	d.HandleMouse(tcell.NewEventMouse(r.X+7, r.Y, tcell.Button1, 0))
+	if d.fExtraProps.SelectedText() != selected {
+		t.Fatal("resize continued a shared editor drag at its new geometry")
+	}
+	d.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+	d.HandleMouse(tcell.NewEventMouse(r.X+1, r.Y, tcell.Button1, 0))
+	d.HandleMouse(tcell.NewEventMouse(r.X+3, r.Y, tcell.Button1, 0))
+	d.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+	if d.fExtraProps.SelectedText() == selected || d.fExtraProps.SelectedText() == "" {
+		t.Fatal("fresh shared editor drag did not work after resize")
+	}
+}
+
+func TestConnectDrawDoesNotRebuildThePreview(t *testing.T) {
+	d := twoPaneConnectDialog(t)
+	d.focusWidget(d.fServer)
+	d.fServer.SetValue("before-blur")
+	d.fConnStrPreview.SetText("manual preview edit")
+	d.Draw(d.app.screen)
+	d.Draw(d.app.screen)
+	if d.fConnStrPreview.Text() != "manual preview edit" {
+		t.Fatal("drawing invoked the application's preview binding")
+	}
+	d.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if !strings.Contains(d.fConnStrPreview.Text(), "before-blur") {
+		t.Fatal("leaving a borrowed field did not refresh the masked preview")
 	}
 }

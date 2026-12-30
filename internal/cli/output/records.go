@@ -3,8 +3,10 @@ package output
 import (
 	"io"
 
-	"github.com/radix29/gossms/internal/export"
-	"github.com/radix29/gossms/internal/textutil"
+	"github.com/radix29/gokit/export"
+	"github.com/radix29/gokit/textutil"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // recordWriter is csv or tsv over export.RecordWriter, the writer the TUI's
@@ -35,24 +37,17 @@ func newRecordWriter(w io.Writer, f Format, o Options) *recordWriter {
 // beginSet starts a set; its column types exempt numeric columns from
 // NeutralizeFormulas.
 func (w *recordWriter) beginSet(cols []Column) error {
-	types := make([]string, len(cols))
-	for i, c := range cols {
-		types[i] = c.Type
-	}
 	if w.noHeaders {
 		if err := w.rw.BeginHeaderlessSet(); err != nil {
 			return err
 		}
 	} else {
-		names := make([]string, len(cols))
-		for i, c := range cols {
-			names[i] = w.show(c.Name)
-		}
+		names := slicex.Map(cols, func(c Column) string { return w.show(c.Name) })
 		if err := w.rw.BeginSet(names); err != nil {
 			return err
 		}
 	}
-	w.rw.SetColumnTypes(types)
+	w.rw.SetColumnKinds(kinds(cols))
 	return nil
 }
 

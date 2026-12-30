@@ -1,15 +1,13 @@
 package config
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/radix29/gokit/secret"
 )
 
 // testConn is a saved connection with pwd as its password; its identity is the
@@ -70,13 +68,54 @@ func TestDecryptEmptyString(t *testing.T) {
 
 func TestDecryptGarbageReturnsEmpty(t *testing.T) {
 	key := make([]byte, 32)
-	cases := []string{"not base64!!", "aGVsbG8=", "AAAA", aadPrefix + "not base64!!", aadPrefix + "AAAA"}
+	cases := []string{
+		"not base64!!", "aGVsbG8=", "AAAA", aadPrefix + "not base64!!", aadPrefix + "AAAA",
+		aadPrefix, aadPrefixV3, aadPrefixV2,
+	}
 	for _, garbage := range cases {
 		got, ok := decryptPassword(key, testConn(garbage))
 		if ok || got != "" {
 			t.Errorf("decryptPassword(key, %q) = (%q, %v), want (\"\", false) — garbage should fail closed and report it",
 				garbage, got, ok)
 		}
+	}
+}
+
+func TestPrefixOnlyPasswordsRemainUnreadableOnSave(t *testing.T) {
+	for _, prefix := range []string{aadPrefix, aadPrefixV3, aadPrefixV2} {
+		t.Run(prefix, func(t *testing.T) {
+			cfgDir := scratchConfigDir(t)
+			if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			c := testConn(prefix)
+			c.RememberPassword = true
+			data, err := json.Marshal(&Config{Connections: []Connection{c}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(cfgDir, "config.json")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Load()
+			if len(cfg.Connections) != 1 {
+				t.Fatalf("loaded %d connections, want 1", len(cfg.Connections))
+			}
+			if !cfg.Connections[0].PasswordUnreadable() {
+				t.Error("prefix-only password was not marked unreadable")
+			}
+			if cfg.NeedsReseal() {
+				t.Error("prefix-only password requested legacy resealing")
+			}
+			cfg.MaxCellLength = 77
+			if err := cfg.Save(); err != nil {
+				t.Fatal(err)
+			}
+			if got := readStoredPassword(t, path); got != prefix {
+				t.Errorf("saved password = %q, want original %q", got, prefix)
+			}
+		})
 	}
 }
 
@@ -414,124 +453,12 @@ func sealV2ForTest(key []byte, c Connection, plaintext string) (string, error) {
 
 // sealWithForTest produces prefix + base64(nonce||ciphertext) sealed under aad.
 func sealWithForTest(key []byte, prefix string, aad []byte, plaintext string) (string, error) {
-	gcm, err := newGCM(key)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
-	return prefix + base64.StdEncoding.EncodeToString(sealed), nil
+	sealed, err := secret.Seal(key, plaintext, aad)
+	return prefix + sealed, err
 }
 
 // sealLegacyForTest produces the pre-binding format: base64(nonce||ciphertext),
 // no AAD or prefix.
 func sealLegacyForTest(key []byte, plaintext string) (string, error) {
-	gcm, err := newGCM(key)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte(plaintext), nil)), nil
-}
-
-func TestLoadOrCreateKeyGeneratesAndPersists(t *testing.T) {
-	dir := t.TempDir()
-
-	key1, err := loadOrCreateKey(dir)
-	if err != nil {
-		t.Fatalf("loadOrCreateKey: %v", err)
-	}
-	if len(key1) != 32 {
-		t.Fatalf("len(key1) = %d, want 32", len(key1))
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, keyFileName)); err != nil {
-		t.Fatalf("key file was not created: %v", err)
-	}
-
-	key2, err := loadOrCreateKey(dir)
-	if err != nil {
-		t.Fatalf("loadOrCreateKey (second call): %v", err)
-	}
-	if string(key1) != string(key2) {
-		t.Error("loadOrCreateKey returned a different key on the second call; it should reuse the persisted one")
-	}
-}
-
-func TestLoadOrCreateKeyDifferentDirsGetDifferentKeys(t *testing.T) {
-	key1, err := loadOrCreateKey(t.TempDir())
-	if err != nil {
-		t.Fatalf("loadOrCreateKey: %v", err)
-	}
-	key2, err := loadOrCreateKey(t.TempDir())
-	if err != nil {
-		t.Fatalf("loadOrCreateKey: %v", err)
-	}
-	if string(key1) == string(key2) {
-		t.Error("two independently generated keys collided; RNG or generation logic is broken")
-	}
-}
-
-// The key is written atomically so a crash can't leave a short key that the
-// next run rejects with passwords already encrypted under it. Atomicity isn't
-// observable here; what is: no temp file left behind and owner-only
-// permissions.
-func TestLoadOrCreateKeyLeavesOnlyTheKeyFileBehind(t *testing.T) {
-	dir := t.TempDir()
-
-	if _, err := loadOrCreateKey(dir); err != nil {
-		t.Fatalf("loadOrCreateKey: %v", err)
-	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != keyFileName {
-		names := make([]string, len(entries))
-		for i, e := range entries {
-			names[i] = e.Name()
-		}
-		t.Fatalf("directory holds %v, want just [%s] — a temp file was left behind", names, keyFileName)
-	}
-
-	info, err := entries[0].Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		t.Errorf("key file mode = %v, want 0600", info.Mode().Perm())
-	}
-	if info.Size() != 32 {
-		t.Errorf("key file is %d bytes, want 32", info.Size())
-	}
-}
-
-// A malformed existing key file is an error, not a reason to generate a new one
-// — overwriting it would destroy the only way to decrypt saved passwords.
-func TestLoadOrCreateKeyRejectsWrongSizedKeyFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, keyFileName)
-	truncated := []byte("only-sixteen-byt")
-	if err := os.WriteFile(path, truncated, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := loadOrCreateKey(dir); err == nil {
-		t.Fatal("loadOrCreateKey() = nil error, want a refusal for a wrong-sized key file")
-	}
-
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != string(truncated) {
-		t.Errorf("key file was rewritten (%d bytes), want it left untouched for manual recovery", len(after))
-	}
+	return secret.Seal(key, plaintext, nil)
 }

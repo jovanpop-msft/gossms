@@ -3,19 +3,130 @@ package tui
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gdamore/tcell/v3"
 	gosmo "github.com/radix29/gosmo"
+	"github.com/radix29/gosmo/gosmotest"
 	"github.com/radix29/gossms/internal/config"
 	dbconn "github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/theme"
 )
+
+func TestQSQueuedReportCannotReplaceAClosedOrDisconnectedTarget(t *testing.T) {
+	for _, closePanel := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			p, a, _ := newQSPanel(t, "Top Resource Consuming Queries",
+				qsOptionsResponse("READ_WRITE", "READ_WRITE"), qsReportResponse())
+			p.Load()
+			synctest.Wait()
+			if a.wake.Pending() == 0 {
+				t.Fatal("report completion was not actually queued")
+			}
+			if closePanel {
+				p.Close()
+				p.setStatus("closed target")
+			} else {
+				p.conn = nil
+				p.Load()
+			}
+			want := p.grid.Status()
+			a.drainPending()
+			if p.busy || !p.reportRead.Idle() || p.grid.Status() != want {
+				t.Fatal("obsolete report updated the closed/declined target or retained busy state")
+			}
+		})
+	}
+}
+
+func TestQSQueuedDerivedReadCannotUpdateAClosedPanel(t *testing.T) {
+	for _, pane := range []string{"plans", "history"} {
+		t.Run(pane, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, a, _ := newQSPanel(t, "Top Resource Consuming Queries",
+					qsPlansResponse(qsPlanRow(41, 12, false, "", 5, 100)),
+					qsSeriesResponse(qsIntervalRow(41, qsHour(9), 5, 100)))
+				if pane == "plans" {
+					p.loadPlans(12)
+				} else {
+					p.loadSeries(12)
+				}
+				synctest.Wait()
+				if a.wake.Pending() == 0 {
+					t.Fatal("derived read completion was not actually queued")
+				}
+				p.Close()
+				p.plansGrid.SetStatus("closed target")
+				p.seriesNote = "closed target"
+				a.drainPending()
+				if p.plansGrid.Status() != "closed target" || p.seriesNote != "closed target" ||
+					len(p.plans) != 0 || !p.series.empty() {
+					t.Fatalf("queued %s read updated a closed panel: plans=%q, history=%q",
+						pane, p.plansGrid.Status(), p.seriesNote)
+				}
+			})
+		})
+	}
+}
+
+func TestQSDriverFailureUpdatesOnlyTheCurrentRead(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			p, a, inst := newQSPanel(t, "Top Resource Consuming Queries", qsOptionsResponse("READ_WRITE", "READ_WRITE"))
+			sc := p.conn
+			defer sc.Close()
+			failing := true
+			inst.OnFunc(func(q gosmotest.Query) bool { return strings.Contains(q.Text, "FROM   sys.query_store_query ") },
+				func(gosmotest.Query) gosmotest.Result {
+					if failing {
+						return gosmotest.Result{Err: errors.New("QS report driver failure")}
+					}
+					return gosmotest.Result{}
+				})
+			p.Load()
+			synctest.Wait()
+			if a.wake.Pending() == 0 {
+				t.Fatal("report failure did not queue its completion")
+			}
+			gate := make(chan struct{})
+			defer func() {
+				if gate != nil {
+					close(gate)
+				}
+			}()
+			if replace {
+				failing = false
+				report := qsReportResponse()
+				report.block = gate
+				inst.Rescript([]fakeResponse{qsOptionsResponse("READ_WRITE", "READ_WRITE"), report})
+				p.Load()
+				synctest.Wait()
+			}
+			a.drainPending()
+			if replace {
+				if !p.busy || p.reportRead.Idle() {
+					t.Fatal("stale failure released the newer report")
+				}
+				close(gate)
+				gate = nil
+				synctest.Wait()
+				a.drainPending()
+			} else if row := p.grid.Row(0); len(row) != 1 || !strings.Contains(row[0], "QS report driver failure") {
+				t.Fatal("current report failure did not reach its actual grid row")
+			}
+			if p.busy || !p.reportRead.Idle() {
+				t.Fatal("report did not release its run")
+			}
+		})
+	}
+}
 
 // qsReportResponse answers the per-query reports. Matched on the query
 // table's own FROM rather than on "sys.query_store_runtime_stats", which the
@@ -217,7 +328,7 @@ func TestForcePlanWritesTheSelectedPlan(t *testing.T) {
 
 	// The second plan, not the first: a panel that ignored the plan cursor
 	// would force plan 41 and pass with the cursor left at the top.
-	p.setFocus(qsFocusPlans)
+	p.regions.Select(qsFocusPlans)
 	if !p.HandleKey(tcell.NewEventKey(tcell.KeyDown, "", tcell.ModNone)) {
 		t.Fatal("the plan grid did not take Down")
 	}
@@ -318,14 +429,14 @@ func TestQueryStorePanelTabLeavesOnTheSecondPress(t *testing.T) {
 	if !tab() {
 		t.Fatal("the first Tab was declined, want it to move to the plan pane")
 	}
-	if p.focus != qsFocusPlans {
-		t.Fatalf("focus = %v after one Tab, want the plan pane", p.focus)
+	if p.regions.Selected() != qsFocusPlans {
+		t.Fatalf("focus = %v after one Tab, want the plan pane", p.regions.Selected())
 	}
 	if tab() {
 		t.Error("the second Tab was consumed — the panel is a keyboard trap")
 	}
-	if p.focus != qsFocusReport {
-		t.Errorf("focus = %v after leaving, want it reset to the report grid", p.focus)
+	if p.regions.Selected() != qsFocusReport {
+		t.Errorf("focus = %v after leaving, want it reset to the report grid", p.regions.Selected())
 	}
 }
 
@@ -540,7 +651,7 @@ func TestPlanPaneRecoversFromAPanickingRead(t *testing.T) {
 }
 
 // And the guard: a repair from a superseded read must not blank the pane a
-// newer one is filling — the same rule readPanicked follows.
+// newer one is filling — the same rule the report's RunLatest repair follows.
 func TestAStalePlanPanicLeavesTheCurrentPaneAlone(t *testing.T) {
 	p, _, _ := newQSPanel(t, "Regressed Queries", qsOptionsResponse("READ_WRITE", "READ_WRITE"),
 		qsReportResponse(), qsPlansResponse())
@@ -1712,7 +1823,7 @@ func TestNoToolbarButtonIsUnreachableAtAnyWidth(t *testing.T) {
 		p := NewQueryStorePanel(a, nil, "appdb", "Regressed Queries")
 		p.SetBounds(0, 0, panelW, 40)
 		p.refreshToolLabels()
-		p.layoutToolRows()
+		p.regions.Relayout()
 
 		for _, row := range []struct {
 			name string
@@ -1760,7 +1871,7 @@ func TestTheHiddenButtonsAreTheRowsTail(t *testing.T) {
 		p := NewQueryStorePanel(a, nil, "appdb", "Regressed Queries")
 		p.SetBounds(0, 0, panelW, 40)
 		p.refreshToolLabels()
-		p.layoutToolRows()
+		p.regions.Relayout()
 
 		for _, row := range []struct {
 			name string
@@ -1801,7 +1912,7 @@ func TestTheOverflowMenuRunsTheHiddenAction(t *testing.T) {
 	// Narrow enough that Track Query is off the row.
 	p.SetBounds(0, 0, 92, 40)
 	p.refreshToolLabels()
-	p.layoutToolRows()
+	p.regions.Relayout()
 	if !p.acts.Cells[qsActTrack].Rect.IsZero() {
 		t.Fatal("Track Query still fits at 92 columns, so this proves nothing")
 	}
@@ -1810,7 +1921,7 @@ func TestTheOverflowMenuRunsTheHiddenAction(t *testing.T) {
 	}
 
 	// Press the More cell where the mouse would, then choose the entry.
-	if !p.handleToolbarPress(p.acts.More.Rect.X+1, p.acts.More.Rect.Y) {
+	if !p.HandleMouse(tcell.NewEventMouse(p.acts.More.Rect.X+1, p.acts.More.Rect.Y, tcell.Button1, 0)) {
 		t.Fatal("the More cell did not take the press")
 	}
 	chooseMenuItem(t, a, "Track Query")
@@ -1834,9 +1945,9 @@ func TestTheOverflowMenuKeepsTheGateAndSaysWhy(t *testing.T) {
 	drainUntil(t, a, func() bool { return !p.busy }, "the report to load")
 	p.SetBounds(0, 0, 92, 40)
 	p.refreshToolLabels()
-	p.layoutToolRows()
+	p.regions.Relayout()
 
-	p.handleToolbarPress(p.acts.More.Rect.X+1, p.acts.More.Rect.Y)
+	p.HandleMouse(tcell.NewEventMouse(p.acts.More.Rect.X+1, p.acts.More.Rect.Y, tcell.Button1, 0))
 	var found bool
 	for _, it := range a.contextMenu.Items() {
 		if !strings.Contains(it.Label, "Compare Plans") {
@@ -2063,5 +2174,11 @@ func TestScriptIsOfferedToALoginThatCannotForce(t *testing.T) {
 	}
 	if p.actDisabled(qsActScript) {
 		t.Error("Script is withheld from a login that cannot force — it writes nothing")
+	}
+	if !p.actDisabled(qsActCompare) {
+		t.Fatal("Compare is offered despite the selected plan having no XML")
+	}
+	if got := p.actReason(qsActCompare); !strings.Contains(got, "no plan XML") {
+		t.Errorf("Compare reason = %q, want missing XML rather than an unrelated write permission", got)
 	}
 }

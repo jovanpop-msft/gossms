@@ -52,8 +52,9 @@ func (a *App) showDatabaseProperties() {
 // showDatabasePropertiesFor opens Database Properties for a known connection
 // and database, for the Tools menu and the Object Explorer context menu.
 func (a *App) showDatabasePropertiesFor(sc *db.ServerConn, dbName string) {
-	a.propDialog().show(sc, dbName, "Database Properties", "Database: "+dbName, "Server: "+sc.Opts.Server,
-		func() []propPage { return databasePropPages(sc, dbName) })
+	a.propDialog().showReloading(sc, dbName, "Database Properties", "Database: "+dbName, "Server: "+sc.Opts.Server,
+		func() []propPage { return databasePropPages(sc, dbName) }, folderOf(dbName, NodeUsers),
+		principalDetailDependents(nodeData{Type: NodeDatabase, DBName: dbName}))
 }
 
 // showAGPropertiesFor opens Availability Group Properties for a group on sc,
@@ -334,8 +335,9 @@ func (a *App) showUserPropertiesFor(sc *db.ServerConn, dbName, userName string) 
 // showSchemaPropertiesFor opens Schema Properties for a known connection,
 // database, and schema name.
 func (a *App) showSchemaPropertiesFor(sc *db.ServerConn, dbName, schemaName string) {
-	a.propDialog().show(sc, dbName, "Schema Properties", "Schema: "+schemaName, "Database: "+dbName,
-		func() []propPage { return schemaPropPages(sc, dbName, schemaName) })
+	a.propDialog().showReloading(sc, dbName, "Schema Properties", "Schema: "+schemaName, "Database: "+dbName,
+		func() []propPage { return schemaPropPages(sc, dbName, schemaName) }, folderOf(dbName, NodeSchemas),
+		principalDetailDependents(nodeData{Type: NodeSchema, DBName: dbName}))
 }
 
 // showPartitionFunctionPropertiesFor opens the read-only Partition Function
@@ -373,9 +375,9 @@ func (a *App) showColumnEncryptionKeyPropertiesFor(sc *db.ServerConn, dbName, na
 		func() []propPage { return columnEncryptionKeyPropPages(sc, dbName, name) })
 }
 
-// The Phase 3 tree families' Properties, all read-only bar the plan guide's
-// General page; see type_props.go, assembly_props.go, rule_default_props.go,
-// plan_guide_props.go and external_resource_props.go.
+// The Programmability and related families' Properties, all read-only bar the
+// plan guide's General page; see type_props.go, assembly_props.go,
+// rule_default_props.go, plan_guide_props.go and external_resource_props.go.
 //
 // System Data Types has no entry on purpose: SSMS offers no Properties on a
 // built-in type either.
@@ -606,6 +608,80 @@ func (a *App) showSearchPropertyListPropertiesFor(sc *db.ServerConn, dbName, nam
 func (a *App) showFullTextIndexPropertiesFor(sc *db.ServerConn, dbName, schema, table string) {
 	a.propDialog().show(sc, dbName, "Full-Text Index Properties", "Table: "+gosmo.QualifiedName(schema, table), "Database: "+dbName,
 		func() []propPage { return fullTextIndexPropPages(sc, dbName, schema, table) })
+}
+
+// showPolicyConditionPropertiesFor opens Condition Properties
+// (policy_condition_props.go). The Conditions folder is reloaded for its Details
+// grid, which shows the expression.
+func (a *App) showPolicyConditionPropertiesFor(sc *db.ServerConn, name string) {
+	a.propDialog().showReloading(sc, "", "Condition Properties", "Condition: "+name, "Server: "+sc.Opts.Server,
+		func() []propPage { return policyConditionPropPages(sc, name) }, folderOf("", NodePolicyConditions))
+}
+
+// showPolicyManagementPropertiesFor opens Policy Management Properties
+// (policy_management_props.go). The node's label says whether it is on.
+func (a *App) showPolicyManagementPropertiesFor(sc *db.ServerConn) {
+	d := a.propDialog()
+	if d.showWith(sc, "", "Policy Management Properties", policyManagementRootLabel, "Server: "+sc.Opts.Server,
+		func() []propPage { return policyManagementPropPages(sc) }, nil) {
+		d.onSaved = func() { a.refreshPolicyManagementLabel(sc) }
+	}
+}
+
+// showPolicyCategoriesFor opens Manage Policy Categories
+// (policy_category_props.go). A rename shows in the Policies grids' Category
+// column, nowhere in the tree.
+func (a *App) showPolicyCategoriesFor(sc *db.ServerConn) {
+	d := a.propDialog()
+	if d.showWith(sc, "", "Manage Policy Categories", policyManagementRootLabel, "Server: "+sc.Opts.Server,
+		func() []propPage { return policyCategoryPropPages(sc) }, nil) {
+		d.onSaved = func() {
+			a.detailBrowser.InvalidateWhere(a, func(n *explorerNode) bool {
+				return resolveConn(n) == sc && (n.data.Type == NodePolicies || n.data.Type == NodeSystemPolicies)
+			})
+		}
+	}
+}
+
+// showPolicyPropertiesFor opens Policy Properties (policy_props.go). The
+// Policies folder is reloaded for the label, which says when a policy is
+// disabled, and the facets' Details for their dependent policies.
+func (a *App) showPolicyPropertiesFor(sc *db.ServerConn, name string) {
+	a.propDialog().showReloading(sc, "", "Policy Properties", "Policy: "+name, "Server: "+sc.Opts.Server,
+		func() []propPage { return policyPropPages(sc, name) }, folderOf("", NodePolicies), folderOf("", NodePolicyFacet))
+}
+
+// showPolicyFacetPropertiesFor opens the read-only Facet Properties
+// (policy_facet_props.go) for a facet's internal name.
+func (a *App) showPolicyFacetPropertiesFor(sc *db.ServerConn, name string) {
+	a.propDialog().show(sc, "", "Facet Properties", "Facet: "+policyFacetName(name), "Server: "+sc.Opts.Server,
+		func() []propPage { return policyFacetPropPages(sc, name) })
+}
+
+// showNewPolicyDialog opens New Policy, from a facet's menu with that facet's
+// internal name.
+func (a *App) showNewPolicyDialog(sc *db.ServerConn, facet string) {
+	if !a.requireConn(sc) {
+		return
+	}
+	a.newPolicyDialog().show(sc, facet)
+}
+
+// showImportPolicyDialog opens Import Policy (import_policy_dialog.go).
+func (a *App) showImportPolicyDialog(sc *db.ServerConn) {
+	if !a.requireConn(sc) {
+		return
+	}
+	a.importPolicyDialog().show(sc)
+}
+
+// showNewPolicyConditionDialog opens New Condition, from a facet's menu with
+// that facet's internal name.
+func (a *App) showNewPolicyConditionDialog(sc *db.ServerConn, facet string) {
+	if !a.requireConn(sc) {
+		return
+	}
+	a.newPolicyConditionDialog().show(sc, facet)
 }
 
 // showNewFullTextCatalogDialog opens New Full-Text Catalog for one database's

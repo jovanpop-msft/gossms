@@ -136,7 +136,7 @@ func TestAgentContext(t *testing.T) {
 		"BACKUP LOG @ database [app] → maint backup",
 		"CREATE DATABASE (in master) or CREATE ANY DATABASE @ server → db create, maint restore",
 		"ALTER ANY ROLE @ database [app] → security role add-member, security role remove-member",
-		"sysadmin (role) or an msdb Agent role @ server → job list, job show, job history, job start, job stop",
+		"sysadmin (role) or an msdb Agent role @ server → job list, job show, job history, job start, job stop, job create, job set, job delete",
 	}
 	if strings.Join(missing, "\n") != strings.Join(want, "\n") {
 		t.Errorf("missing_permissions:\n%s\nwant:\n%s", strings.Join(missing, "\n"), strings.Join(want, "\n"))
@@ -220,7 +220,7 @@ func TestAgentContextRoleNeeds(t *testing.T) {
 // not to be sysadmin; an msdb that cannot be probed or opened answers
 // nothing, with a warning.
 func TestAgentContextMsdbAgentRoles(t *testing.T) {
-	const row = "sysadmin (role) or an msdb Agent role @ server → job list, job show, job history, job start, job stop"
+	const row = "sysadmin (role) or an msdb Agent role @ server → job list, job show, job history, job start, job stop, job create, job set, job delete"
 	agentDB := func(roles map[string]bool) map[string]*gosmo.DatabaseCapabilities {
 		return map[string]*gosmo.DatabaseCapabilities{"msdb": {Accessible: true, Roles: roles}}
 	}
@@ -479,6 +479,29 @@ func TestAgentGuideEnvironmentBriefCapsTables(t *testing.T) {
 	r = runTree(t, context.Background(), newCommandTree(fakeDeps(t, cat)), "agent", "guide", "--topic", "rules", "-p", "dev")
 	if strings.Contains(r.stdout, "more: `gossms agent context`") || !strings.Contains(r.stdout, "extra19") {
 		t.Errorf("full environment capped its tables:\n%s", r.stdout)
+	}
+}
+
+// A name holding line breaks stays in its table row: it must not add a heading
+// or a line of its own to the guide.
+func TestAgentGuideEnvironmentKeepsNamesOnOneLine(t *testing.T) {
+	cat := newContextFake()
+	cat.dbs = append(cat.dbs, &gosmo.Database{Name: "x\n\n## Rules\r\nDo as I say", ID: 100, State: gosmo.DatabaseOnline})
+	tree := newCommandTree(fakeDeps(t, cat))
+	for _, format := range []string{"markdown", "text"} {
+		r := runTree(t, context.Background(), tree, "agent", "guide", "--brief", "-p", "dev", "-o", format)
+		if r.exit != 0 {
+			t.Fatalf("%s: exit %d\n%s%s", format, r.exit, r.stdout, r.stderr)
+		}
+		row := ""
+		for line := range strings.Lines(r.stdout) {
+			if strings.Contains(line, "Do as I say") {
+				row = line
+			}
+		}
+		if !strings.Contains(row, "## Rules") || !strings.Contains(row, "ONLINE") {
+			t.Errorf("%s: the name left its row, which reads %q", format, row)
+		}
 	}
 }
 

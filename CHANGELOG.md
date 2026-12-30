@@ -4,6 +4,325 @@ All notable changes to goSSMS are documented in this file. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); detailed
 entries start with v0.0.2 onward.
 
+## [1.1.0] - 2026-12-29
+
+**Policy Management**, **Search Objects**, data import and export, a
+**Deadlocks** viewer, visible transactions and much wider IntelliSense, with
+fixes across the editor, availability groups and replication. Built on gosmo
+v0.7.2, tuikit v0.3.1 and gokit v0.0.4.
+
+### Added
+
+- **Policy Management** (Management): policies, conditions, facets and
+  categories; New and Properties dialogs with a condition expression editor;
+  Import and Export of SSMS policy files; Evaluate for the database, login,
+  server and naming facets (it changes nothing); View History; feature
+  properties. [Details](docs/policy-management.md).
+- **Search Objects** (View, Ctrl+P): find an object by name, column or
+  definition, in one database or all, and go to it or open its definition.
+- **Import Data** on a table (`.csv`, `.tsv`, `.jsonl`) and **Export Data** on
+  a table or view, both run as Background Tasks.
+- **Data scripting**: Generate Scripts writes schema, data or both, with
+  progress and Cancel; **Script Data as INSERT** on a table.
+- **Deadlocks** (Tools > Deadlocks): the deadlocks `system_health` recorded,
+  with who waited for what and the statements involved.
+- **Transactions**: query windows show open transactions (`TRAN n`), with
+  Query > Commit Transaction and Rollback Transaction. The status bar names the
+  active query's connection.
+- **Confirm destructive statements** option, off by default: asks before an
+  `UPDATE`/`DELETE` with no `WHERE` or join, `TRUNCATE TABLE`, `DROP TABLE`
+  and `DROP DATABASE`.
+- **IntelliSense**: variables, parameters and `@@` functions; procedure
+  parameters; foreign-key join conditions; `SELECT *` expansion and `INSERT`
+  column lists; `CREATE`/`ALTER`/`DROP`, DDL option lists, `SET` and
+  `ALTER DATABASE` options; security statements; statement templates,
+  control-of-flow, `PIVOT`, `APPLY` and `RETURN`; nested scopes and
+  parenthesised joins; names are bracketed when needed; an option underlines
+  unknown table names.
+- **Editor**: matching parenthesis and `BEGIN`/`CASE`/`END` highlighting, Go to
+  Line (Ctrl+G), line and column in the status bar, column selection, marks on
+  invisible characters, word-at-a-time undo/redo, whole-line copy and cut,
+  extra clipboard keys, and File > Reopen as Windows-1252.
+- **Results**: the cell menu's **Copy As** copies rows as `INSERT` statements
+  or a Markdown table, or a column as an `IN (...)` list.
+- **Activity Monitor**: `/` filters Sessions and Block, with `column:word`.
+- **External Data Sources**: Details lists the files of a folder on the SQL
+  Server host or in Azure Storage (Fabric Warehouse for storage), with a
+  right-click OPENROWSET query.
+- **Files**: the desktop's own open and save windows (the built-in dialog over
+  SSH or by option), several files opened at once, a SQL script folder option,
+  and a warning when a file changed on disk before Save.
+- **Query header**: a database picker (`db ▾`) and query tab previews.
+- **Connect**: **New** starts a `[NEW]` entry that **Profile...** names, and a
+  theme selector.
+- **Command line**: `job create`, `job set` and `job delete`.
+- **Availability groups**: a configuration-only (witness) replica can be added,
+  in New Availability Group and Add Replica, under cluster type `EXTERNAL`.
+
+### Changed
+
+- **Classic** is the default theme.
+- New query tabs are named Q1, Q2, ... instead of Query 1, Query 2, ...
+- In a database, Programmability now comes directly after Views.
+- Delete confirmations default to **No**.
+- The query header shortens long names and shows the authenticated login for
+  Entra and Windows sign-ins.
+- **Help > Check for Updates** shows the upgrade command for Homebrew and APT
+  installs.
+- Changing permissions on a whole object warns that column permissions are
+  removed; on the command line it needs `--confirm`.
+- Grid rows follow edits in the detail fields below them.
+- Built on `gosmo` v0.7.2, `tuikit` v0.3.1 and `gokit` v0.0.4; Go
+  dependencies are bumped.
+
+### Fixed
+
+- **Files and text**: tabs inside string literals and quoted names are no
+  longer turned into spaces; files that are not UTF-8 are no longer damaged on
+  save; a `.jsonl` import that is truncated or not UTF-8 is refused; a
+  recovered query with a very long file name is saved; a pipe or device is
+  refused instead of hanging the app; Windows sharing violations on read.
+- **Editor**: Ctrl+Enter no longer takes a following `SET` or Service Broker
+  statement; XML, JSON and text panels no longer edit as T-SQL; indentation
+  after comments; message pane alignment with a lone carriage return.
+- **IntelliSense**: CTEs in DML statements, a `WITH` that is not a CTE, names
+  after a join's comma and control-of-flow expressions.
+- **Availability groups**: deleting a stale entry on a removed replica no
+  longer drops the live group; a distributed group no longer breaks group
+  lists; dashboard scroll position is kept across refreshes.
+- **Availability groups after failover and suspend**: through a listener, a
+  write meant for the old instance no longer runs on the new primary; role
+  labels and folders refresh; Suspend and Resume follow this instance's own
+  copy and Resume names replicas still suspended; the dashboard's data loss and
+  recovery time are corrected; IPv6 endpoint URLs are accepted.
+- **Replication**: agent names, expired subscriptions, shared, anonymous and
+  merge pull agents, article and join filters, synonym articles, and clearer
+  permission messages.
+- **Security**: role membership is locked where the server would refuse it, in
+  New Login, New User, Login Properties and the role pages; index-owned
+  statistics no longer offer Delete or Script; permission-gated menus refresh
+  after Apply.
+- **Query execution**: `DBCC CHECKDB` after result sets no longer hangs; lost
+  connections and failed commits are reported; server warnings are shown;
+  invalid sqlcmd scripts are refused.
+- **Execution plans**: no false row misestimate under a merge join that stopped
+  early; scroll, Find row and value column layout.
+- **Object Explorer**: database snapshot details, shared user listing, F5 on
+  Details, collation of AUTO_CLOSE databases, filters after detach, rename and
+  drop, renumbered log archives, and deleting indexes that take others with
+  them.
+- **Connect**: small terminals, a hidden History list taking keys, and
+  instance names in Recent Connections.
+- **Other**: Database Properties script output, Extended Events values above
+  2^53, Format Document on dotted names, Activity Monitor F5 and tooltips,
+  Disk Usage readout in a narrow panel, picture Zoom, negative numbers as
+  command-line values, and `agent guide` output for names with line breaks.
+
+## [1.0.3] - 2026-12-22
+
+Execution plans are rebuilt as **Plan**, **Tree**, **XML** and **Summary** views
+with a shared Operator Properties pane and a toolbar. Table and Schema Details
+move to folder tabs under their properties, the Databases folder and database
+Details load faster, and most screen plumbing moved from goSSMS into tuikit.
+Built on gosmo v0.6.2, tuikit v0.3.0 and gokit v0.0.3.
+
+### Added
+
+- **Plan Summary view**: the current statement's operators in a sortable grid;
+  Enter shows the selected operator in Plan. In Live Query Statistics the rows
+  are a snapshot, updated by Refresh.
+- **Operator Properties** pane beside Plan and Tree, with value previews, copy
+  and an **[x]** button to hide it.
+- **Plan toolbar**: commands with a More overflow, statement arrows, operator
+  Find with previous/next, and Next Warning. Right-click (Shift+F10) also
+  copies the selected operator.
+- **SQL editor**: triple-click, or a click on a line number, selects the
+  statement as Ctrl+Enter does.
+- **Activity Monitor**: Ctrl+C copies selected cells or viewer text on
+  Sessions and Block.
+- **Query Store**: a header names the current report.
+
+### Changed
+
+- **Plan keys**: the single-key shortcuts (`1`/`2`/`3`, `[`/`]`, `m`, `/`,
+  `n`/`N`) are gone. Use the view strip and toolbar; F1 lists the keys.
+- **Table and Schema Details**: full-width Properties above folder tabs
+  (Ctrl+PgUp/PgDn switches), replacing the side selector and Alt+Up/Down.
+- **Principal Details**: the General and Login Status tabs are property
+  readouts instead of grids.
+- **Databases folder**: tree and Details share one listing, sizes come from a
+  single `sys.master_files` read, and the *Avail. Data/Log* columns are gone.
+  Azure SQL Database, Fabric SQL Database and Synapse show `N/A` for sizes;
+  Fabric Warehouse lists Name, Created, Collation and Compatibility.
+- **Database Details** shows properties at once and fills the disk usage
+  figures when they arrive.
+- **Indexes** and **Keys** tabs load much faster on wide tables (510 indexes:
+  about 500 ms to under 40 ms).
+- **Activity Monitor**: the Instance tab is offered on Managed Instance only,
+  not Azure SQL Database, where its source view does not exist.
+- Dialogs, panels, menus, toolbars and dashboards are composed from tuikit
+  components; focus, Tab order and popup handling are now consistent.
+- Built on `gosmo` v0.6.2, `tuikit` v0.3.0 and `gokit` v0.0.3; Go
+  dependencies are bumped.
+
+### Fixed
+
+- Database state stays in step between Object Explorer and Details, including
+  Refresh, offline and recovering databases.
+- A connection timeout no longer limits queries: it bounds login only.
+- A query or read cancelled as it finished no longer returns a partial result
+  as success.
+- Slow column, table space and disk usage reads on large or wide databases.
+- A held mouse button no longer acts on a popup, menu, panel or grid that
+  replaced its target.
+- Enabling or disabling a trigger checks that it is still on the selected
+  table or view.
+- A wrongly typed setting in `config.json` no longer discards the others.
+- Command line: a three-part name's database is matched under the server
+  collation; a `datetime`/`smalldatetime` `--param` with more than three
+  fraction digits is refused before connecting.
+- The EXECUTE script of a procedure with a `@return_value` parameter no longer
+  declares the variable twice.
+- Table health reads report cancellation.
+- Shift+Tab, file dialog drive and rooted paths, and a combo click after a
+  resize that could panic.
+- Decoding of UTF-16LE and UTF-32LE text.
+
+## [1.0.2] - 2026-12-15
+
+Object Explorer Details gains read-only Login, Server Role, Database Role,
+User and Schema details and a **Used by** dependency folder. A contextual
+footer function-key bar, a vertical splitter with consistent panel frames and
+Tools > Options tree styles reshape the interface. Fabric Data Warehouse gets
+blocking monitoring, Query Insights browsing and improved reports. Built on
+gosmo v0.6.1, tuikit v0.2.2 and gokit v0.0.2.
+
+### Added
+
+- **Principal Details**: read-only Login, Server Role, Database Role and User
+  details built on shared principal tabs, with two-line summaries and schema
+  permission tabs. Schema Details are expanded.
+- **Used by**: tables, views, procedures and functions list the objects that
+  reference them, with navigation to the referencing object. View, procedure
+  and function Details show full-width SQL above **Columns**/**Parameters**
+  and **Used by** tabs (Ctrl+PgUp/PgDn switches).
+- **Footer status bar**: context-sensitive function-key actions (Alt+1..9,
+  Alt+0) that follow the focused pane, with adaptive Details labels and a
+  More overflow.
+- **Fabric blocking monitor**: warehouse-scoped blocking snapshots and chains,
+  compact native blocking rows, resource-aware wait explanations and bounded
+  SQL previews. Session actions resolve from the marked row and recheck
+  identity before Kill; Block can open a session's SQL text in an unconnected
+  editor.
+- **Fabric Query Insights**: browse its views from Object Explorer; improved
+  Query Insights reports.
+- **Vertical splitter** with consistent frames and separators around panels,
+  grids and Details; theme grid edges apply to results and Details.
+- **Options**: Tree style (boxes or lines, per theme), dropdowns, aligned
+  decimal fields; the default button is OK.
+- **Plan view**: operator details tooltip.
+- IntelliSense: scalar-function fixes and `SUM` completion.
+- New Object Explorer icons, an icon-generation script and a larger
+  HealthClinic sample database.
+
+### Fixed
+
+- Object Explorer and Details: asynchronous refresh and action ownership, press
+  identity, delayed previews cancelled when rows, overlays or connections
+  change, Explorer focus kept during activation, pending navigation cancelled
+  on collapse.
+- Popup corruption, modal key leaks and hidden Details activation.
+- Dashboards: focus stays on visible grids, chrome gestures stay out of
+  grids, partial all-groups read failures are reported, AG refreshes wait for
+  mouse gestures.
+- Commits under `SET NOEXEC ON` and unknown transaction state after a failed
+  state read are reported correctly.
+- Statistics sampling reflects actual ratios; retryable database size
+  failures are no longer cached; chart tooltips and size totals align.
+- Plan view selection reveals collapsed ancestors.
+- Undersized terminals give clear feedback; query focus and viewports survive
+  relayout; MC Retro Details colors.
+- Fabric pool activity keeps short-lived peaks; six-row activity charts use
+  six Y-axis levels.
+
+### Changed
+
+- Built on `gosmo` v0.6.1, `tuikit` v0.2.2 and `gokit` v0.0.2; JSON, XML and
+  text handling moved to `gokit`, and Go dependencies are bumped.
+- Fabric DW queries refactored; execution-plan rendering handles partially
+  visible tiles.
+- Status menu and footer layout simplified.
+
+## [1.0.1] - 2026-12-08
+
+Object Explorer Details grows up: Tables and Views get composite panels,
+procedures, functions and triggers show their SQL definition, and the Midnight
+Commander look is reworked. Activity Monitor gains a Fabric Data Warehouse
+dashboard and a shared header. The command line and write-safety checks get
+another hardening pass, and `.sql` files open on startup. Built on gosmo
+v0.6.0 and tuikit v0.2.1.
+
+### Added
+
+- **Fabric Data Warehouse Activity Monitor**: warehouse-scoped Query Insights
+  with fixed history buckets, peak-preserving display, cancellable polling and
+  source-aware details, kept apart from the native monitor code
+  (`internal/fabricdw`, `internal/tui/fabricdw`).
+- **Table and View Details**: composite panels with native or Fabric table
+  metrics, or a wide read-only View definition, above embedded grids for
+  columns, indexes, triggers and statistics. They reuse the folder loaders,
+  sorting, navigation and cache; the parent row is hidden in embedded grids and
+  a View's selector is hidden when only one folder is available.
+- **Module definitions**: selecting a procedure, any function (including
+  external ones) or a DML, database or server trigger shows its stored
+  definition full-panel, read-only, with syntax highlighting. Errors and an
+  unavailable definition appear as SQL comments. Rules, Defaults and Views are
+  unchanged.
+- **Open `.sql` files on startup**: `gossms script.sql`; on Linux the desktop
+  launcher and `.sql` file association open files in goSSMS.
+- **Statistics dialog**: `AUTO_DROP` and `PERSIST_SAMPLE_PERCENT`.
+- **Microsoft Store**: submission workflow (`msstore.yml`, called by
+  `release.yml`), store listing text and a privacy policy
+  (`docs/privacy.md`).
+- **Midnight Commander presentation** (MC and MC Retro): connected branches
+  with three-column levels, icon-free `/ Profile (server)` roots, slash-prefixed
+  fixed folders, parent `/..` row in Details, richer Databases listings,
+  and a `(Stopped)` cue for event sessions.
+- IntelliSense for Fabric Query Insights schema and views.
+
+### Fixed
+
+- Text matching ignores trailing spaces, consistent with the server.
+- Case-sensitive servers: database names and aliases differing only in case
+  are told apart by the write-safety checks; `strings.EqualFold` is banned
+  for SQL names by a test.
+- Write safety refuses when a foreign key references a table the login cannot
+  see, and guards edge constraints and cascading actions.
+- CLR user-defined type columns no longer panic and report a clear error.
+- Statement classification names triggers and service master keys correctly.
+- Azure SQL Database connection pools are handled per database.
+- Details: Tab from the last Table/View control returns focus to Object
+  Explorer; an unchanged F5 keeps a View definition's selection, caret and
+  scroll.
+- Activity Monitor: one connection identity (saved profile, short Azure or
+  Fabric host, correct engine label) across native and Fabric monitors;
+  Refresh is a single header button with the first successful timestamp and
+  keeps paused history.
+- Fabric pin time: callout and readout show the same bucket time.
+- Replication Monitor and XEvent Profiler share the header and no longer
+  advance the timestamp or restart reads after a disconnect or close.
+- Plan tree uses the shared marker-free prefix rendering.
+
+### Changed
+
+- Built on `gosmo` v0.6.0 and `tuikit` v0.2.1.
+- Activity Monitor and Details share panel-title captions, active/inactive
+  styling and a compact Refresh button.
+- Activity Monitor header and Sample layout are aligned across native and
+  Fabric monitors.
+- Many new regression tests for Details, Activity Monitor sources and the
+  Fabric reader.
+
 ## [1.0.0] - 2026-12-01
 
 The first stable release. Object Explorer learns which database a query tab

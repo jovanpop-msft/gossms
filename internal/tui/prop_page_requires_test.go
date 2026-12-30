@@ -83,6 +83,15 @@ func propPageSets(sc *db.ServerConn, d *PropDialog) map[string][]propPage {
 		"Publication":                  publicationPropPages(sc, "HealthClinic", "claims_pub"),
 		"Subscription":                 localSubscriptionPropPages(sc, "HealthClinic", "PUB1", "claims", "claims_pub"),
 		"Full-Text Catalog":            fullTextCatalogPropPages(sc, "HealthClinic", "ftc"),
+		"Policy Management":            policyManagementPropPages(sc),
+		"SSIS Catalog":                 ssisCatalogPropPages(sc),
+		"SSIS Folder":                  ssisFolderPropPages(sc, nodeData{SSISFolder: "f"}),
+		"SSIS Project":                 ssisProjectPropPages(sc, nodeData{SSISFolder: "f", SSISProject: "p"}),
+		"SSIS Environment":             ssisEnvironmentPropPages(sc, nodeData{SSISFolder: "f", Name: "e"}),
+		"Policy Categories":            policyCategoryPropPages(sc),
+		"Policy":                       policyPropPages(sc, "no_autoclose"),
+		"Policy Condition":             policyConditionPropPages(sc, "autoclose_off"),
+		"Policy Facet":                 policyFacetPropPages(sc, "IDatabaseOptions"),
 		"Full-Text Stoplist":           fullTextStoplistPropPages(sc, "HealthClinic", "sl"),
 		"Search Property List":         searchPropertyListPropPages(sc, "HealthClinic", "spl"),
 		"Full-Text Index":              fullTextIndexPropPages(sc, "HealthClinic", "dbo", "Notes"),
@@ -95,11 +104,12 @@ func propPageSets(sc *db.ServerConn, d *PropDialog) map[string][]propPage {
 // with nothing to change sends the reader after a permission that would not
 // help them.
 //
-// The one entry that is not a read-only page is Login/User Mapping, and the
-// reason is written where its pages are assembled.
+// The entries that are not read-only pages are Login/User Mapping, Login/Server
+// Roles and User/Membership, whose answer differs per row; the reason is written
+// where their pages are assembled.
 var pagesThatOnlyRead = []string{
 	"Server/General",
-	"Login/User Mapping",
+	"Login/User Mapping", "Login/Server Roles", "User/Membership",
 	"Login/Effective Permissions",
 	"User/Effective Permissions",
 	"Table/General", "Table/Columns", "Table/Storage",
@@ -119,12 +129,13 @@ var pagesThatOnlyRead = []string{
 	"Endpoint/General", "Endpoint/Type Properties",
 	"Job/Targets", "Job/History",
 	"Operator/Notifications",
+	"SSIS Project/General", // its name and description are the deployed project's
 	"Schedule/Jobs",
-	// The Phase 3 tree families. Every one of these is read-only because the
-	// object has no ALTER a form could build, or needs a binary payload no
-	// dialog can supply — argued in each family's props file, and recorded in
-	// docs/decisions.md § Deferred scope. Plan Guide/General is the one
-	// exception and is deliberately absent from this list: it enables and
+	// The Programmability and related families. Every one of these is read-only
+	// because the object has no ALTER a form could build, or needs a binary
+	// payload no dialog can supply — argued in each family's props file, and
+	// recorded in docs/decisions.md § Deferred scope. Plan Guide/General is the
+	// one exception and is deliberately absent from this list: it enables and
 	// disables the guide, and declares gate.AlterDatabase for it.
 	"User-Defined Data Type/General",
 	"User-Defined Table Type/General", "User-Defined Table Type/Columns",
@@ -162,6 +173,10 @@ var pagesThatOnlyRead = []string{
 	"Full-Text Catalog/Tables/Views",
 	"Full-Text Stoplist/General",
 	"Search Property List/General",
+	"Policy Condition/Dependent Policies",
+	"Policy Facet/General",
+	"Policy Facet/Dependent Policies",
+	"Policy Facet/Dependent Conditions",
 }
 
 // allPropPageKeys is every page in every dialog, as "<dialog>/<page>".
@@ -187,10 +202,11 @@ func TestEveryWritablePropPageDeclaresItsRights(t *testing.T) {
 	keys, pages := allPropPageKeys(t)
 	for _, key := range keys {
 		listed := slices.Contains(pagesThatOnlyRead, key)
+		declares := len(pages[key].requires) > 0 || pages[key].refusal != nil
 		switch {
-		case len(pages[key].requires) == 0 && !listed:
-			t.Errorf("%s declares no rights: wrap it in withRequires, or add it to pagesThatOnlyRead if it has no apply", key)
-		case len(pages[key].requires) > 0 && listed:
+		case !declares && !listed:
+			t.Errorf("%s declares no rights: wrap it in withRequires, set refusal, or add it to pagesThatOnlyRead if it has no apply", key)
+		case declares && listed:
 			t.Errorf("%s is in pagesThatOnlyRead but declares rights — drop it from the list", key)
 		}
 	}
@@ -229,9 +245,8 @@ func TestAnObjectScopedPageNamesItsSecurable(t *testing.T) {
 			// user, a role, a login, a server role, an endpoint — so a page
 			// that carries one of these rights on plain withRequires asks the
 			// question about "" and withholds nothing, silently. This is the
-			// failure TestServerScopedPagesAreGatedOnTheSecurableTheyEdit and
-			// TestMembershipPagesAreGatedOnThePrincipalTheyEdit pin for the
-			// pages that exist today; this catches the next one to arrive.
+			// failure TestServerScopedPagesAreGatedOnTheSecurableTheyEdit pins for
+			// the pages that exist today; this catches the next one to arrive.
 			if (r.DeniedOnPrincipal != "" || r.DeniedOnServer != "" || r.DeniedOnAG != "") && p.requiresObject == "" {
 				t.Errorf("%s requires %q with a DENY arm but names no securable — use withRequiresOn", key, r.Name)
 				break
@@ -257,6 +272,8 @@ var propPageConstructors = []string{
 	"databaseAuditSpecificationPropPages", "databaseTriggerPropPages",
 	"databaseScopedCredentialPropPages",
 	"schedulePropPages", "schemaPropPages", "securityPolicyPropPages",
+	"policyManagementPropPages", "policyCategoryPropPages",
+	"ssisCatalogPropPages", "ssisFolderPropPages", "ssisProjectPropPages", "ssisEnvironmentPropPages",
 	"serverPropPages", "serverRolePropPages", "statisticPropPages",
 	"tablePropPages", "userPropPages",
 	"userDefinedDataTypePropPages", "userDefinedTableTypePropPages",
@@ -273,6 +290,7 @@ var propPageConstructors = []string{
 	"eventSessionPropPages",
 	"publicationPropPages", "localSubscriptionPropPages",
 	"fullTextCatalogPropPages", "fullTextStoplistPropPages", "searchPropertyListPropPages", "fullTextIndexPropPages",
+	"policyConditionPropPages", "policyPropPages", "policyFacetPropPages",
 }
 
 func TestEveryPropPagesConstructorIsListed(t *testing.T) {

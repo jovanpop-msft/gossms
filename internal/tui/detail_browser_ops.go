@@ -30,16 +30,20 @@ import (
 // Nil also when the objects were installed for another node than the current one:
 // detailMenuItems pairs them with currentNode's connection.
 func (db *DetailBrowser) selectedRowObjects() []nodeData {
+	if db.objectPane != nil {
+		return nil
+	}
 	if len(db.rowObjs) == 0 || db.rowObjsNode != db.currentNode {
 		return nil
 	}
 	rows := db.grid.SelectedRows()
 	objs := make([]nodeData, 0, len(rows))
 	for _, r := range rows {
-		if r < 0 || r >= len(db.rowObjs) {
+		obj, ok := db.rowObject(r)
+		if !ok {
 			return nil
 		}
-		objs = append(objs, db.rowObjs[r])
+		objs = append(objs, obj)
 	}
 	if len(objs) == 0 {
 		return nil
@@ -51,8 +55,11 @@ func (db *DetailBrowser) selectedRowObjects() []nodeData {
 // (DataGrid.OnMenuItems), rebuilt every time the menu opens so it describes the
 // selection in force rather than the one current when the view loaded.
 func (a *App) detailMenuItems(db *DetailBrowser) []controls.MenuItem {
+	if db.extRoot != "" {
+		return a.extQueryItems(db)
+	}
 	objs := db.selectedRowObjects()
-	if len(objs) == 0 || db.currentNode == nil {
+	if len(objs) == 0 || !db.sourceLive() {
 		return nil
 	}
 	sc := resolveConn(db.currentNode)
@@ -88,11 +95,36 @@ func (a *App) detailMenuItems(db *DetailBrowser) []controls.MenuItem {
 	// listing that has to be read again — the same reason the tree refreshes a
 	// deleted node's parent.
 	node := db.currentNode
-	item := controls.MenuItem{
-		Label:  deleteItemLabel(objs),
-		Action: func() { a.confirmDeleteObjects(sc, objs, func() { a.reloadDetailSource(sc, node) }) },
+	revision := db.rowRevision
+	valid := func() bool {
+		return db.currentNode == node && db.rowRevision == revision &&
+			db.rowObjsNode == node && db.sourceLive()
 	}
-	return []controls.MenuItem{gateDeleteSelection(item, sc, objs)}
+	item := controls.MenuItem{
+		Label: deleteItemLabel(objs),
+		Action: func() {
+			a.confirmDeleteObjectsWhen(sc, objs, func() { a.reloadDetailSource(sc, node) }, valid)
+		},
+	}
+	item = gateDeleteSelection(item, sc, objs)
+	permitted := item.Enabled
+	item.Enabled = func() bool { return valid() && permitted() }
+	return []controls.MenuItem{item}
+}
+
+// sourceLive reports whether the node on screen, and every ancestor, is still in
+// the tree and its connection open: row actions are offered only then.
+func (db *DetailBrowser) sourceLive() bool {
+	if db.currentNode == nil {
+		return false
+	}
+	for node := db.currentNode; node != nil; node = node.Parent {
+		if node.Retired() {
+			return false
+		}
+	}
+	sc := resolveConn(db.currentNode)
+	return sc != nil && sc.IsOpen()
 }
 
 func (a *App) reloadDetailSource(sc *dbconn.ServerConn, node *explorerNode) {
@@ -148,8 +180,8 @@ func pluralNoun(noun string) string {
 
 // gateDeleteSelection withholds Delete unless every selected object may be
 // deleted: the rights objectOpsMenuItems gates the tree's Delete on, asked per
-// object, plus the system-object rule the tree applies through
-// nodeData.IsSystem.
+// object, plus the two rules the tree applies through nodeData.IsSystem and
+// nodeData.IndexOwned.
 //
 // Per object rather than once for the folder: gate.AlterOnSchema and
 // gate.AlterOnObject answer about a named securable, so a selection spanning two
@@ -160,10 +192,10 @@ func pluralNoun(noun string) string {
 func gateDeleteSelection(item controls.MenuItem, sc *dbconn.ServerConn, objs []nodeData) controls.MenuItem {
 	firstDenied := func() (nodeData, bool) {
 		for _, n := range objs {
-			if n.IsSystem {
+			if n.IsSystem || n.IndexOwned || ssisLoginRefuses(n) {
 				return n, true
 			}
-			if !gate.AllowsAllOn(sc, n.DBName, objectDataSchema(n), objectDataObject(n), objectDataRightGroups(n)...) {
+			if !gate.AllowsAllOn(sc, n.DBName, objectDataSchema(n), objectDataObject(n), objectDropRightGroups(n)...) {
 				return n, true
 			}
 		}
@@ -173,8 +205,12 @@ func gateDeleteSelection(item controls.MenuItem, sc *dbconn.ServerConn, objs []n
 	if n, denied := firstDenied(); denied {
 		if n.IsSystem {
 			item.Note = objectDataName(n) + " is a system object"
+		} else if n.IndexOwned {
+			item.Note = objectDataName(n) + " " + indexOwnedNote
+		} else if ssisLoginRefuses(n) {
+			item.Note = ssisLoginNote
 		} else {
-			r, _ := gate.Missing(sc, n.DBName, objectDataSchema(n), objectDataObject(n), objectDataRightGroups(n)...)
+			r, _ := gate.Missing(sc, n.DBName, objectDataSchema(n), objectDataObject(n), objectDropRightGroups(n)...)
 			item.Note = objectDataName(n) + " needs " + gate.NoteName(r)
 		}
 	}
@@ -199,6 +235,10 @@ func objectDataSchema(n nodeData) string {
 
 func objectDataObject(n nodeData) string {
 	switch n.Type {
+	// A trigger is a sys.objects row, but its rights are its table's or view's: no
+	// permission can be granted on the trigger itself.
+	case NodeColumn, NodeIndex, NodeStatistic, NodeKey, NodeForeignKey, NodeCheck, NodeTrigger:
+		return n.TableName
 	case NodeSchema:
 		return ""
 	case NodePlanGuide:

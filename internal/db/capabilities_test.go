@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -128,6 +129,9 @@ func (c *capTestConn) QueryContext(ctx context.Context, q string, args []driver.
 	case strings.Contains(q, "dm_os_sys_info"):
 		return &capTestRows{cols: 2, rows: [][]driver.Value{{int64(1), int64(1)}}}, nil
 	}
+	if strings.TrimSpace(q) == "SELECT SERVERPROPERTY('ServerName')" { // Server.CurrentName
+		return &capTestRows{cols: 1, rows: [][]driver.Value{{cmp.Or(currentTestName, "FAKE")}}}, nil
+	}
 	// gosmo.NewServer's SERVERPROPERTY read; only the version and login are
 	// used. s is nil for a connection built outside a capability test.
 	var login string
@@ -157,6 +161,10 @@ func (r *capTestRows) Next(dest []driver.Value) error {
 	r.i++
 	return nil
 }
+
+// currentTestName is what the fake answers Server.CurrentName, when set: a
+// listener that has moved since the connect.
+var currentTestName string
 
 func init() { sql.Register("captestdb", capTestDriver{}) }
 
@@ -282,6 +290,41 @@ func TestProbeInFlightAcrossAClearIsNotCached(t *testing.T) {
 	}
 }
 
+// Forgetting one database drops only its answer: its in-flight probe must not
+// cache, another database's must.
+func TestForgetDatabaseCapabilitiesIsPerDatabase(t *testing.T) {
+	for _, c := range []struct {
+		forget     string
+		wantProbes int
+	}{{"HealthClinic", 2}, {"Other", 1}} {
+		t.Run(c.forget, func(t *testing.T) {
+			script := &capTestScript{access: 1, started: make(chan struct{}), release: make(chan struct{})}
+			sc := capTestConnection(t, script)
+			ctx := context.Background()
+
+			done := make(chan struct{})
+			go func() {
+				sc.DatabaseCapabilities(ctx, "HealthClinic")
+				close(done)
+			}()
+			<-script.started
+			sc.ForgetDatabaseCapabilities(c.forget)
+			close(script.release)
+			<-done
+
+			script.mu.Lock()
+			script.started = nil
+			script.mu.Unlock()
+			sc.DatabaseCapabilities(ctx, "HealthClinic")
+			script.mu.Lock()
+			defer script.mu.Unlock()
+			if script.dbProbes != c.wantProbes {
+				t.Errorf("HAS_DBACCESS read %d times, want %d", script.dbProbes, c.wantProbes)
+			}
+		})
+	}
+}
+
 // A failed server re-probe keeps the previous answer instead of failing every
 // gate open.
 func TestFailedReprobeKeepsPreviousServerCapabilities(t *testing.T) {
@@ -298,7 +341,7 @@ func TestFailedReprobeKeepsPreviousServerCapabilities(t *testing.T) {
 	}
 }
 
-// Connect probes under the dial's ctx (K11): cancelling it during the
+// Connect probes under the dial's ctx: cancelling it during the
 // probe must return at once, not wait out capabilityProbeTimeout, and keep the
 // earlier answer.
 func TestProbeCapabilitiesStopsAtTheCallersCancel(t *testing.T) {
@@ -382,7 +425,7 @@ func waitForWaiters(t *testing.T, sc *ServerConn, name string, n int) {
 	}
 }
 
-// R14: callers after the first must wait for its probe, not duplicate the round
+// Callers after the first must wait for its probe, not duplicate the round
 // trips.
 func TestConcurrentDatabaseProbesShareOneRoundTrip(t *testing.T) {
 	script := &capTestScript{access: 1}
@@ -534,7 +577,7 @@ func TestHasDatabaseCapabilities(t *testing.T) {
 	}
 }
 
-// T57: only Object Explorer's connection reads the server-scope capability
+// Only Object Explorer's connection reads the server-scope capability
 // set; the other roles never consult it.
 func TestOnlyExplorerConnectionsProbeServerCapabilities(t *testing.T) {
 	for _, role := range []Role{RoleExplorer, RoleQuery, RoleActivityMonitor, RoleXEventProfiler, RoleCLI} {

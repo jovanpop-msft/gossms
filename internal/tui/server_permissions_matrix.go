@@ -4,9 +4,9 @@ import (
 	"context"
 	"slices"
 
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
-	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/propsheet"
 )
@@ -63,14 +63,12 @@ func databasePermPrincipals(users []*gosmo.User, roles []*gosmo.DatabaseRole, ap
 // objectPermEntries normalizes the schema- and object-scope entries, whose
 // Permission is an ObjectPermission.
 func objectPermEntries(perms []*gosmo.PermissionEntry) []permEntry {
-	entries := make([]permEntry, len(perms))
-	for i, p := range perms {
-		entries[i] = permEntry{
+	return slicex.Map(perms, func(p *gosmo.PermissionEntry) permEntry {
+		return permEntry{
 			Principal: p.Principal, PrincipalType: p.PrincipalType,
 			Grantor: p.Grantor, Permission: string(p.Permission), State: p.State,
 		}
-	}
-	return entries
+	})
 }
 
 // pageObjectPermissions is the Permissions page of a schema-scoped securable
@@ -93,10 +91,20 @@ func pageObjectPermissions(sc *db.ServerConn, dbName string, class gosmo.Securab
 			if err != nil {
 				return nil, nil, err
 			}
-			f, apply := buildPermissionsMatrix(principals.grantees(), class.PermissionNames(),
-				objectPermEntries(perms),
-				securablePermApply(d, gosmo.Securable{Class: class, Schema: schema, Name: name}))
-			return f, apply, nil
+			var columns []*gosmo.ColumnPermissionEntry
+			if class.HasColumns() {
+				if columns, err = d.ColumnPermissions(ctx, schema, name); err != nil {
+					return nil, nil, err
+				}
+			}
+			f, changes := permissionsMatrix(principals.grantees(), class.PermissionNames(), objectPermEntries(perms))
+			f.SetApplyConfirm(func() string { return principalColumnsTaken(changes(), columns) })
+			write := securablePermApply(d, gosmo.Securable{Class: class, Schema: schema, Name: name})
+			return f, applyPermEdits(changes,
+				func(ctx context.Context, verb gosmo.PermissionVerb, opts gosmo.PermissionOptions, permission, principal string) error {
+					opts = db.CascadeOverColumns(verb, opts, permission, columnsHeldBy(columns, principal))
+					return write(ctx, verb, opts, permission, principal)
+				}), nil
 		},
 	}
 }
@@ -108,19 +116,77 @@ const (
 	permCatalogHeight    = 12
 )
 
-// buildPermissionsMatrix builds the Permissions page's two-pane editor: a
-// principal list (top grid) and, for the selected principal, the full catalog
-// of grantable permissions at this scope (bottom grid), not just those with an
-// existing GRANT/DENY entry, so a principal with no ACL rows still shows every
-// permission it could be granted. Tab switches focus between the grids; the
-// bottom grid's State column cycles Grant -> Grant With Grant -> Deny -> (none)
-// on activation. A filter box above each grid narrows it live. Wired to applyFn
-// for whichever scope (server-, database-, schema- or object-level
+// columnsHeldBy is principal's entries among columns.
+func columnsHeldBy(columns []*gosmo.ColumnPermissionEntry, principal string) []*gosmo.ColumnPermissionEntry {
+	var held []*gosmo.ColumnPermissionEntry
+	for _, c := range columns {
+		if c.Principal == principal {
+			held = append(held, c)
+		}
+	}
+	return held
+}
+
+// principalColumnsTaken is the object Permissions page's Apply question: the
+// column entries changes take with them. The page does not list those, so
+// without it they went without a word.
+func principalColumnsTaken(changes []*permEdit, columns []*gosmo.ColumnPermissionEntry) string {
+	var taken []string
+	for _, e := range changes {
+		held := columnsHeldBy(columns, e.entry.Principal)
+		verb, opts := permTransition(e.orig, e.current)
+		opts = db.CascadeOverColumns(verb, opts, e.entry.Permission, held)
+		if lost := db.ColumnEntriesTaken(verb, opts, e.entry.Permission, held); len(lost) > 0 {
+			taken = append(taken, e.entry.Principal+": "+db.ColumnEntriesText(lost, opts, columnsTakenLimit))
+		}
+	}
+	return columnsTakenWarning(taken)
+}
+
+// buildPermissionsMatrix is permissionsMatrix and the page's apply, wired to
+// applyFn for whichever scope (server-, database-, schema- or object-level
 // GRANT/DENY/REVOKE) the caller needs.
 func buildPermissionsMatrix(
 	principals []permPrincipal, catalog []string, entries []permEntry,
 	applyFn permApplyFn,
 ) (*propsheet.Form, propApply) {
+	f, changes := permissionsMatrix(principals, catalog, entries)
+	return f, applyPermEdits(changes, applyFn)
+}
+
+// applyPermEdits is a matrix page's apply: applyFn for each of changes,
+// stopping at the first failure.
+func applyPermEdits(changes func() []*permEdit, applyFn permApplyFn) propApply {
+	return func(ctx context.Context) error {
+		for _, e := range changes() {
+			if err := applyPermChange(ctx, applyFn, e.orig, e.current, e.entry.Permission, e.entry.Principal); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// permissionsMatrix builds the Permissions page's two-pane editor: a
+// principal list (top grid) and, for the selected principal, the full catalog
+// of grantable permissions at this scope (bottom grid), not just those with an
+// existing GRANT/DENY entry, so a principal with no ACL rows still shows every
+// permission it could be granted. Tab switches focus between the grids; the
+// bottom grid's State column cycles Grant -> Grant With Grant -> Deny -> (none)
+// on activation. A filter box above each grid narrows it live. changes is the
+// edits that differ from the server, in principal-list order.
+func permissionsMatrix(
+	principals []permPrincipal, catalog []string, entries []permEntry,
+) (f *propsheet.Form, changes func() []*permEdit) {
+	return permissionsMatrixOf(principals, catalog, entries, nextPermState, permStateCycleNote)
+}
+
+// permissionsMatrixOf is permissionsMatrix over a scope with another cycle of
+// states, which cycleNote spells out.
+func permissionsMatrixOf(
+	principals []permPrincipal, catalog []string, entries []permEntry,
+	next func(gosmo.PermissionState) gosmo.PermissionState, cycleNote string,
+) (f *propsheet.Form, changes func() []*permEdit) {
 	type entryKey struct{ principal, permission string }
 	existing := make(map[entryKey]permEntry, len(entries))
 	for _, e := range entries {
@@ -148,95 +214,36 @@ func buildPermissionsMatrix(
 		return edits
 	}
 
-	// principalView is the filtered view of principals; the grid's row indices
-	// address it, never principals directly. Filtering by name is what makes
-	// these pages usable against a server with hundreds of logins.
-	principalView := propsheet.NewFilterIndex(func(p permPrincipal, term string) bool {
-		return core.MatchesAny(term, p.Name, string(p.Type))
-	})
-	principalView.SetItems(principals)
-	principalGrid := controls.NewDataGrid()
-	principalRowsFor := func() [][]string {
-		return principalView.Rows(func(p permPrincipal) []string { return []string{p.Name, string(p.Type)} })
-	}
-	principalGrid.SetData([]string{"Name", "Type"}, principalRowsFor())
-
-	permGrid := controls.NewDataGrid()
-	permGrid.SetCellCursor(true)
-
-	// permView narrows the bottom grid the same way, mapping its row indices
-	// back onto the selected principal's full edit slice — which is indexed by
-	// the whole catalog, filter or no filter.
-	permView := propsheet.NewFilterIndex(func(e *permEdit, term string) bool {
-		return core.MatchesAny(term, e.entry.Permission)
-	})
-	permRowsFor := func() [][]string {
-		return permView.Rows(func(e *permEdit) []string {
+	permissions := propsheet.NewFilterGrid(propsheet.FilterGridSpec[*permEdit]{
+		Headers: permissionStateColumns, Height: permCatalogHeight,
+		FilterLabel: "Filter permissions", FilterWidth: 28,
+		Match: func(e *permEdit, term string) bool { return core.MatchesAny(term, e.entry.Permission) },
+		Cells: func(e *permEdit) []string {
 			return []string{e.entry.Permission, displayPermState(e.current)}
-		})
-	}
+		},
+	})
+	permissions.BindCellToggle(1, func(e *permEdit) { e.current = next(e.current) })
 
 	permSection := propsheet.Section("Explicit permissions")
-	selected := -1
-	// selectedEdits is the edit slice the bottom grid is showing, held directly
-	// rather than re-derived from an index into principalView: a filter change
-	// rebuilds the view underneath it, and an index would then address a different
-	// principal than the one on screen.
-	var selectedEdits []*permEdit
-	// clearSelection empties the bottom grid. A filter matching nothing must reach
-	// this: leaving the previous principal showing means cycling a State there
-	// edits, and Apply writes, permissions for a principal the page no longer lists.
-	clearSelection := func() {
-		selected = -1
-		selectedEdits = nil
-		permView.SetItems(nil)
-		resetGrid(permGrid, permissionStateColumns, nil, 0)
-		permSection.SetTitle("Explicit permissions")
-	}
-	loadPrincipal := func(row int) {
-		p, ok := principalView.At(row)
-		if !ok {
-			clearSelection()
-			return
-		}
-		if row == selected {
-			return
-		}
-		selected = row
-		selectedEdits = editsFor(p)
-		permView.SetItems(selectedEdits)
-		resetGrid(permGrid, permissionStateColumns, permRowsFor(), 0)
-		permSection.SetTitle("Explicit permissions for " + p.Name)
-	}
-	principalGrid.OnSelectRow = loadPrincipal
-	loadPrincipal(0)
-
-	propsheet.BindCellToggle(permGrid, permissionStateColumns, 1, permView.Len,
-		func(row int) {
-			if e, ok := permView.At(row); ok {
-				e.current = nextPermState(e.current)
-			}
+	principalList := propsheet.NewFilterGrid(propsheet.FilterGridSpec[permPrincipal]{
+		Headers: []string{"Name", "Type"}, Height: permPrincipalsHeight,
+		FilterLabel: "Filter principals", FilterWidth: 28,
+		Match: func(p permPrincipal, term string) bool {
+			return core.MatchesAny(term, p.Name, string(p.Type))
 		},
-		permRowsFor)
-
-	principalFilterRow := principalView.FilterRow("Filter principals", 28, func() {
-		redrawGrid(principalGrid, []string{"Name", "Type"}, principalRowsFor())
-		// The row that was selected is probably not at the same index (or present at
-		// all) in the new list, so re-select from the top rather than leave the bottom
-		// grid describing a principal that scrolled out from under the cursor.
-		selected = -1
-		principalGrid.SetSelectedRow(0)
-		loadPrincipal(0)
+		Cells: func(p permPrincipal) []string { return []string{p.Name, string(p.Type)} },
+		Show: func(p permPrincipal, present bool) {
+			if !present {
+				permissions.SetItems(nil)
+				permSection.SetTitle("Explicit permissions")
+				return
+			}
+			permissions.SetItems(editsFor(p))
+			permSection.SetTitle("Explicit permissions for " + p.Name)
+		},
 	})
-
-	permFilterRow := permView.FilterRow("Filter permissions", 28, func() {
-		if selectedEdits != nil {
-			resetGrid(permGrid, permissionStateColumns, permRowsFor(), 0)
-		}
-	})
-
-	principalsRow := propsheet.NewGridRow(principalGrid, permPrincipalsHeight)
-	permsRow := propsheet.NewGridRow(permGrid, permCatalogHeight)
+	principalList.SetItems(principals)
+	permsRow := permissions.Row
 	permsRow.DirtyFn = func() bool {
 		for _, edits := range editsByPrincipal {
 			for _, e := range edits {
@@ -253,37 +260,36 @@ func buildPermissionsMatrix(
 				e.current = e.orig
 			}
 		}
-		if selectedEdits != nil {
-			redrawGrid(permGrid, permissionStateColumns, permRowsFor())
-		}
+		permissions.Refresh()
 	}
 
-	f := propsheet.NewForm(
+	f = propsheet.NewForm(
 		propsheet.Section("Principals"),
-		principalFilterRow,
-		principalsRow,
+		principalList.Filter,
+		principalList.Row,
 		permSection,
-		permFilterRow,
+		permissions.Filter,
 		permsRow,
-		propsheet.Note(permStateCycleNote+" Tab switches between the principal list and its permissions. The filter boxes narrow each grid as you type; a hidden row keeps whatever edit it already had."),
+		propsheet.Note(cycleNote+" Tab switches between the principal list and its permissions. The filter boxes narrow each grid as you type; a hidden row keeps whatever edit it already had."),
 	)
 
-	apply := func(ctx context.Context) error {
+	changes = func() []*permEdit {
 		// Walked over principals, not editsByPrincipal: ranging a map picks a different
 		// order every run, so which statements landed before a mid-apply failure isn't
 		// reproducible and Script Changes would reorder its output between presses.
 		// editsFor is only called with a principal from this slice, so nothing is
 		// missed.
+		var out []*permEdit
 		for _, p := range principals {
 			for _, e := range editsByPrincipal[p.Name] {
-				if err := applyPermChange(ctx, applyFn, e.orig, e.current, e.entry.Permission, e.entry.Principal); err != nil {
-					return err
+				if e.current != e.orig {
+					out = append(out, e)
 				}
 			}
 		}
-		return nil
+		return out
 	}
-	return f, apply
+	return f, changes
 }
 
 // withEntryPrincipals returns principals plus, in first-seen order, every
@@ -337,47 +343,30 @@ func pagePrincipalServerPermissions(sc *db.ServerConn, principalName string) pro
 				edits[i] = &permEdit{entry: entry, orig: state, current: state}
 			}
 
-			// view maps the grid's row indices onto edits, which stays
-			// indexed by the full catalog however the filter is set.
-			view := propsheet.NewFilterIndex(func(e *permEdit, term string) bool {
-				return core.MatchesAny(term, e.entry.Permission)
-			})
-			view.SetItems(edits)
-			rowsFor := func() [][]string {
-				return view.Rows(func(e *permEdit) []string {
+			permissions := propsheet.NewFilterGrid(propsheet.FilterGridSpec[*permEdit]{
+				Headers: permissionStateColumns, Height: 12,
+				FilterLabel: "Filter permissions", FilterWidth: 28,
+				Match: func(e *permEdit, term string) bool { return core.MatchesAny(term, e.entry.Permission) },
+				Cells: func(e *permEdit) []string {
 					return []string{e.entry.Permission, displayPermState(e.current)}
-				})
-			}
-			grid := propsheet.NewCellToggleGrid(permissionStateColumns, 1, view.Len,
-				func(row int) {
-					if e, ok := view.At(row); ok {
-						e.current = nextPermState(e.current)
-					}
-				}, rowsFor)
-
-			filterRow := view.FilterRow("Filter permissions", 28, func() {
-				resetGrid(grid, permissionStateColumns, rowsFor(), 0)
+				},
 			})
-
-			gridRow := propsheet.NewGridRow(grid, 12)
+			permissions.BindCellToggle(1, func(e *permEdit) { e.current = nextPermState(e.current) })
+			permissions.SetItems(edits)
+			gridRow := permissions.Row
 			gridRow.DirtyFn = func() bool {
-				for _, e := range edits {
-					if e.current != e.orig {
-						return true
-					}
-				}
-				return false
+				return slices.ContainsFunc(edits, func(e *permEdit) bool { return e.current != e.orig })
 			}
 			gridRow.RevertFn = func() {
 				for _, e := range edits {
 					e.current = e.orig
 				}
-				redrawGrid(grid, permissionStateColumns, rowsFor())
+				permissions.Refresh()
 			}
 
 			f := propsheet.NewForm(
 				propsheet.Section("Explicit server-level permissions"),
-				filterRow,
+				permissions.Filter,
 				gridRow,
 				propsheet.Note(permStateCycleNote+" The filter box narrows the list as you type. Database and endpoint securables aren't modeled here yet."),
 			)

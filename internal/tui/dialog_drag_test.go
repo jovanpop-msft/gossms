@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"github.com/radix29/tuikit/dialogs"
 	"io"
 	"log"
 	"testing"
@@ -9,6 +8,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/tuikittest"
 	"github.com/radix29/tuikit/widgets"
 )
@@ -63,20 +63,20 @@ func TestConnectDialogDragOutOfAFieldKeepsExtending(t *testing.T) {
 	// Two rows below the server field: over the Authentication dropdown and
 	// the User Name field, either of which would otherwise take the focus out
 	// from under the drag.
-	server := dialogs.IndexOfFocusable(d.focusable, d.fServer)
+	d.Draw(a.screen)
 	ix, y := d.fServer.InputX(), d.fServer.Bounds().Y
 	if got := dragOutOf(t, d, d.fServer, ix+6, y+2); got != "abcde" {
 		t.Errorf("SelectedText() = %q, want %q — the drag stopped at the box edge", got, "abcde")
 	}
-	if d.focusIdx != server {
-		t.Errorf("focusIdx = %d, want %d — a widget below stole a gesture fServer owned", d.focusIdx, server)
+	if d.focusedWidget() != d.fServer {
+		t.Errorf("focus = %T — a widget below stole a gesture fServer owned", d.focusedWidget())
 	}
 
 	// The release ends it wherever it lands, including outside the dialog,
 	// where ConsumeOutsideClick would otherwise swallow it and strand the
 	// latch into the next press.
 	d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, tcell.ModNone))
-	if d.drag.Field() != nil {
+	if d.tabs.MouseCaptured() {
 		t.Fatal("a release outside the dialog left the gesture latched")
 	}
 	if d.fServer.HandleMouse(tcell.NewEventMouse(ix+6, y+2, tcell.Button1, tcell.ModNone)) {
@@ -92,23 +92,25 @@ func TestConnectDialogShowClearsTheDragLatch(t *testing.T) {
 	d := withScreen(NewConnectDialog(a), a.screen)
 	d.Show()
 	d.layoutFields()
+	d.Draw(a.screen)
 	// Arm the latch the way a user does — a press inside the field — rather
 	// than by assignment, so the test also pins that a press arms one at all.
 	ix, y := d.fServer.InputX(), d.fServer.Bounds().Y
 	d.HandleMouse(tcell.NewEventMouse(ix+1, y, tcell.Button1, tcell.ModNone))
-	if d.drag.Field() == nil {
+	if !d.tabs.MouseCaptured() {
 		t.Fatal("the press did not arm a latch — test premise is wrong")
 	}
 
 	d.Show()
-	if d.drag.Field() != nil {
+	if d.tabs.MouseCaptured() {
 		t.Error("Show left a drag latch armed from the previous showing")
 	}
 }
 
 func TestBackupDialogDragOutOfDestKeepsExtending(t *testing.T) {
 	a := newTestApp()
-	a.setScreen(tuikittest.NewScreen(100, 40))
+	s := tuikittest.NewScreen(100, 40)
+	a.setScreen(s)
 	d := withScreen(NewBackupDialog(a), a.screen)
 	// show builds the widgets, and also kicks off the async database-list
 	// fetch. Against a bare ServerConn that goroutine panics on the nil
@@ -120,21 +122,21 @@ func TestBackupDialogDragOutOfDestKeepsExtending(t *testing.T) {
 	quietLog(t)
 	a.setScreen(nil)
 	d.show(&db.ServerConn{}, "testdb")
-	// Mirrors backup_dialog_draw.go's fDest.SetBounds, which only runs under
-	// Draw. Placed inside the dialog but clear of the button row.
-	inner := d.InnerRect()
-	d.fDest.SetBounds(inner.X+1, inner.Y+2)
 	d.fDest.SetValue("abcdefgh")
+	d.Draw(s)
 
 	ix, y := d.fDest.InputX(), d.fDest.Bounds().Y
 	if got := dragOutOf(t, d, d.fDest, ix+6, y+2); got != "abcde" {
 		t.Errorf("SelectedText() = %q, want %q — the drag stopped at the box edge", got, "abcde")
 	}
 
-	d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, tcell.ModNone))
-	if d.drag.Field() != nil {
-		t.Fatal("a release outside the dialog left the gesture latched")
+	d.SetSize(d.Rect().W-10, d.Rect().H)
+	d.Draw(s)
+	d.HandleMouse(tcell.NewEventMouse(d.fDest.InputX()+7, d.fDest.Bounds().Y, tcell.Button1, 0))
+	if got := d.fDest.SelectedText(); got != "abcde" {
+		t.Errorf("resize replayed the old destination drag: %q", got)
 	}
+	d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, tcell.ModNone))
 	if d.fDest.HandleMouse(tcell.NewEventMouse(ix+6, y+2, tcell.Button1, tcell.ModNone)) {
 		t.Error("the field is still latched — its next off-rect press was accepted")
 	}
@@ -142,20 +144,25 @@ func TestBackupDialogDragOutOfDestKeepsExtending(t *testing.T) {
 
 func TestRestoreDialogDragOutOfTargetKeepsExtending(t *testing.T) {
 	a := newTestApp()
-	a.setScreen(tuikittest.NewScreen(100, 40))
+	s := tuikittest.NewScreen(100, 40)
+	a.setScreen(s)
 	d := withScreen(NewRestoreDialog(a), a.screen)
 	a.setScreen(nil) // see the backup test above
 	d.show(&db.ServerConn{}, "testdb")
-	// Mirrors restore_dialog_draw.go's fTarget.SetBounds (Draw-only).
-	inner := d.InnerRect()
-	d.fTarget.SetBounds(inner.X+1, inner.Y+2)
 	d.fTarget.SetValue("abcdefgh")
+	d.Draw(s)
 
 	ix, y := d.fTarget.InputX(), d.fTarget.Bounds().Y
 	if got := dragOutOf(t, d, d.fTarget, ix+6, y+2); got != "abcde" {
 		t.Errorf("SelectedText() = %q, want %q — the drag stopped at the box edge", got, "abcde")
 	}
 
+	d.SetSize(d.Rect().W-10, d.Rect().H)
+	d.Draw(s)
+	d.HandleMouse(tcell.NewEventMouse(d.fTarget.InputX()+7, d.fTarget.Bounds().Y, tcell.Button1, 0))
+	if got := d.fTarget.SelectedText(); got != "abcde" {
+		t.Errorf("resize replayed the old target drag: %q", got)
+	}
 	// The release path this dialog gets wrong most easily: it runs ahead of
 	// both ConsumeOutsideClick and the mode switch, either of which returns
 	// early and would strand the latch.
@@ -168,60 +175,91 @@ func TestRestoreDialogDragOutOfTargetKeepsExtending(t *testing.T) {
 	}
 }
 
-// OptionsDialog routes to fMaxCellLen unconditionally, so its drag already
-// worked — but its ButtonNone latch-reset list omitted the field, so a
-// release outside the dialog (eaten by ConsumeOutsideClick) left it armed
-// and the field swallowed the next press.
-// newOptionsForDrag builds an Options dialog with fMaxCellLen laid out where
-// Draw puts it — inner.Y+6, five rows above the button row — so a drag from
-// the field down onto the buttons is the gesture the user can actually make.
-func newOptionsForDrag(t *testing.T) *OptionsDialog {
-	t.Helper()
-	a := newTestApp()
-	a.setScreen(tuikittest.NewScreen(100, 40))
-	d := withScreen(NewOptionsDialog(a), a.screen)
-	d.Show()
-	inner := d.InnerRect()
-	d.fMaxCellLen.SetBounds(inner.X+1, inner.Y+6)
-	d.fMaxCellLen.SetValue("2000")
-	return d
+func TestRestoreFilesDragRetiresOnReturnToForm(t *testing.T) {
+	for _, outside := range []bool{false, true} {
+		name := "release-on-form"
+		if outside {
+			name = "release-outside"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := tuikittest.NewScreen(100, 40)
+			d := withScreen(NewRestoreDialog(newTestApp()), s)
+			d.show(nil, "AppDB")
+			d.enterFilesMode()
+			d.relocationChoice.Select(gosmo.RelocateToFolders)
+			d.syncRelocState()
+			d.fDataDir.SetValue("abcdefgh")
+			d.Draw(s)
+			x, y := d.fDataDir.InputX(), d.fDataDir.Bounds().Y
+			d.HandleMouse(tcell.NewEventMouse(x+1, y, tcell.Button1, 0))
+			d.HandleMouse(tcell.NewEventMouse(x+4, y, tcell.Button1, 0))
+			if d.drag.Field() != d.fDataDir || d.fDataDir.SelectedText() != "abc" {
+				t.Fatal("the actual Files field did not capture a selection drag")
+			}
+			d.HandleKey(key(tcell.KeyEscape))
+			d.Draw(s)
+			if d.mode != restoreModeForm {
+				t.Fatal("Escape did not return from Files to the native form")
+			}
+			check := d.cbReplace
+			cx, cy := check.Bounds().X, check.Bounds().Y
+			before := check.Checked()
+			d.HandleMouse(tcell.NewEventMouse(cx, cy, tcell.Button1, 0))
+			if check.Checked() != before {
+				t.Fatal("the retired Files drag toggled a native form checkbox")
+			}
+			d.enterFilesMode()
+			d.Draw(s)
+			d.HandleMouse(tcell.NewEventMouse(d.fDataDir.InputX()+7, d.fDataDir.Bounds().Y, tcell.Button1, 0))
+			if d.fDataDir.SelectedText() != "abc" {
+				t.Fatal("returning to Files revived its retired selection drag")
+			}
+			d.HandleKey(key(tcell.KeyEscape))
+			d.Draw(s)
+			rx, ry := cx, cy
+			if outside {
+				rx, ry = 0, 0
+			}
+			d.HandleMouse(tcell.NewEventMouse(rx, ry, tcell.ButtonNone, 0))
+			if d.drag.Field() != nil {
+				t.Fatal("release in form mode stranded the original Files capture")
+			}
+			d.HandleMouse(tcell.NewEventMouse(cx, cy, tcell.Button1, 0))
+			d.HandleMouse(tcell.NewEventMouse(cx, cy, tcell.ButtonNone, 0))
+			if check.Checked() == before {
+				t.Fatal("the first fresh form click after Files retirement was lost")
+			}
+			d.enterFilesMode()
+			d.Draw(s)
+			x, y = d.fDataDir.InputX(), d.fDataDir.Bounds().Y
+			d.HandleMouse(tcell.NewEventMouse(x+1, y, tcell.Button1, 0))
+			d.HandleMouse(tcell.NewEventMouse(x+6, y, tcell.Button1, 0))
+			if d.drag.Field() != d.fDataDir || d.fDataDir.SelectedText() != "abcde" {
+				t.Fatal("the first fresh Files drag after reentry was lost")
+			}
+			d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, 0))
+		})
+	}
 }
 
-// The Options dialog is the one dialog with a text field that never adopted
-// dialogs.FieldGesture. Routing its press by an explicit HitTest rather than by
-// InputField's own bounds check is what fixes the two failures below, and this
-// is what that must not cost: the gesture still belongs to the field once the
-// pointer leaves it.
-func TestOptionsDialogDragOutOfTheFieldKeepsExtending(t *testing.T) {
-	d := newOptionsForDrag(t)
-	ix, y := d.fMaxCellLen.InputX(), d.fMaxCellLen.Bounds().Y
-	// Past the right edge of the five-wide box and two rows down, over the
-	// IntelliSense checkbox, which would otherwise take the gesture out from
-	// under the drag.
-	if got := dragOutOf(t, d, d.fMaxCellLen, ix+8, y+2); got != "2000" {
-		t.Errorf("SelectedText() = %q, want %q — the drag stopped at the box edge", got, "2000")
-	}
-	if d.ring.Focused() != d.fMaxCellLen {
-		t.Errorf("focus = %d, want fMaxCellLen — a widget below stole a gesture the field owned", d.ring.FocusIdx)
-	}
-}
-
-// The half that cost more than a frozen selection: a drag that reached the
-// button row fired the button under it. ButtonClicked keeps its own latch, but
-// the press that started this gesture landed in the field and never set it, so
-// the first Button1 event over a button read as a fresh click.
+// A text-selection drag that reaches the button row must not fire the button
+// under it: the press that started the gesture belongs to the field.
 func TestOptionsDialogDragOverTheButtonRowDoesNotPressIt(t *testing.T) {
-	d := newOptionsForDrag(t)
+	d, s := showOptions(t, 100, 40)
+	d.SelectPage(optionsPageResults)
+	d.fMaxCellLen.Edit("2000")
+	d.Draw(s)
 	before := d.app.cfg.MaxCellLength
 
-	ix, y := d.fMaxCellLen.InputX(), d.fMaxCellLen.Bounds().Y
-	if !d.HandleMouse(tcell.NewEventMouse(ix+1, y, tcell.Button1, tcell.ModNone)) {
-		t.Fatal("the press inside the field was refused — test premise is wrong")
+	x, y, ok := s.Find("Max default cell length")
+	if !ok {
+		t.Fatal("the cell length row is not on screen")
+	}
+	d.HandleMouse(tcell.NewEventMouse(x+propsheet.LabelWidth+2, y, tcell.Button1, tcell.ModNone))
+	if d.ClipboardTargetToken() != any(d.fMaxCellLen) {
+		t.Fatal("the press did not focus the field — test premise is wrong")
 	}
 	r, by := d.Rect(), d.ButtonRowY()
-	if by <= y {
-		t.Fatalf("button row at y=%d is not below the field at y=%d — test premise is wrong", by, y)
-	}
 	for mx := r.X; mx < r.X+r.W; mx++ {
 		d.HandleMouse(tcell.NewEventMouse(mx, by, tcell.Button1, tcell.ModNone))
 		if !d.Visible() {
@@ -229,63 +267,18 @@ func TestOptionsDialogDragOverTheButtonRowDoesNotPressIt(t *testing.T) {
 		}
 	}
 	if d.app.cfg.MaxCellLength != before {
-		t.Errorf("MaxCellLength = %d, want %d — OK applied mid-drag", d.app.cfg.MaxCellLength, before)
+		t.Errorf("MaxCellLength = %d, want %d — a button applied mid-drag", d.app.cfg.MaxCellLength, before)
 	}
 }
 
-// Invariant 4, in the shape this dialog gets it wrong: it routes a press to
-// fMaxCellLen by the field's own bounds check, and InputField skips that check
-// while it is latched. A dialog dismissed mid-drag — Escape with the button
-// still down, so no release ever arrives — therefore reopened consuming a
-// press anywhere on screen.
-func TestOptionsDialogShowClearsTheDragLatch(t *testing.T) {
-	d := newOptionsForDrag(t)
-	ix, y := d.fMaxCellLen.InputX(), d.fMaxCellLen.Bounds().Y
-	d.HandleMouse(tcell.NewEventMouse(ix+1, y, tcell.Button1, tcell.ModNone))
-	if d.ring.Drag.Field() == nil {
-		t.Fatal("the press did not arm a latch — test premise is wrong")
-	}
-	d.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", tcell.ModNone))
-	d.Show()
-	if d.ring.Drag.Field() != nil {
-		t.Error("Show left a drag latch armed from the previous showing")
-	}
-	// And the widget's own latch is no longer consulted: a press well clear of
-	// the field must land on whatever is actually there.
-	if d.HandleMouse(tcell.NewEventMouse(ix+40, y+2, tcell.Button1, tcell.ModNone)); d.ring.Focused() == d.fMaxCellLen {
-		t.Error("a press outside the field was routed to it by a latch from the previous showing")
-	}
-}
-
-func TestOptionsDialogReleaseOutsideClearsTheFieldLatch(t *testing.T) {
-	a := newTestApp()
-	a.setScreen(tuikittest.NewScreen(100, 40))
-	d := withScreen(NewOptionsDialog(a), a.screen)
-	d.Show()
-	inner := d.InnerRect()
-	d.fMaxCellLen.SetBounds(inner.X+1, inner.Y+1)
-
-	ix, y := d.fMaxCellLen.InputX(), d.fMaxCellLen.Bounds().Y
-	if !d.HandleMouse(tcell.NewEventMouse(ix+1, y, tcell.Button1, tcell.ModNone)) {
-		t.Fatal("the press inside the field was refused — test premise is wrong")
-	}
-	d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, tcell.ModNone))
-
-	if d.fMaxCellLen.HandleMouse(tcell.NewEventMouse(ix+6, y+9, tcell.Button1, tcell.ModNone)) {
-		t.Error("the field is still latched — its next off-rect press was accepted")
-	}
-}
-
-// The two dialogs the drag invariant was never covered on. Both route through
-// dialogs.FieldGesture now; before it they carried their own copy of the
-// protocol, and a copy is only ever one edit away from hit-testing the motion.
+// Search Log and Filter Settings delegate field capture to Form.
 func TestLogSearchDialogDragOutOfAFieldKeepsExtending(t *testing.T) {
 	a := newTestApp()
 	a.setScreen(tuikittest.NewScreen(100, 40)) // before the dialog: withScreen hands it on
 	d := withScreen(NewLogSearchDialog(a), a.screen)
 	d.ShowLogSearch(gosmo.LogSearch{}, func(gosmo.LogSearch) {})
-	d.layout() // Draw's job; the test isn't drawing
 	d.fText1.SetValue("abcdefgh")
+	d.Draw(a.screen)
 
 	// Two rows down, over fFrom/fTo, which would take the focus out from
 	// under the drag if the motion were hit-tested.
@@ -293,14 +286,11 @@ func TestLogSearchDialogDragOutOfAFieldKeepsExtending(t *testing.T) {
 	if got := dragOutOf(t, d, d.fText1, ix+6, y+2); got != "abcde" {
 		t.Errorf("SelectedText() = %q, want %q — the drag stopped at the box edge", got, "abcde")
 	}
-	if d.ring.FocusIdx != 0 {
-		t.Errorf("focusIdx = %d, want 0 — a field below stole a gesture fText1 owned", d.ring.FocusIdx)
+	if d.FocusedClipboardTarget() != d.fText1 {
+		t.Error("a field below stole a gesture fText1 owned")
 	}
 
 	d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, tcell.ModNone))
-	if d.ring.Drag.Field() != nil {
-		t.Fatal("a release outside the dialog left the gesture latched")
-	}
 	if d.fText1.HandleMouse(tcell.NewEventMouse(ix+6, y+2, tcell.Button1, tcell.ModNone)) {
 		t.Error("the field is still latched — its next off-rect press was accepted")
 	}
@@ -317,14 +307,11 @@ func TestFilterDialogDragOutOfAValueFieldKeepsExtending(t *testing.T) {
 	if got := dragOutOf(t, d, f, ix+6, y+2); got != "abcde" {
 		t.Errorf("SelectedText() = %q, want %q — the drag stopped at the box edge", got, "abcde")
 	}
-	if d.ring.FocusIdx != 1 {
-		t.Errorf("focusIdx = %d, want 1 (row 0's value field) — a widget below stole the gesture", d.ring.FocusIdx)
+	if filterFocusStop(d) != 1 {
+		t.Errorf("focus stop = %d, want 1 (row 0's value field) — a widget below stole the gesture", filterFocusStop(d))
 	}
 
 	d.HandleMouse(tcell.NewEventMouse(0, 0, tcell.ButtonNone, tcell.ModNone))
-	if d.ring.Drag.Field() != nil {
-		t.Fatal("a release outside the dialog left the gesture latched")
-	}
 	if f.HandleMouse(tcell.NewEventMouse(ix+6, y+2, tcell.Button1, tcell.ModNone)) {
 		t.Error("the field is still latched — its next off-rect press was accepted")
 	}
@@ -345,19 +332,20 @@ func TestConnectDialogShowClearsTheFieldLatchTooNotJustTheGesture(t *testing.T) 
 	d := withScreen(NewConnectDialog(a), a.screen)
 	d.Show()
 	d.layoutFields()
+	d.Draw(a.screen)
 	d.fServer.SetValue("abcdefgh")
 
 	ix, y := d.fServer.InputX(), d.fServer.Bounds().Y
 	// Pressed and never released: the dialog goes away with the button down.
 	d.HandleMouse(tcell.NewEventMouse(ix+1, y, tcell.Button1, tcell.ModNone))
-	if d.drag.Field() == nil {
+	if !d.tabs.MouseCaptured() {
 		t.Fatal("the press did not arm a latch — test premise is wrong")
 	}
 	d.Hide()
 
 	d.Show()
 	d.layoutFields()
-	if d.drag.Field() != nil {
+	if d.tabs.MouseCaptured() {
 		t.Fatal("Show left the gesture armed from the previous showing")
 	}
 	if d.fServer.HandleMouse(tcell.NewEventMouse(ix+6, y+2, tcell.Button1, tcell.ModNone)) {

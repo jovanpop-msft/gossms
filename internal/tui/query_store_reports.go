@@ -8,6 +8,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
@@ -154,11 +155,7 @@ func withAllCategoriesRow(res qsResult) qsResult {
 
 // cells renders the result as the Detail Browser's row table.
 func (r qsResult) cells() [][]string {
-	out := make([][]string, 0, len(r.rows))
-	for _, row := range r.rows {
-		out = append(out, row.cells)
-	}
-	return out
+	return slicex.Map(r.rows, func(row qsResultRow) []string { return row.cells })
 }
 
 // bars renders the result as chart bars, dropping rows with nothing to plot. A
@@ -284,11 +281,7 @@ var queryStoreReports = []queryStoreReport{
 
 // queryStoreReportTitles is the leaf label for each report, in folder order.
 var queryStoreReportTitles = func() []string {
-	out := make([]string, 0, len(queryStoreReports))
-	for _, r := range queryStoreReports {
-		out = append(out, r.Title)
-	}
-	return out
+	return slicex.Map(queryStoreReports, func(r queryStoreReport) string { return r.Title })
 }()
 
 // queryStoreReportByTitle finds the report a NodeQueryStoreReport leaf names.

@@ -1,6 +1,10 @@
 package tui
 
 import (
+	"errors"
+	"strings"
+
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -8,10 +12,10 @@ import (
 )
 
 // loadServerChildren returns a connected server's top-level folders: Databases,
-// Security, Server Objects (linked servers), Replication, Management (the SQL
-// Server logs), Always On High Availability, and SQL Server Agent — the last three
-// siblings of Databases rather than nested under Server Objects, matching SSMS's
-// own top-level placement. A static, no-query loader (unlike loadDatabasesChildren
+// Security, Server Objects (linked servers), Replication, Always On High
+// Availability, Management (the SQL Server logs), Integration Services Catalogs,
+// and SQL Server Agent — the last four siblings of Databases rather than nested
+// under Server Objects, in SSMS's own top-level order. A static, no-query loader (unlike loadDatabasesChildren
 // etc.) so it stays safe to call directly in tests; the Agent node's " (Stopped)"
 // label suffix is filled in by a follow-up async check — see
 // refreshAgentRootLabel in app_explorer_data.go. The Always On folder is listed
@@ -32,11 +36,12 @@ func loadServerChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error
 	if features.has(oeReplication) {
 		out = append(out, l.node("Replication", NodeReplication, "", "", ""))
 	}
+	out = append(out, l.folders("", explorerFolder{alwaysOnRootLabel, NodeAlwaysOn, oeAlwaysOn})...)
 	if features&oeManagementFeatures != 0 {
 		out = append(out, l.node("Management", NodeManagement, "", "", ""))
 	}
 	return append(out, l.folders("",
-		explorerFolder{alwaysOnRootLabel, NodeAlwaysOn, oeAlwaysOn},
+		explorerFolder{ssisRootLabel, NodeSSISCatalogs, oeSSISCatalogs},
 		explorerFolder{agentRootLabel, NodeAgentJobs, oeAgent},
 	)...), nil
 }
@@ -63,30 +68,18 @@ const agentRootLabel = "SQL Server Agent"
 // unlike System Databases: it is where New Snapshot lives, so a server with no
 // snapshots is exactly the server that needs to reach it. An Azure engine edition
 // is the exception — see below.
+//
+// The read is readDatabaseListing's, which the Detail Browser's Databases list
+// shares (see explorer_listings_databases.go); this loader is the fallback the
+// shared gateway uses when no shared listing is available.
 func loadDatabasesChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
-	dbs, err := l.sc.Server.Databases(l.ctx)
+	records, err := databasesListing(l.ctx, l.sc, node.data)
 	if err != nil {
 		return nil, err
 	}
-	agStates := agLocalDatabaseStates(l)
-	var userDBs []*explorerNode
-	hasSystem := false
-	for _, d := range dbs {
-		if inSystemDatabases(d) {
-			hasSystem = true
-			continue
-		}
-		if d.IsSnapshot() {
-			continue
-		}
-		n := l.node(agLabelForDatabase(d.Name, agStates), NodeDatabase, "", d.Name, d.Name)
-		n.data.IsOffline = d.State != gosmo.DatabaseOnline
-		n.data.DBState = d.State
-		n.data.DBReadOnly = d.IsReadOnly
-		n.data.CreateDate = d.CreateDate
-		userDBs = append(userDBs, n)
-	}
-	return append(databasesSubfolders(l, hasSystem), userDBs...), nil
+	children := records.children()
+	records.decorateChildren(l.ctx, children)
+	return children, nil
 }
 
 func databasesSubfolders(l loaderCtx, hasSystem bool) []*explorerNode {
@@ -170,6 +163,9 @@ func loadDatabaseSnapshotChildren(l loaderCtx, node *explorerNode) ([]*explorerN
 	}
 	dbName := node.data.DBName
 	if !l.sc.DatabaseCapabilities(l.ctx, dbName).Accessible {
+		if databaseGone(l, dbName) {
+			return []*explorerNode{l.node("(Snapshot no longer exists)", NodeError, "", "", dbName)}, nil
+		}
 		return []*explorerNode{l.node(accessDeniedLabel+"CONNECT permission on this snapshot is required.",
 			NodeError, "", "", dbName)}, nil
 	}
@@ -180,6 +176,125 @@ func loadDatabaseSnapshotChildren(l loaderCtx, node *explorerNode) ([]*explorerN
 	}, nil
 }
 
+// refreshDatabaseState is a database node's Refresh (ObjectExplorer.Reload):
+// it re-reads the database's state, then reloads the node once. The node keeps
+// the state its parent's listing read, so a database brought back ONLINE would
+// otherwise keep its "(Database is offline)" leaf until the Databases folder
+// is refreshed. A failed read reloads from the state the node had. A newer
+// Refresh supersedes this one. Every Refresh drops the database's cached
+// access answer, changed state or not: the tree's state can be as stale as
+// the answer (a listing read just before the database went offline).
+func (a *App) refreshDatabaseState(n *explorerNode) {
+	sc := resolveConn(n)
+	if sc == nil || sc.Server == nil || n.data.DBName == "" {
+		a.explorer.reload(n, nil)
+		return
+	}
+	name := n.data.DBName
+	ctx, seq := n.stateLoad.BeginTimeout(sc.Server.Context(), childFetchTimeout)
+	a.safegoRepair("refreshing the database state", func() { n.stateLoad.Done(seq) }, func() {
+		d, err := sc.Server.DatabaseByName(ctx, name)
+		a.postAndWake(func() {
+			if !n.stateLoad.Done(seq) || n.Retired() {
+				return
+			}
+			changed := err == nil && adoptDatabaseState(n, d)
+			sc.ForgetDatabaseCapabilities(name)
+			// The menu of a selected node reads the answer; a collapsed one
+			// loads no children to ask it again.
+			if a.explorer.Selected() == n {
+				a.primeDatabaseCapabilities(n)
+			}
+			if err != nil {
+				d = nil
+			}
+			a.detailBrowser.withDatabaseRow(n, d, func() {
+				a.explorer.reload(n, func() {
+					if changed {
+						a.invalidateDatabaseParent(n)
+					}
+				})
+			})
+			if changed && !n.Expanded {
+				// A collapsed node loads no children, whose arrival would
+				// redraw its dimming.
+				a.explorer.rebuild()
+			}
+		})
+	})
+}
+
+// adoptDatabaseState writes a fresh sys.databases row's state onto a database
+// or snapshot node and reports whether the state changed: ONLINE or not, or
+// one known state for another (a node built without DBState has none to
+// compare). The caller drops the database's cached access answer, which was
+// probed in the old state, once per change: a second drop throws away the
+// probe the first one started. The read-only flag is written but changes neither
+// the children nor the dimming. RECOVERING is not adopted: it is transient,
+// notably an AUTO_CLOSE database (the default on Express) waking because it
+// was selected, and taking it would leave "(Database is offline)" behind.
+func adoptDatabaseState(n *explorerNode, d *gosmo.Database) bool {
+	if d.State == gosmo.DatabaseRecovering {
+		return false
+	}
+	offline := d.State != gosmo.DatabaseOnline
+	changed := offline != n.data.IsOffline
+	n.data.IsOffline = offline
+	// A snapshot node carries only IsOffline (loadDatabaseSnapshotsChildren).
+	if n.data.Type == NodeDatabase {
+		changed = changed || n.data.DBState != "" && n.data.DBState != d.State
+		n.data.DBState, n.data.DBReadOnly = d.State, d.IsReadOnly
+	}
+	return changed
+}
+
+// invalidateDatabaseParent drops the parent folder's Details rows and shared
+// listing, which carry a database's old state (and the Delete warning's
+// offline flag).
+func (a *App) invalidateDatabaseParent(n *explorerNode) {
+	if p := n.Parent; p != nil {
+		a.detailBrowser.Invalidate(a, p)
+	}
+}
+
+// syncDatabaseState is the Details side of the same rule: a database's (or
+// snapshot's) own Details read its fresh row, and a state that differs from
+// the tree's is adopted there too, so both panes offer the same folders and
+// the menu the same Bring Online or Take Offline. RECOVERING is not adopted
+// (adoptDatabaseState). reasked reports that Details dropped the cached access
+// answer after reading the row, so what is cached or being probed now is of the
+// new state and stays; and an ONLINE row under an access-denied leaf (probed
+// while the database recovered) is no longer evidence either: the tree's
+// children load again too. A pending Refresh of the node wins: its state read reloads both
+// panes when it lands.
+func (a *App) syncDatabaseState(n *explorerNode, sc *db.ServerConn, d *gosmo.Database, reasked bool) {
+	if n.Retired() || n.Parent == nil || !n.stateLoad.Idle() ||
+		n.data.Type != NodeDatabase && n.data.Type != NodeDatabaseSnapshot {
+		return
+	}
+	changed := adoptDatabaseState(n, d)
+	if changed && !reasked {
+		sc.ForgetDatabaseCapabilities(n.data.DBName)
+	}
+	if !changed && !reasked && (d.State != gosmo.DatabaseOnline || !showsAccessDenied(n)) {
+		return
+	}
+	if changed {
+		a.detailBrowser.batchInvalidations(a, func() { a.invalidateDatabaseParent(n) })
+	}
+	a.explorer.resetChildren(n)
+	if !n.Expanded {
+		a.explorer.rebuild()
+	}
+}
+
+// showsAccessDenied reports a database or snapshot node whose only child is
+// the access-denied leaf its loader installs.
+func showsAccessDenied(n *explorerNode) bool {
+	return len(n.Children) == 1 && n.Children[0].data.Type == NodeError &&
+		strings.HasPrefix(n.Children[0].label, accessDeniedLabel)
+}
+
 // loadDatabaseChildren returns one database's object-family folders, or a
 // single explanatory leaf if the database is offline. SQL Server can't run
 // any metadata query against an offline database (USE fails outright), so
@@ -187,8 +302,30 @@ func loadDatabaseSnapshotChildren(l loaderCtx, node *explorerNode) ([]*explorerN
 // expand into the same "cannot open database" error; this short-circuits
 // to one clear leaf.
 func loadDatabaseChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
+	accessible := true
+	if !node.data.IsOffline {
+		accessible = l.sc.DatabaseCapabilities(l.ctx, node.data.DBName).Accessible
+	}
+	if !accessible && databaseGone(l, node.data.DBName) {
+		return []*explorerNode{l.node("(Database no longer exists)", NodeError, "", "", node.data.DBName)}, nil
+	}
+	return databaseChildren(l, node, accessible), nil
+}
+
+// databaseGone reports whether a database the access probe refused has left
+// sys.databases since it was listed: HAS_DBACCESS answers a dropped database
+// the way it answers one the login cannot open. Only a completed lookup that
+// found no row counts; a failed one leaves the refusal standing.
+func databaseGone(l loaderCtx, name string) bool {
+	_, err := l.sc.Server.DatabaseByName(l.ctx, name)
+	return errors.Is(err, gosmo.ErrNotFound)
+}
+
+// databaseChildren builds known folders without SQL; accessible comes from
+// either the UI's cached answer or the background loader's completed probe.
+func databaseChildren(l loaderCtx, node *explorerNode, accessible bool) []*explorerNode {
 	if node.data.IsOffline {
-		return []*explorerNode{l.node("(Database is offline)", NodeError, "", "", node.data.DBName)}, nil
+		return []*explorerNode{l.node("(Database is offline)", NodeError, "", "", node.data.DBName)}
 	}
 	dbName := node.data.DBName
 	// Same reasoning as the offline case one line up, for the same reason: SQL
@@ -196,28 +333,32 @@ func loadDatabaseChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, err
 	// opens with a USE that fails, and the user gets one copy of Msg 916 per
 	// folder instead of one answer. Accessible is only false when the server
 	// itself said so — a probe that could not run leaves the folders in place.
-	if !l.sc.DatabaseCapabilities(l.ctx, dbName).Accessible {
+	if !accessible {
 		return []*explorerNode{l.node(accessDeniedLabel+"CONNECT permission on this database is required.",
-			NodeError, "", "", dbName)}, nil
+			NodeError, "", "", dbName)}
 	}
 	features := explorerSupport(l.sc)
 	folders := l.folders(dbName,
 		explorerFolder{"Tables", NodeTables, 0},
 		explorerFolder{"Views", NodeViews, 0},
+		explorerFolder{"Programmability", NodeProgrammability, 0},
 	)
 	if features&oeExternalResources != 0 {
 		folders = append(folders, l.node("External Resources", NodeExternalResources, "", "", dbName))
 	} else {
 		folders = append(folders, l.node("External Data Sources", NodeExternalDataSources, "", "", dbName))
 	}
+	queryHistory := explorerFolder{"Query Store", NodeQueryStore, oeQueryStore}
+	if l.sc.IsFabricDW() {
+		queryHistory = explorerFolder{"Query Insights", NodeQueryInsights, 0}
+	}
 	return append(folders, l.folders(dbName,
-		explorerFolder{"Programmability", NodeProgrammability, 0},
-		explorerFolder{"Query Store", NodeQueryStore, oeQueryStore},
+		queryHistory,
 		explorerFolder{"Service Broker", NodeServiceBroker, oeServiceBroker},
 		explorerFolder{"Security", NodeDatabaseSecurity, 0},
 		explorerFolder{"Storage", NodeStorage, oeStorage},
 		explorerFolder{"Extended Events", NodeExtendedEvents, oeDatabaseXEvents},
-	)...), nil
+	)...)
 }
 
 // loadProgrammabilityChildren returns the module families SSMS files under
@@ -265,10 +406,9 @@ func loadDatabaseTriggersChildren(l loaderCtx, node *explorerNode) ([]*explorerN
 // expansion, for a folder the user may never open. Each report answers for
 // itself instead — see queryStoreReportDetail.
 func loadQueryStoreChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
-	out := make([]*explorerNode, 0, len(queryStoreReportTitles))
-	for _, title := range queryStoreReportTitles {
-		out = append(out, l.node(title, NodeQueryStoreReport, "", title, node.data.DBName))
-	}
+	out := slicex.Map(queryStoreReportTitles, func(title string) *explorerNode {
+		return l.node(title, NodeQueryStoreReport, "", title, node.data.DBName)
+	})
 	return out, nil
 }
 
@@ -303,7 +443,7 @@ func serverMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, re
 	items = append(items, controls.MenuItem{Divider: true}, a.activityMonitorMenuItem(sc))
 	if features.has(oeServerLogs) {
 		items = append(items, controls.MenuItem{Label: "View SQL Server Log", Action: func() {
-			a.showLogViewerFor(sc, gosmo.ErrorLogSQLServer, 0)
+			a.showLogViewerFor(sc, logFileRef{Type: gosmo.ErrorLogSQLServer})
 		}})
 	}
 	return append(items,

@@ -84,6 +84,28 @@ func cteNames(s Scope) string {
 
 var clauseNames = [...]string{"unknown", "table", "column"}
 
+func TestScopeStarExclude(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT * EXCLUDE(|) FROM dbo.Customers",
+		"SELECT * EXCLUDE(Id, |) FROM dbo.Customers",
+		"FROM dbo.Customers SELECT * EXCLUDE(Id, |)",
+		"WITH c AS (SELECT * EXCLUDE(|) FROM dbo.Customers) SELECT * FROM c",
+		"SELECT * REPLACE(Id * 2 AS |) FROM dbo.Customers",
+		"FROM dbo.Customers SELECT * EXCLUDE(Id) RENAME(|)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			scope := scopeAtCursor(t, sql)
+			if got := refNames(scope.Query); got != "dbo.Customers" || scope.Clause != ClauseColumn {
+				t.Fatalf("scope = %s, %s; want dbo.Customers, column", got, clauseName(scope.Clause))
+			}
+		})
+	}
+	scope := scopeAtCursor(t, "SELECT * FROM dbo.Customers EXCEPT SELECT | FROM dbo.Orders")
+	if got := refNames(scope.Query); got != "dbo.Orders" {
+		t.Fatalf("set operator scope = %s, want dbo.Orders", got)
+	}
+}
+
 func clauseName(c Clause) string {
 	if int(c) < len(clauseNames) {
 		return clauseNames[c]
@@ -470,6 +492,171 @@ func TestQualifierChain(t *testing.T) {
 		got := QualifierChain(tokens, cursor)
 		if fmt.Sprint(got) != fmt.Sprint(c.want) || (got == nil) != (c.want == nil) {
 			t.Errorf("%q: chain = %q, want %q", c.sql, got, c.want)
+		}
+	}
+}
+
+// TestScopeAtJoins pins which refs each ON joins.
+func TestScopeAtJoins(t *testing.T) {
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT * FROM a JOIN b ON", "[a]+[b]"},
+		{"SELECT * FROM a JOIN b ON 1=1 LEFT JOIN c ON", "[a]+[b] [a b]+[c]"},
+		{"SELECT * FROM a JOIN b JOIN c ON 1=1 ON", "[b]+[c] [a]+[b c]"},
+		{"SELECT * FROM a, b JOIN c ON", "[b]+[c]"},
+		{"SELECT * FROM a CROSS JOIN b JOIN c ON", "[a b]+[c]"},
+		{"SELECT * FROM a CROSS APPLY f(a.x) b JOIN c ON", "[a b]+[c]"},
+		{"SELECT * FROM a INNER MERGE JOIN b ON", "[a]+[b]"},
+		{"SELECT * FROM a JOIN b WITH (NOLOCK) ON", "[a]+[b]"},
+		{"UPDATE a SET x = 1 FROM b JOIN c ON", "[b]+[c]"},
+		{"DELETE a FROM b JOIN c ON", "[b]+[c]"},
+		{"MERGE a USING b ON", ""},
+		{"SELECT * FROM a JOIN (SELECT 1 x) b ON", "[a]+[b]"},
+		{"SELECT * FROM a JOIN () JOIN c ON 1=1 ON", "[]+[c] [a]+[c]"},
+		{"SELECT * FROM a JOIN b ON a.x IN (SELECT 1 FROM z) JOIN c ON", "[a]+[b] [a b]+[c]"},
+	} {
+		toks, _, _, _ := TokenizeRange([]rune(c.sql), 0, len([]rune(c.sql)), false)
+		q := ScopeAt(toks, 0).Query
+		if q == nil {
+			t.Errorf("%q: no query", c.sql)
+			continue
+		}
+		names := func(side []int) []string {
+			var out []string
+			for _, i := range side {
+				name := q.From[i].Alias
+				if name == "" {
+					name = q.From[i].Name
+				}
+				out = append(out, name)
+			}
+			return out
+		}
+		var got []string
+		for _, j := range q.Joins {
+			got = append(got, fmt.Sprintf("%v+%v", names(j.Left), names(j.Right)))
+		}
+		if s := strings.Join(got, " "); s != c.want {
+			t.Errorf("%q: joins %s, want %s", c.sql, s, c.want)
+		}
+	}
+}
+
+// TestFromItemAfterJoin: a FROM item after a comma past a join's condition is
+// read by both parsers; a comma that is not the FROM clause's starts none.
+func TestFromItemAfterJoin(t *testing.T) {
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT | FROM a JOIN b ON a.x = b.x, c d", "a, b, c d"},
+		{"SELECT | FROM a JOIN b ON a.x = b.x, dbo.c AS d, e", "a, b, dbo.c d, e"},
+		{"SELECT | FROM a JOIN b ON f(a.x, 1) = 1, c JOIN d ON c.x = d.x, e", "a, b, c, d, e"},
+		{"SELECT | FROM a JOIN b ON 1 = 1, c WHERE a.x = 1 ORDER BY x, y", "a, b, c"},
+		{"UPDATE a SET x = | FROM a JOIN b ON 1 = 1, c", "a, a, b, c"},
+		{"SELECT | FROM a JOIN b ON f(a.x, y) = 1", "a, b"},
+		{"SELECT | FROM a JOIN b ON 1 = 1 ORDER BY x, y", "a, b"},
+		{"SELECT | FROM a JOIN b ON 1 = 1 GROUP BY x, y", "a, b"},
+		{"MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET x = 1, y = |", "t, s"},
+	} {
+		if got := refNames(scopeAtCursor(t, c.sql).Query); got != c.want {
+			t.Errorf("%q: ScopeAt refs = %s, want %s", c.sql, got, c.want)
+		}
+		buf := []rune(strings.Replace(c.sql, "|", "", 1))
+		tokens, _, _, _ := TokenizeRange(buf, 0, len(buf), false)
+		if got := refNames(&Query{From: ParseFromScope(tokens)}); got != c.want {
+			t.Errorf("%q: ParseFromScope refs = %s, want %s", c.sql, got, c.want)
+		}
+	}
+	if q := scopeAtCursor(t, "SELECT | FROM a JOIN b ON 1 = 1, (SELECT 1 x) d, c").Query; refNames(q) != "a, b, (derived) d, c" {
+		t.Errorf("derived table after the comma: %s", refNames(q))
+	}
+	// The comma's item starts a side of its own: joins do not reach back past it.
+	q := scopeAtCursor(t, "SELECT | FROM a JOIN b ON 1 = 1, c JOIN d ON 1 = 1").Query
+	if len(q.Joins) != 2 || fmt.Sprint(q.Joins[1].Left, q.Joins[1].Right) != "[2] [3]" {
+		t.Errorf("joins = %+v, want the second to join c to d alone", q.Joins)
+	}
+}
+
+// TestClauseAfterJoinComma: a comma past a join's condition expects the next
+// FROM item; one inside the condition, or in another clause, does not.
+func TestClauseAfterJoinComma(t *testing.T) {
+	for _, c := range []struct {
+		sql  string
+		want Clause
+	}{
+		{"SELECT * FROM a JOIN b ON a.x = b.x, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x = b.x, c|", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x = b.x, dbo.|", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x = b.x, | WHERE a.x = 1", ClauseTable},
+		{"SELECT * FROM a LEFT JOIN b ON a.x = b.x AND b.y IS NOT NULL, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x IS DISTINCT FROM b.x, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x = f(1, 2), |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x = CASE WHEN b.x = 1 THEN 1 ELSE 2 END, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON a.x = b.[SELECT], |", ClauseTable},
+		{"SELECT * FROM a JOIN b WITH (NOLOCK) ON 1 = 1, |", ClauseTable},
+		{"SELECT * FROM a INNER MERGE JOIN b ON 1 = 1, |", ClauseTable},
+		{"SELECT * FROM a JOIN b FOR SYSTEM_TIME AS OF @d ON 1 = 1, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON 1 = 1 CROSS APPLY f(a.x) g, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON 1 = 1, (SELECT 1 x) d, |", ClauseTable},
+		{"SELECT * FROM a JOIN b ON 1 = 1, c JOIN d ON 1 = 1, |", ClauseTable},
+		{"SELECT * FROM a JOIN b JOIN c ON 1 = 1 ON 1 = 1, |", ClauseTable},
+		{"UPDATE t SET a = 1 FROM a JOIN b ON 1 = 1, |", ClauseTable},
+		{"DELETE t FROM t JOIN b ON 1 = 1, |", ClauseTable},
+		{"SELECT * FROM t WHERE x IN (SELECT 1 FROM a JOIN b ON 1 = 1, |", ClauseTable},
+
+		{"SELECT * FROM a JOIN b ON |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON a.x = |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON f(a.x, |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1, c JOIN d ON |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1, c WHERE |", ClauseColumn},
+		{"SELECT | FROM a JOIN b ON 1 = 1, c", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1 GROUP BY x, |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1 ORDER BY x, |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1 UNION SELECT x, |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1 WINDOW w AS (ORDER BY x), |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1 FOR XML PATH, |", ClauseColumn},
+		{"SELECT * FROM a JOIN b ON 1 = 1 EXEC p @a, |", ClauseColumn},
+		{"MERGE INTO t USING s ON t.a = s.a, |", ClauseColumn},
+		{"MERGE INTO t USING a JOIN b ON 1 = 1 ON t.x = a.x WHEN MATCHED THEN UPDATE SET x = 1, |", ClauseColumn},
+		{"CREATE INDEX i ON t (a, |", ClauseColumn},
+	} {
+		if got := scopeAtCursor(t, c.sql).Clause; got != c.want {
+			t.Errorf("%q: clause = %s, want %s", c.sql, clauseName(got), clauseName(c.want))
+		}
+	}
+}
+
+// A parenthesised join binds its names in the query around it, and is one side
+// of the join it stands in.
+func TestParenthesisedJoin(t *testing.T) {
+	for _, c := range []struct {
+		sql, refs, joins string
+		clause           Clause
+	}{
+		{"SELECT * FROM (a JOIN b ON |)", "a, b", "0+1", ClauseColumn},
+		{"SELECT * FROM (a JOIN b ON (a.x = |))", "a, b", "0+1", ClauseColumn},
+		{"SELECT * FROM (a JOIN |)", "a", "", ClauseTable},
+		{"SELECT * FROM (a JOIN b ON 1 = 1) JOIN |", "a, b", "0+1", ClauseTable},
+		{"SELECT * FROM (a JOIN b ON 1 = 1), |", "a, b", "0+1", ClauseTable},
+		{"SELECT * FROM c JOIN (a JOIN b ON 1 = 1) ON |", "c, a, b", "1+2 0+12", ClauseColumn},
+		{"SELECT * FROM ((a x CROSS JOIN b) JOIN c ON 1 = 1) JOIN d ON |", "a x, b, c, d", "01+2 012+3", ClauseColumn},
+		{"SELECT * FROM (a LEFT JOIN (SELECT 1 x) s ON 1 = 1 CROSS APPLY f(1) y) WHERE |", "a, (derived) s, f y", "0+1", ClauseColumn},
+		{"SELECT * FROM ((SELECT 1 x) s JOIN b ON |)", "(derived) s, b", "0+1", ClauseColumn},
+		{"SELECT | FROM (((SELECT 1 x)) s JOIN b ON 1 = 1) JOIN c ON 1 = 1", "(derived) s, b, c", "0+1 01+2", ClauseColumn},
+		{"SELECT | FROM ((VALUES (1)) v CROSS JOIN b)", "(derived) v, b", "", ClauseColumn},
+		{"SELECT * FROM (a JOIN b ON 1 IS DISTINCT FROM 2 JOIN c ON |)", "a, b, c", "0+1 01+2", ClauseColumn},
+		{"SELECT * FROM (a JOIN b ON | WHERE a.x = 1", "a, b", "0+1", ClauseColumn},
+		{"MERGE t USING (a JOIN b ON 1 = 1) ON |", "t, a, b", "1+2", ClauseColumn},
+		// Queries, not joins.
+		{"SELECT | FROM ((SELECT 1 x)) d", "(derived) d", "", ClauseColumn},
+		{"SELECT | FROM ((SELECT 1 x) UNION (SELECT 2)) d", "(derived) d", "", ClauseColumn},
+		{"SELECT | FROM (VALUES (1)) d (x)", "(derived) d", "", ClauseColumn},
+	} {
+		s := scopeAtCursor(t, c.sql)
+		var joins []string
+		side := func(refs []int) string { return strings.Trim(strings.ReplaceAll(fmt.Sprint(refs), " ", ""), "[]") }
+		for _, j := range s.Query.Joins {
+			joins = append(joins, side(j.Left)+"+"+side(j.Right))
+		}
+		if got := strings.Join(joins, " "); refNames(s.Query) != c.refs || got != c.joins || s.Clause != c.clause {
+			t.Errorf("%s:\n got %q, joins %q, clause %d\nwant %q, joins %q, clause %d", c.sql, refNames(s.Query), got, s.Clause, c.refs, c.joins, c.clause)
 		}
 	}
 }

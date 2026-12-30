@@ -32,6 +32,12 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"(SELECT 1) UNION (SELECT 2)", read},
 		{"WITH c AS (SELECT 1 AS n) SELECT n FROM c", read},
 		{"WITH XMLNAMESPACES ('urn:x' AS x) SELECT 1", read},
+		// Fabric warehouse FROM-first queries: SELECT trails or is left out.
+		{"FROM sys.objects SELECT name WHERE type = 'U'", read},
+		{"FROM sys.objects", read},
+		{"WITH c AS (FROM sys.objects) FROM c SELECT name", read},
+		{"FROM t AS a SELECT a.x WHERE EXISTS (FROM u WHERE u.x = a.x)", read},
+		{"FROM t SELECT 1; FROM u", read},
 		{"USE master", read},
 		{"SET NOCOUNT ON", read},
 		{"SET TRANSACTION ISOLATION LEVEL SNAPSHOT", read},
@@ -133,6 +139,8 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"SELECT * INTO #t FROM sys.objects", ddl},
 		{"SELECT a INTO dbo.copy FROM t UNION SELECT b FROM u", ddl},
 		{"WITH c AS (SELECT 1 AS n) SELECT n INTO #t FROM c", ddl},
+		{"FROM sys.objects SELECT name INTO #t", ddl},
+		{"WITH c AS (FROM sys.objects) FROM c SELECT name INTO #t", ddl},
 		{"CREATE TABLE t (id int REFERENCES p ON DELETE CASCADE ON UPDATE NO ACTION)", ddl},
 		{"CREATE UNIQUE CLUSTERED INDEX ix ON t(a)", ddl},
 		{"ALTER TABLE t ADD c int", ddl},
@@ -153,14 +161,14 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"IF 1 = 1 UPDATE STATISTICS t WITH SAMPLE 10 PERCENT", ddl},
 		{"BEGIN TRY UPDATE STATISTICS t END TRY BEGIN CATCH END CATCH", ddl},
 		{"ADD SIGNATURE TO p BY CERTIFICATE c", ddl},
-		// B2 (review 2026-11-22): a database or table trigger stays ddl.
+		// A database or table trigger stays ddl.
 		{"DROP TRIGGER tr", ddl},
 		{"DROP TRIGGER IF EXISTS s.a, s.b", ddl},
 		{"DROP TRIGGER tr ON DATABASE", ddl},
 		{"DISABLE TRIGGER tr ON DATABASE", ddl},
 		{"ENABLE TRIGGER ALL ON DATABASE", ddl},
 		{"ALTER TABLE t DISABLE TRIGGER ALL", ddl},
-		// B3: a sensitivity label is ddl (DROP SENSITIVITY CLASSIFICATION is);
+		// A sensitivity label is ddl (DROP SENSITIVITY CLASSIFICATION is);
 		// COPY INTO is one write statement, its FROM included.
 		{"ADD SENSITIVITY CLASSIFICATION TO dbo.t.c WITH (LABEL = 'x')", ddl},
 		{"SELECT 1; ADD SENSITIVITY CLASSIFICATION TO dbo.t.c, dbo.t.d WITH (RANK = HIGH)", ddl},
@@ -213,8 +221,8 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"EXEC master.dbo.xp_regwrite 'x'", admin},
 		{"EXEC sp_trace_setstatus 2, 0", admin},
 		{"CHECKPOINT", admin},
-		// R1 (review 2026-11-13): verbs the splitter does not cut at keep their
-		// class nested behind IF, ELSE, WHILE and BEGIN.
+		// Verbs the splitter does not cut at keep their class nested behind IF,
+		// ELSE, WHILE and BEGIN.
 		{"IF 1=1 SETUSER 'x'", admin},
 		{"IF 1=1 CHECKPOINT", admin},
 		{"IF 1=1 SEND ON CONVERSATION @h ('x')", write},
@@ -229,8 +237,8 @@ func TestClassifyScriptClass(t *testing.T) {
 		{"BEGIN TRY MOVE CONVERSATION @a TO @b END TRY BEGIN CATCH END CATCH", write},
 		{"SEND ON CONVERSATION @h ('x')", write},
 		{"CREATE TRIGGER tr ON ALL SERVER FOR CREATE_DATABASE AS PRINT 1", admin},
-		// B2 (review 2026-11-22): dropping or switching off a server trigger (a
-		// LOGON audit or access control) is admin, as creating one is.
+		// Dropping or switching off a server trigger (a LOGON audit or access
+		// control) is admin, as creating one is.
 		{"CREATE OR ALTER TRIGGER [tr] ON ALL SERVER FOR LOGON AS ROLLBACK", admin},
 		{"DROP TRIGGER tr ON ALL SERVER", admin},
 		{"DROP TRIGGER IF EXISTS tr ON ALL SERVER", admin},
@@ -339,7 +347,7 @@ func TestClassifyReadProcedureQualification(t *testing.T) {
 	}
 }
 
-// P2-9: StatementCutter cuts only at its leader verbs, so a statement led by
+// StatementCutter cuts only at its leader verbs, so a statement led by
 // another word is merged into the one before it. The keyword floor keeps the
 // merged statement from hiding behind a read leader.
 func TestClassifyMergedStatementsAreFloored(t *testing.T) {
@@ -478,7 +486,7 @@ func TestClassifyStatementsAndLines(t *testing.T) {
 	}
 }
 
-// W4: Statement.Object names what the statement acts on — not the FROM of a
+// Statement.Object names what the statement acts on — not the FROM of a
 // RESTORE HEADERONLY, the ALL of ALTER INDEX ALL, an UPDATE's alias, or an
 // index or trigger without its table — and every name of a DROP list.
 func TestClassifyObjectNames(t *testing.T) {
@@ -564,7 +572,7 @@ func TestClassifyTextVerbBulkIsOneStatement(t *testing.T) {
 	}
 }
 
-// P2-10: a module batch is one ddl statement; its body's COMMIT, NOCOUNT or
+// A module batch is one ddl statement; its body's COMMIT, NOCOUNT or
 // dynamic SQL raise no flag. A statement before it in the batch is its own.
 func TestClassifyModuleBatch(t *testing.T) {
 	sc := Classify("PRINT 1\nCREATE PROCEDURE dbo.p AS\nBEGIN\n  SET NOCOUNT ON\n  BEGIN TRAN\n  DELETE t\n  EXEC (@sql)\n  COMMIT\nEND\nGO\nEXEC dbo.p")
@@ -672,7 +680,7 @@ func TestClassifyFlags(t *testing.T) {
 		{"DROP TABLE t", FlagUncounted},
 		{"DROP TABLE IF EXISTS a, b", FlagUncounted},
 		{"ALTER TABLE t SWITCH PARTITION 2 TO t2 PARTITION 2", FlagUncounted},
-		// D2: no count, every row's column gone or converted.
+		// No count, every row's column gone or converted.
 		{"ALTER TABLE t DROP COLUMN c", FlagUncounted},
 		{"ALTER TABLE t DROP COLUMN IF EXISTS c, d", FlagUncounted},
 		{"ALTER TABLE dbo.t ALTER COLUMN c varchar(5)", FlagUncounted},
@@ -720,9 +728,8 @@ func TestClassifyFlags(t *testing.T) {
 	}
 }
 
-// C1 (review 2026-11-17): system procedures that change the schema are ddl,
-// as the statements they stand for are; renaming a database and ordering a
-// server trigger are admin.
+// System procedures that change the schema are ddl, as the statements they
+// stand for are; renaming a database and ordering a server trigger are admin.
 func TestClassifySchemaProcedures(t *testing.T) {
 	for _, tt := range []struct {
 		script string
@@ -762,9 +769,9 @@ func TestClassifySchemaProcedures(t *testing.T) {
 	}
 }
 
-// C2 (review 2026-11-17): a procedure msdb ships is admin however it is
-// qualified — after USE msdb, which is read, the bare name is msdb's own. An
-// Agent read keeps its rule: read as msdb.dbo., write elsewhere.
+// A procedure msdb ships is admin however it is qualified — after USE msdb,
+// which is read, the bare name is msdb's own. An Agent read keeps its rule:
+// read as msdb.dbo., write elsewhere.
 func TestClassifyMsdbProcedureAnyQualification(t *testing.T) {
 	for _, tt := range []struct {
 		script string
@@ -791,8 +798,8 @@ func TestClassifyMsdbProcedureAnyQualification(t *testing.T) {
 	}
 }
 
-// C3 (review 2026-11-17): RAISERROR … WITH LOG writes the error log, as
-// xp_logevent does: admin, wherever it stands. Without LOG it stays read.
+// RAISERROR … WITH LOG writes the error log, as xp_logevent does: admin,
+// wherever it stands. Without LOG it stays read.
 func TestClassifyRaiserrorWithLog(t *testing.T) {
 	for _, tt := range []struct {
 		script string
@@ -877,6 +884,7 @@ func TestUnquote(t *testing.T) {
 // every case has one, so a verb added to the switch is covered.
 var leaderSamples = map[string]string{
 	"SELECT": "SELECT a INTO t FROM s", "WITH": "WITH c AS (SELECT 1 AS n) DELETE FROM c",
+	"FROM":   "FROM s SELECT a INTO t",
 	"INSERT": "INSERT t VALUES (1)", "UPDATE": "UPDATE t SET a = 1", "DELETE": "DELETE t",
 	"MERGE": "MERGE t USING s ON 1 = 1 WHEN MATCHED THEN DELETE;",
 	"BULK":  "BULK INSERT t FROM 'x'", "CREATE": "CREATE TABLE t (a int)",
@@ -889,10 +897,10 @@ var leaderSamples = map[string]string{
 	"SET": "SET IMPLICIT_TRANSACTIONS ON",
 }
 
-// R1 of the 2026-11-13 review: a verb only the leader rule knew (SETUSER, SEND
-// ON CONVERSATION, ADD SIGNATURE, …) classified as read behind IF, ELSE, WHILE
-// or BEGIN, which the splitter does not cut at, so --allow read sent it. Every
-// leader-rule verb and every verbs entry keeps its class nested.
+// A verb only the leader rule knew (SETUSER, SEND ON CONVERSATION, ADD
+// SIGNATURE, …) classified as read behind IF, ELSE, WHILE or BEGIN, which the
+// splitter does not cut at, so --allow read sent it. Every leader-rule verb and
+// every verbs entry keeps its class nested.
 func TestClassifyNestedVerbsKeepTheirClass(t *testing.T) {
 	samples := map[string]string{}
 	for name := range verbs {

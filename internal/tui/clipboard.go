@@ -54,6 +54,9 @@ func (a *App) clip() *clipboard.Dispatcher {
 // any other panel names as a core.ClipboardHost. nil when nothing focused can
 // participate.
 func (a *App) activeClipboardTarget() clipboardTarget {
+	if a.screenTooSmall() {
+		return nil
+	}
 	// An open dialog owns the clipboard outright: its focused field, or nothing.
 	// Never fall past it to a panel underneath, or Ctrl+X with the Find dialog open
 	// would cut the query editor's selection behind it, reported as "Cut to
@@ -61,52 +64,10 @@ func (a *App) activeClipboardTarget() clipboardTarget {
 	if target, owned := a.modals.ClipboardTarget(); owned {
 		return target
 	}
-	if qp := a.activeQueryPanel(); qp != nil {
-		// Every view below shares the results half of the panel, so which one shows
-		// decides the target only when that half holds keyboard focus. Without the
-		// resultsHasFocus() gate, an execution leaving the pane on Messages, the plan
-		// or Results To Text redirects Ctrl+V from the SQL editor to a read-only view
-		// whose Paste is a no-op.
-		if qp.resultsHasFocus() {
-			// The Messages tab's read-only text view, while showing, takes priority; see
-			// QueryPanel.onMessagesTab.
-			if qp.onMessagesTab() {
-				return qp.messages
-			}
-			// Then the Execution Plan view, while showing; see QueryPanel.planTabActive.
-			if qp.planTabActive() {
-				return qp.planView
-			}
-			// Then Results To Text's read-only view, while showing; see
-			// QueryPanel.textTabActive.
-			if qp.textTabActive() {
-				return qp.resultsText
-			}
-			return qp.results
-		}
-		// The results grid's "Show Value" viewer is a modal overlay: it keeps its own
-		// selection while open whichever half is focused, so it wins over the SQL
-		// editor. controls.DataGrid.HasSelection is true only while it shows.
-		if qp.results.HasSelection() {
-			return qp.results
-		}
-		return qp.editor
+	if !a.panels.Focused() && !a.panels.OverlayActive() {
+		return nil
 	}
-	switch p := a.panels.ActivePanel().(type) {
-	case *AGDashboard:
-		// The Always On dashboard is two grids and nothing else, so whichever has the
-		// keyboard is the target; copySelection's DataGrid branch then copies the cell
-		// under the cursor even with no viewer open.
-		return p.grid()
-	case core.ClipboardHost:
-		// A panel names its focused copyable widget, or an explicit nil: the Log
-		// Viewer's filter box, Plan and Live Plan's PlanView, the focused grid of
-		// Plan Compare, Query Store and Replication Monitor, and the Detail
-		// Browser's grid while its viewer is open. Without this the panels'
-		// clipboard was never reached and Ctrl+C there did nothing.
-		return p.FocusedClipboardTarget()
-	}
-	return nil
+	return a.panels.FocusedClipboardTarget()
 }
 
 // gridClipboardTarget is g as a clipboard target, nil for a nil grid. The
@@ -120,46 +81,44 @@ func gridClipboardTarget(g *controls.DataGrid) clipboardTarget {
 	return g
 }
 
-// copySelection runs Copy (Ctrl+C / Edit > Copy): if the resolved target
-// has a selection, its text is sent to the clipboard.
+// copySelection runs Copy (Ctrl+C / Edit > Copy) using the target's native
+// copy contract. The host owns delivery and status, not widget selection rules.
 func (a *App) copySelection() {
-	target := a.activeClipboardTarget()
-	if target == nil {
-		return
+	if text, ok := core.ClipboardCopyText(a.activeClipboardTarget()); ok {
+		a.copyWithStatus(text)
+	} else if t := lineClipboardTarget(a.activeClipboardTarget()); t != nil {
+		a.copyWithStatus(t.CopyLine())
 	}
-	// A focused results grid has no "selection" in the clipboardTarget sense unless
-	// its content viewer is open, but always has a cell or block under its cursor:
-	// copy that, matching its right-click "Copy".
-	if g, ok := target.(*controls.DataGrid); ok && !g.HasSelection() {
-		// A grid with no rows has no cell under its cursor: leave the clipboard alone.
-		if g.SelectedRowCount() > 0 {
-			a.copyWithStatus(g.SelectedCellsText())
-		}
-		return
+}
+
+// lineClipboardTarget is t when Copy and Cut take its current line whole: a
+// non-empty text editor with nothing selected, as in SSMS. nil otherwise.
+func lineClipboardTarget(t clipboardTarget) core.ClipboardLineTarget {
+	if t == nil || t.HasSelection() || !t.CanSelectAll() {
+		return nil
 	}
-	if !target.HasSelection() {
-		return
-	}
-	// A selection can still yield no text: a password field refuses to hand over
-	// its plaintext. Leave the clipboard as it was rather than overwrite it with "".
-	text := target.SelectedText()
-	if text == "" {
-		return
-	}
-	a.writeClipboard(text)
-	a.setStatus("Copied to clipboard")
+	lt, _ := t.(core.ClipboardLineTarget)
+	return lt
 }
 
 // cutSelection runs Cut (Ctrl+X / Edit > Cut): like copySelection, but
 // also removes the selected text from the target.
 func (a *App) cutSelection() {
 	target := a.activeClipboardTarget()
-	if target == nil || !target.HasSelection() {
+	if target == nil {
 		return
+	}
+	cut := target.Cut
+	if !target.HasSelection() {
+		lt := lineClipboardTarget(target)
+		if lt == nil {
+			return
+		}
+		cut = lt.CutLine
 	}
 	// "" means nothing was cut (a password field refuses Cut): keep the clipboard,
 	// report nothing, and tell no dialog its field changed.
-	text := target.Cut()
+	text := cut()
 	if text == "" {
 		return
 	}
@@ -233,12 +192,50 @@ func (a *App) showClipboardMenu(target clipboardTarget, x, y int) {
 	if target == nil {
 		return
 	}
-	a.contextMenu.Show(x, y, controls.ClipboardMenuItems(target, controls.ClipboardActions{
-		Cut:       a.cutSelection,
-		Copy:      a.copySelection,
-		Paste:     a.pasteFromClipboard,
-		SelectAll: a.selectAllInTarget,
-	}))
+	guard := func(action func()) func() {
+		return func() {
+			if a.activeClipboardTarget() == target {
+				action()
+			}
+		}
+	}
+	items := controls.ClipboardMenuItems(target, controls.ClipboardActions{
+		Cut:       guard(a.cutSelection),
+		Copy:      guard(a.copySelection),
+		Paste:     guard(a.pasteFromClipboard),
+		SelectAll: guard(a.selectAllInTarget),
+	})
+	a.clipboardMenuTarget, a.clipboardMenuItems = target, items
+	a.contextMenu.Show(x, y, items)
+}
+
+// ownsClipboardMenu reports whether the shared context menu still holds the
+// items showClipboardMenu built, not a later menu shown over them.
+func (a *App) ownsClipboardMenu() bool {
+	items := a.contextMenu.Items()
+	return len(items) > 0 && len(a.clipboardMenuItems) > 0 &&
+		&items[0] == &a.clipboardMenuItems[0]
+}
+
+// clearClipboardMenu closes a clipboard menu bound to target, for an owner
+// about to be disposed. The menu is reset rather than hidden: Hide keeps the
+// items, whose guarded actions would hold the disposed target alive.
+func (a *App) clearClipboardMenu(target clipboardTarget) {
+	if target == nil || a.clipboardMenuTarget != target {
+		return
+	}
+	if a.ownsClipboardMenu() {
+		*a.contextMenu = controls.ContextMenu{}
+	}
+	a.clipboardMenuTarget, a.clipboardMenuItems = nil, nil
+}
+
+// releaseClipboardMenu forgets the clipboard menu's target once the menu has
+// closed or been replaced; handleKey and handleMouse defer it.
+func (a *App) releaseClipboardMenu() {
+	if a.clipboardMenuTarget != nil && (!a.contextMenu.OverlayActive() || !a.ownsClipboardMenu()) {
+		a.clearClipboardMenu(a.clipboardMenuTarget)
+	}
 }
 
 // openDialogClipboardMenu is a right-click on a dialog's text field: the
@@ -254,5 +251,8 @@ func (a *App) openDialogClipboardMenu(x, y int) bool {
 	}
 	target, _ := a.modals.ClipboardTarget()
 	a.showClipboardMenu(target, x, y)
+	if target != nil {
+		a.contextMenu.MarkContext()
+	}
 	return true
 }

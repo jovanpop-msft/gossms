@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -28,9 +29,7 @@ func buildFileSpec(nameRow, pathRow *propsheet.TextRow, sizeRow, growthRow *prop
 	if name == "" && path == "" && sizeMB == 0 && growthMB == 0 {
 		return nil
 	}
-	if name == "" {
-		name = defaultName
-	}
+	name = cmp.Or(name, defaultName)
 	if path == "" && defaultDir != "" {
 		path = gosmo.JoinServerPath(defaultDir, name+ext)
 	}
@@ -41,8 +40,11 @@ func buildFileSpec(nameRow, pathRow *propsheet.TextRow, sizeRow, growthRow *prop
 // collation), maintenance (recovery model, compatibility level, seeded from
 // model as a bare CREATE DATABASE inherits), and the initial data/log file. It
 // returns the Name field alongside form/apply so the dialog can read it back for
-// the Options/Filegroups pages' dbName lookups and the uniqueness preflight.
-func buildNewDatabaseGeneralPage(sc *db.ServerConn, pf *ndbPrefetch) (*propsheet.Form, propApply, *propsheet.TextRow, func() string) {
+// the Options/Filegroups pages' dbName lookups and the uniqueness preflight, and
+// the owner change as an apply of its own: a login with CREATE ANY DATABASE alone
+// may not set options or add filegroups once the database is another's (Msg 5011,
+// 916), so the dialog runs it after those pages.
+func buildNewDatabaseGeneralPage(sc *db.ServerConn, pf *ndbPrefetch) (form *propsheet.Form, create, setOwner propApply, name *propsheet.TextRow, collationName func() string) {
 	nameField := propsheet.Text("Database name", "", 30)
 	ownerRow := propsheet.Select("Owner", pf.loginNames, indexOf(pf.loginNames, pf.defaultOwner))
 	collationField := propsheet.Text("Collation", "", 30)
@@ -113,15 +115,14 @@ func buildNewDatabaseGeneralPage(sc *db.ServerConn, pf *ndbPrefetch) (*propsheet
 			compatN, _ := strconv.Atoi(compatItems[compatRow.Selected()])
 			opts.CompatLevel = gosmo.CompatibilityLevel(compatN)
 		}
-		if _, err := sc.Server.CreateDatabase(ctx, *opts); err != nil {
-			return err
+		_, err := sc.Server.CreateDatabase(ctx, *opts)
+		return err
+	}
+	applyOwner := func(ctx context.Context) error {
+		if !ownerRow.Dirty() {
+			return nil
 		}
-		if ownerRow.Dirty() {
-			if err := sc.Server.DatabaseRef(name).SetOwner(ctx, ownerRow.Value()); err != nil {
-				return err
-			}
-		}
-		return nil
+		return sc.Server.DatabaseRef(strings.TrimSpace(nameField.Value())).SetOwner(ctx, ownerRow.Value())
 	}
 	// collation is the one the database will be created with: the typed one, else
 	// the server's, which CREATE DATABASE without COLLATE takes.
@@ -131,7 +132,7 @@ func buildNewDatabaseGeneralPage(sc *db.ServerConn, pf *ndbPrefetch) (*propsheet
 		}
 		return serverCollation(sc)
 	}
-	return f, apply, nameField, collation
+	return f, apply, applyOwner, nameField, collation
 }
 
 // buildNewDatabaseOptionsPage builds databaseOptionRows from model's current
@@ -211,10 +212,12 @@ func buildNewDatabaseFilegroupsPage(sc *db.ServerConn, pf *ndbPrefetch, dbName, 
 	}
 
 	nameField := propsheet.Text("New filegroup name", "", 24)
+	nameField.SetValidate(propsheet.NotAdded("filegroup", "Add"))
 	fileNameField := propsheet.Text("First file logical name", "", 24)
 	filePathField := propsheet.Text("First file path", "", 40)
 	fileSizeField := propsheet.Int("First file initial size", 0, 0, 16777216, "MB")
 	fileGrowthField := propsheet.Int("First file growth", 0, 0, 2097151, "MB")
+	refuseUnadded("Add", fileNameField, filePathField, fileSizeField, fileGrowthField)
 
 	hint := propsheet.Hint()
 	var addBtn, removeBtn *widgets.Button
@@ -274,7 +277,7 @@ func buildNewDatabaseFilegroupsPage(sc *db.ServerConn, pf *ndbPrefetch, dbName, 
 		fgRow.SetRows(text, values)
 	}
 	// A filegroup without a first file is created empty, where Read-only and
-	// Default are Msg 5050 — after the database exists (review plan M3).
+	// Default are Msg 5050 — after the database exists.
 	fgRow.ValidateFn = func() error {
 		syncToggles()
 		for _, e := range edits.All() {

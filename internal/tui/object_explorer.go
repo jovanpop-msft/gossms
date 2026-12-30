@@ -34,6 +34,12 @@ type explorerNode struct {
 	// result arriving after a newer fetch started drops itself, and the superseded
 	// fetch is cancelled outright. See latest.
 	load latest
+	// stateLoad is independent: refreshing an in-place label must not cancel
+	// the same node's children read, or accept an older state afterward.
+	stateLoad latest
+	// detailsStale marks a folder a Details invalidation left out of date
+	// without reloading the tree; the next Details drill reloads it first.
+	detailsStale bool
 }
 
 // snapshot returns a detached copy of n carrying only what a loader reads: its
@@ -69,21 +75,45 @@ type ObjectExplorer struct {
 	// pointer, and a reconnect under the same identity costs one spare rebuild.
 	contextConn *db.ServerConn
 	contextDB   string
+	// selectedDB is the database node the selection is on or inside, as of the
+	// last syncActiveDatabase (nil outside every database); row draws it Bold.
+	selectedDB *explorerNode
 
 	// follow is a rename's or Move to Schema's forwarding address (see Follow),
 	// pending until the reload of the folder it names lands.
 	follow *followHint
 
 	// drill is an Object Explorer Details double-click waiting for its folder's
-	// children to load (DrillInto), cleared when the user selects a node.
+	// children to load (DrillInto), cleared on selection or a relevant collapse.
 	drill *drillHint
+	// suppressDetailActivation keeps a drill landing late from activating its
+	// target or switching tabs away from one the user picked meanwhile.
+	suppressDetailActivation bool
 }
 
 // NewObjectExplorer creates the object explorer panel.
 func NewObjectExplorer(app *App) *ObjectExplorer {
 	oe := &ObjectExplorer{app: app, view: controls.NewTreeView()}
+	oe.view.SetHideInactiveSelection(true)
+	oe.view.SetContentLeftPadding(1)
+	// Its right border is the explorer | panels splitter bar (newVerticalSplitter),
+	// whose drag takes every press on it: the scrollbar can't live there.
+	oe.view.SetInsetScrollbar(true)
+	oe.view.SetRootContentLeftPadding(0)
 	oe.view.SetConnectedBranches(oe.connectedBranches())
 	oe.tree = controls.NewTreeModel[*explorerNode](oe.view)
+	collapse := oe.view.OnCollapse
+	oe.view.OnCollapse = func(id controls.TreeNodeID) {
+		if h := oe.drill; h != nil {
+			for n := h.parent; n != nil; n = n.Parent {
+				if n.ID() == id {
+					oe.drill = nil
+					break
+				}
+			}
+		}
+		collapse(id)
+	}
 	oe.tree.Row = oe.row
 	oe.tree.Placeholder = func(*explorerNode) controls.TreeNode {
 		return controls.TreeNode{Label: "Loading...", Icon: oe.icon(nodeData{Type: NodeLoading}, false)}
@@ -93,13 +123,19 @@ func NewObjectExplorer(app *App) *ObjectExplorer {
 	oe.tree.Redirect = oe.redirect
 	oe.tree.OnSelect = oe.handleSelect
 	oe.tree.OnReselect = oe.handleReselect
-	// A retired node's in-flight load is cancelled at once; its Details cache
-	// goes when the rebuild that takes its row off releases it. The release
-	// cancels again: a load started since from a stale row expanded meanwhile.
-	oe.tree.OnRetire = func(n *explorerNode) { n.load.Abandon() }
+	// Retirement ends both the in-flight load and Details ownership before
+	// the tree rebuild. Release cancels again: a stale row could start a load.
+	oe.tree.OnRetire = func(n *explorerNode) {
+		oe.app.forgetListingOwner(n)
+		n.load.Abandon()
+		n.stateLoad.Abandon()
+		oe.app.detailBrowser.Forget([]*explorerNode{n})
+	}
 	oe.tree.OnRelease = func(ns []*explorerNode) {
 		for _, n := range ns {
+			oe.app.forgetListingOwner(n)
 			n.load.Abandon()
+			n.stateLoad.Abandon()
 		}
 		oe.app.detailBrowser.Forget(ns)
 	}
@@ -119,16 +155,42 @@ func NewObjectExplorer(app *App) *ObjectExplorer {
 func (oe *ObjectExplorer) SetBounds(x, y, w, h int)              { oe.view.SetBounds(x, y, w, h) }
 func (oe *ObjectExplorer) Focus(v bool)                          { oe.view.Focus(v) }
 func (oe *ObjectExplorer) DrawOverlay(s tcell.Screen)            { oe.view.DrawOverlay(s) }
-func (oe *ObjectExplorer) HandleKey(ev *tcell.EventKey) bool     { return oe.view.HandleKey(ev) }
 func (oe *ObjectExplorer) HandleMouse(ev *tcell.EventMouse) bool { return oe.view.HandleMouse(ev) }
 
 func (oe *ObjectExplorer) Draw(s tcell.Screen) { oe.view.Draw(s) }
 
+// HandleKey is the tree's. A key that opens the node's context menu
+// (Shift+F10, the Menu key, Ctrl+Space) leaves it on its first item, so
+// Enter acts at once and Down moves to the second — the grids' Ctrl+Space
+// cell menu does the same; a right-click leaves the highlight to the
+// pointer.
+func (oe *ObjectExplorer) HandleKey(ev *tcell.EventKey) bool {
+	menu := oe.app.contextMenu
+	open := menu.OverlayActive()
+	handled := oe.view.HandleKey(ev)
+	if !open && menu.OverlayActive() {
+		hoverFirstItem(menu)
+	}
+	return handled
+}
+
+// hoverFirstItem puts m's keyboard cursor on its first selectable item: not
+// a divider, not disabled (what ContextMenu.SetHover accepts).
+func hoverFirstItem(m *controls.ContextMenu) {
+	for i, it := range m.Items() {
+		if !it.Divider && (it.Enabled == nil || it.Enabled()) {
+			m.SetHover(i)
+			return
+		}
+	}
+}
+
 // syncActiveDatabase rebuilds the tree when the active query panel's
-// connection or database differs from the last call's, so row's emphasis on
-// the active database follows it. App.handleEvent runs it after every event
-// and every drained post — every way that pair changes (tab switch, connect,
-// close, setResult, changeDatabase) — rather than Draw: state is set in the
+// connection or database, or the database the selection is in, differs from
+// the last call's, so row's marks on those databases follow them. App.handleEvent
+// runs it after every event and every drained post — every way they change
+// (tab switch, connect, close, setResult, changeDatabase, a selection move or
+// a reload re-creating the node) — rather than Draw: state is set in the
 // handler, never in Draw (docs/ui-rules.md § Mouse).
 func (oe *ObjectExplorer) syncActiveDatabase() {
 	var conn *db.ServerConn
@@ -138,10 +200,25 @@ func (oe *ObjectExplorer) syncActiveDatabase() {
 			conn, database = qp.conn, qp.database
 		}
 	}
-	if conn != oe.contextConn || database != oe.contextDB {
-		oe.contextConn, oe.contextDB = conn, database
+	var selectedDB *explorerNode
+	if sel, ok := oe.tree.SelectedOwner(); ok {
+		selectedDB = databaseNodeOf(sel)
+	}
+	if conn != oe.contextConn || database != oe.contextDB || selectedDB != oe.selectedDB {
+		oe.contextConn, oe.contextDB, oe.selectedDB = conn, database, selectedDB
 		oe.rebuild()
 	}
+}
+
+// databaseNodeOf is n itself or its nearest ancestor that is a database node,
+// or nil when n is not inside one.
+func databaseNodeOf(n *explorerNode) *explorerNode {
+	for ; n != nil; n = n.Parent {
+		if n.data.Type == NodeDatabase {
+			return n
+		}
+	}
+	return nil
 }
 
 // AddRoot adds a new server root node and selects it, so Object Explorer Details
@@ -159,7 +236,7 @@ func (oe *ObjectExplorer) rebuild() {
 }
 
 func (oe *ObjectExplorer) connectedBranches() bool {
-	return oe.app.cfg.Theme == config.ThemeMC || oe.app.cfg.Theme == config.ThemeMCRetro
+	return oe.app.cfg.TreeStyleFor(oe.app.cfg.Theme) == config.TreeStyleLines
 }
 
 func isFixedExplorerFolder(t NodeType) bool {
@@ -170,7 +247,7 @@ func isFixedExplorerFolder(t NodeType) bool {
 func (oe *ObjectExplorer) icon(data nodeData, expanded bool) rune {
 	style := oe.app.cfg.IconStyle
 	if oe.connectedBranches() && style != config.IconStyleEmoji &&
-		(style != config.IconStyleSymbols || isFixedExplorerFolder(data.Type)) {
+		(style != config.IconStyleSymbols || isFixedExplorerFolder(data.Type) || listsFolder(data)) {
 		return 0
 	}
 	return nodeIcon(data, style, expanded)
@@ -212,6 +289,14 @@ func (oe *ObjectExplorer) RemoveRootByConn(sc *db.ServerConn) {
 // Returns whether a real tree folder was reloaded. An embedded Details view
 // can exist before that folder does and needs its own invalidation on a miss.
 func (oe *ObjectExplorer) ReloadFolders(sc *db.ServerConn, match func(nodeData) bool) bool {
+	var found bool
+	oe.app.detailBrowser.batchInvalidations(oe.app, func() {
+		found = oe.reloadFolders(sc, match)
+	})
+	return found
+}
+
+func (oe *ObjectExplorer) reloadFolders(sc *db.ServerConn, match func(nodeData) bool) bool {
 	for _, r := range oe.tree.Roots() {
 		if r.data.conn != sc {
 			continue
@@ -259,19 +344,23 @@ func (a *App) reloadDatabasesFolder(sc *db.ServerConn) {
 // folder. TableName, AGName, XESession and RGPool each tell apart folders of one
 // type and database with different parents; AgentScheduleID tells apart schedules
 // of one name; ReplPublisher and ReplPublisherDB tell apart a database's
-// subscriptions to two publications of one name. A node type whose name isn't
+// subscriptions to two publications of one name; SSISFolder and SSISProject tell
+// apart the catalog's projects, packages and environments. GroupOf distinguishes schema
+// groups of different object families. A node type whose name isn't
 // its identity adds its key here, so sameNodeAs and sameObject (the selection's
 // survivor) can't disagree; both once missed the schedule id.
 type nodeKey struct {
 	Type                                                       NodeType
+	GroupOf                                                    NodeType
 	DBName, Schema, Name, TableName, AGName, XESession, RGPool string
 	AgentScheduleID                                            int
 	ReplPublisher, ReplPublisherDB                             string
+	SSISFolder, SSISProject                                    string
 }
 
 func (d nodeData) key() nodeKey {
-	return nodeKey{d.Type, d.DBName, d.Schema, d.Name, d.TableName, d.AGName, d.XESession, d.RGPool, d.AgentScheduleID,
-		d.ReplPublisher, d.ReplPublisherDB}
+	return nodeKey{d.Type, d.GroupOf, d.DBName, d.Schema, d.Name, d.TableName, d.AGName, d.XESession, d.RGPool, d.AgentScheduleID,
+		d.ReplPublisher, d.ReplPublisherDB, d.SSISFolder, d.SSISProject}
 }
 
 // sameNodeAs matches, for ReloadFolders, the nodes standing for the same object
@@ -326,6 +415,34 @@ func (oe *ObjectExplorer) RefreshSelected() {
 	oe.Reload(n)
 }
 
+// Invalidation does not disturb tree expansion or retire visible children.
+// The next Details drill reloads the matching folder before trusting its nodes.
+func (oe *ObjectExplorer) staleDetailFolders(match func(*explorerNode) bool, listingChanged bool) {
+	var walk func(*explorerNode)
+	walk = func(n *explorerNode) {
+		if n.Retired() {
+			return
+		}
+		if listingChanged && listingProviderFor(n.data.Type) != nil &&
+			(match(n) || slices.ContainsFunc(n.groups, match)) {
+			n.detailsStale = true
+		}
+		switch n.data.Type {
+		case NodeColumns, NodeViewColumns, NodeKeys, NodeIndexes, NodeStatistics, NodeChecks, NodeTriggers, NodeQueryInsights, NodeUsedBy:
+			if match(n) {
+				n.detailsStale = true
+				return
+			}
+		}
+		for _, child := range n.Children {
+			walk(child)
+		}
+	}
+	for _, root := range oe.tree.Roots() {
+		walk(root)
+	}
+}
+
 // Reload re-reads n: its children if expanded, and its details. It is the one
 // body behind every Refresh (F5, the context menu's, the reload after a write),
 // so what a Refresh releases or re-reads is done once, here.
@@ -344,10 +461,10 @@ func (oe *ObjectExplorer) RefreshSelected() {
 //   - in the Always On subtree, the cached peer connect failures are dropped
 //     (forgetPeerFailuresForRefresh).
 //
-// And two node-level ones: the Resource Governor and Database Mail nodes' labels
-// carry their state, which Management's loader reads, so a Refresh of the node
-// itself re-reads it in place (refreshResourceGovernorLabel,
-// refreshDatabaseMailLabel), or a change from a query window would show only
+// And the node-level ones: the Policy Management, Resource Governor and Database
+// Mail nodes' labels carry their state, which Management's loader reads, so a
+// Refresh of the node itself re-reads it in place (refreshPolicyManagementLabel,
+// refreshResourceGovernorLabel, refreshDatabaseMailLabel), or a change from a query window would show only
 // after a Refresh of Management.
 func (oe *ObjectExplorer) Reload(n *explorerNode) {
 	if n != nil && n.data.Type == NodeSchemaGroup {
@@ -358,35 +475,94 @@ func (oe *ObjectExplorer) Reload(n *explorerNode) {
 	if n == nil || n.Retired() {
 		return
 	}
+	// A database node keeps the state its parent's listing read: its Refresh
+	// reads that state first and then reloads once, from the fresh state
+	// (refreshDatabaseState), so neither pane shows the stale one meanwhile.
+	if n.data.Type == NodeDatabase || n.data.Type == NodeDatabaseSnapshot {
+		oe.app.refreshDatabaseState(n)
+		return
+	}
+	// A group node likewise carries its role in its label.
+	if n.data.Type == NodeAvailabilityGroup {
+		oe.app.refreshAGRole(n, func() { oe.reload(n, nil) })
+		return
+	}
+	oe.reload(n, nil)
+}
+
+// reload is Reload past a database node's state read. also runs inside the
+// same invalidation batch, before n's own invalidation.
+func (oe *ObjectExplorer) reload(n *explorerNode, also func()) {
+	oe.app.detailBrowser.batchInvalidations(oe.app, func() {
+		if also != nil {
+			also()
+		}
+		oe.app.retireListings(func(owner *explorerNode) bool {
+			return owner == n || resolveConn(owner) == resolveConn(n) && owner.data.key() == n.data.key()
+		})
+		oe.app.detailBrowser.Invalidate(oe.app, n)
+		if !slices.Contains(oe.app.listings.reloads, n) {
+			oe.app.listings.reloads = append(oe.app.listings.reloads, n)
+		}
+	})
+}
+
+// resetChildren drops n's children for the tree to load again, now if n is
+// expanded, else on its next expansion.
+func (oe *ObjectExplorer) resetChildren(n *explorerNode) {
+	n.flat = nil
+	// A collapsed reload starts no replacement fetch to supersede the old one.
+	n.load.Abandon()
+	oe.tree.Reload(n)
+}
+
+// Called only after every invalidation in the outer write/refresh batch.
+func (oe *ObjectExplorer) reloadTree(n *explorerNode) {
 	sc := resolveConn(n)
 	if n.data.Type == NodeServer && sc != nil {
-		sc.ClearCapabilityCache()
-		if sel := oe.Selected(); sel != nil {
-			oe.app.primeDatabaseCapabilities(sel)
-		}
-		if sc.Server != nil {
-			oe.app.safego("re-reading server capabilities", func() { sc.ProbeCapabilities(sc.Server.Context()) })
-		}
+		oe.app.rereadRights(sc)
 	}
 	forgetPeerFailuresForRefresh(sc, n)
+	// A refreshed database folder re-lists its databases' states, so each
+	// one's access answer, probed in the old state, is asked again.
+	if sc != nil && (n.data.Type == NodeDatabases || n.data.Type == NodeSystemDatabases ||
+		n.data.Type == NodeDatabaseSnapshots) {
+		for _, c := range n.Children {
+			if c.data.Type == NodeDatabase || c.data.Type == NodeDatabaseSnapshot {
+				sc.ForgetDatabaseCapabilities(c.data.DBName)
+			}
+		}
+	}
 	if n.data.Type == NodeResourceGovernor && sc != nil {
 		oe.app.refreshResourceGovernorLabel(sc)
+	}
+	if n.data.Type == NodePolicyManagement && sc != nil {
+		oe.app.refreshPolicyManagementLabel(sc)
 	}
 	if n.data.Type == NodeDatabaseMail && sc != nil {
 		oe.app.refreshDatabaseMailLabel(sc)
 	}
-	n.flat = nil
-	oe.tree.Reload(n)
-	oe.app.detailBrowser.Invalidate(oe.app, n)
+	oe.resetChildren(n)
+	// Legacy loaders retain their lazy-drill retry marker. Shared providers
+	// already replace the listing through this explicit tree reload.
+	oe.staleDetailFolders(func(owner *explorerNode) bool { return owner == n }, false)
+	if n.data.Type == NodeUsedBy {
+		// The tree reload already replaces this exact dependency snapshot.
+		n.detailsStale = false
+	}
 }
 
-// SetChildren installs the loaded children for a node, from the background-load
-// callback on the UI goroutine, and rebuilds the flat view. IDs are allocated
+// SetChildren installs a node's children on the UI goroutine and rebuilds
+// the flat view. IDs are allocated
 // there (controls.TreeModel.SetChildren), not during the fetch, since the
 // allocation mutates shared state. A retired node takes nothing.
 func (oe *ObjectExplorer) SetChildren(n *explorerNode, children []*explorerNode) {
 	if !oe.tree.SetChildren(n, children) {
 		return
+	}
+	if n.data.Type == NodeUsedBy && len(children) == 1 && children[0].data.Type == NodeError {
+		// A loaded error is not a dependency snapshot that Details can drill.
+		n.detailsStale = true
 	}
 	if groupedFolderTypes[n.data.Type] {
 		n.flat = children
@@ -459,12 +635,15 @@ func (f *followHint) target(prev *explorerNode, shown map[*explorerNode]bool) *e
 }
 
 // renamedKey is n's key once its object is renamed to newName. A database
-// node carries its name in DBName too.
+// node carries its name in DBName too, and a catalog folder in SSISFolder.
 func renamedKey(n nodeData, newName string) nodeKey {
 	k := n.key()
 	k.Name = newName
-	if n.Type == NodeDatabase {
+	switch n.Type {
+	case NodeDatabase:
 		k.DBName = newName
+	case NodeSSISFolder:
+		k.SSISFolder = newName
 	}
 	return k
 }
@@ -537,8 +716,8 @@ func (oe *ObjectExplorer) row(n *explorerNode, depth int) controls.TreeNode {
 		label = "/ " + label
 		icon = 0
 	} else if mc && (style == config.IconStyleSymbols || style == config.IconStylePortable) {
-		if (style == config.IconStyleSymbols && isFixedExplorerFolder(n.data.Type)) ||
-			(style == config.IconStylePortable && hasKids) {
+		if (style == config.IconStyleSymbols && (isFixedExplorerFolder(n.data.Type) || listsFolder(n.data))) ||
+			(style == config.IconStylePortable && (hasKids || listsFolder(n.data))) {
 			label = "/" + label
 		}
 		if style == config.IconStylePortable && n.data.Type == NodeEventSession && !n.data.IsEnabled {
@@ -551,6 +730,7 @@ func (oe *ObjectExplorer) row(n *explorerNode, depth int) controls.TreeNode {
 		IconText: nodeIconText(icon, style),
 		Dim:      n.data.dimmed(),
 		Emphasis: current,
+		Bold:     n == oe.selectedDB,
 		HasKids:  hasKids,
 	}
 }
@@ -569,12 +749,14 @@ func (oe *ObjectExplorer) handleActivate(id controls.TreeNodeID) bool {
 		return false
 	}
 	switch n.data.Type {
+	case NodeQueryInsightsView:
+		return oe.app.openQueryInsightsView(n)
 	case NodeSQLServerLog, NodeAgentErrorLog:
 		sc := resolveConn(n)
 		if sc == nil {
 			return false
 		}
-		oe.app.showLogViewerFor(sc, n.data.LogType, n.data.LogNumber)
+		oe.app.showLogViewerFor(sc, n.data.logFileRef())
 		return true
 	case NodeQueryStoreReport:
 		sc := resolveConn(n)
@@ -614,6 +796,7 @@ func (oe *ObjectExplorer) handleActivate(id controls.TreeNodeID) bool {
 }
 
 func (oe *ObjectExplorer) handleSelect(n *explorerNode) {
+	oe.app.schemaMoveRun.Abandon()
 	oe.follow = nil // the user moved on; the selection is no longer the write's
 	oe.drill = nil
 	oe.app.onNodeSelected(n)
@@ -626,7 +809,16 @@ func (oe *ObjectExplorer) handleReselect(from, n *explorerNode) {
 	if f := oe.follow; f != nil && from == f.from {
 		f.parked = n
 	}
+	h := oe.drill
+	rebind := h != nil && h.source != nil && h.source == oe.app.detailBrowser &&
+		from.data.Type == NodeSchemaGroup && n.data.Type == NodeSchemaGroup &&
+		from.Parent == h.parent && n.Parent == h.parent && sameObject(from, n) &&
+		h.source.grid.SelectedRow() == h.sourceRow && h.source.rowRevision == h.sourceRevision
 	oe.app.onNodeReselected(from, n)
+	if rebind && oe.drill == h {
+		// The same schema's replacement is not a user change of drill source.
+		h.sourceRow, h.sourceRevision = h.source.grid.SelectedRow(), h.source.rowRevision
+	}
 }
 
 func (oe *ObjectExplorer) handleRightClick(id controls.TreeNodeID, x, y int) {

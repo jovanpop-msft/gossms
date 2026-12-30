@@ -29,7 +29,6 @@ func (a *App) activateObjectExplorerDetails() {
 		idx = a.panels.AddPanel(a.detailBrowser)
 	}
 	a.panels.SetActiveIndex(idx)
-	a.syncActivePanelFocus()
 }
 
 // showQueryList runs Tools > Query List.
@@ -78,7 +77,7 @@ func (a *App) showActivityMonitorFor(sc *db.ServerConn) {
 // Logs folders, and each log-file leaf. One panel per server, like
 // showActivityMonitorFor: a second log file re-points the existing panel rather
 // than accumulating a tab per archive, as SSMS's viewer does.
-func (a *App) showLogViewerFor(sc *db.ServerConn, logType gosmo.ErrorLogType, logNum int) {
+func (a *App) showLogViewerFor(sc *db.ServerConn, ref logFileRef) {
 	if !a.requireConn(sc) {
 		return
 	}
@@ -87,12 +86,9 @@ func (a *App) showLogViewerFor(sc *db.ServerConn, logType gosmo.ErrorLogType, lo
 		return ok && lv.conn == sc
 	})
 	if idx < 0 {
-		lv := NewLogViewer(a, sc, logType, logNum)
-		idx = a.panels.AddPanel(lv)
-		lv.Load()
-	} else {
-		a.panels.PanelAt(idx).(*LogViewer).ShowLog(logType, logNum)
+		idx = a.panels.AddPanel(NewLogViewer(a, sc, ref.Type, ref.Num))
 	}
+	a.panels.PanelAt(idx).(*LogViewer).ShowLogs(ref.Type, []logFileRef{ref})
 	a.panels.SetActiveIndex(idx)
 	a.focusPanels()
 }
@@ -154,12 +150,12 @@ func (a *App) openXEventViewer(sc *db.ServerConn, scope xeScope, session, target
 	if idx < 0 {
 		v := NewXEventViewer(a, sc, session, target, live)
 		v.scope = scope
-		v.profiler = profiler
+		v.setProfiler(profiler)
 		idx = a.panels.AddPanel(v)
 		// After AddPanel: the connect callback checks panelHosted.
 		a.connectXEventViewer(v)
 	} else if profiler {
-		a.panels.PanelAt(idx).(*XEventViewer).profiler = true
+		a.panels.PanelAt(idx).(*XEventViewer).setProfiler(true)
 	}
 	a.panels.SetActiveIndex(idx)
 	a.focusPanels()

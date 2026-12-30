@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v3"
 	gosmo "github.com/radix29/gosmo"
+	"github.com/radix29/tuikit/tuikittest"
 	"github.com/radix29/tuikit/widgets"
 )
 
@@ -17,7 +19,9 @@ import (
 // request snapshots.
 func restoreFormWithOptions() *RestoreDialog {
 	d := restoreForm()
-	d.rbRecovery = widgets.NewRadioBox("Recovery Options:", []string{"WITH RECOVERY", "WITH NORECOVERY", "WITH STANDBY"})
+	d.rbRecovery = widgets.NewRadioBox("Recovery Options:", nil)
+	d.recoveryChoice = widgets.BindRadioBox(d.rbRecovery,
+		[]gosmo.RestoreRecovery{gosmo.RestoreWithRecovery, gosmo.RestoreWithNoRecovery, gosmo.RestoreWithStandBy}, restoreRecoveryLabel)
 	d.cbReplace = widgets.NewCheckBox("Replace")
 	d.cbVerify = widgets.NewCheckBox("Verify")
 	d.cbClose = widgets.NewCheckBox("Close")
@@ -28,14 +32,40 @@ func restoreFormWithOptions() *RestoreDialog {
 
 // pickHistory puts hist behind the Backup History source and selects entry i.
 func pickHistory(d *RestoreDialog, hist []*gosmo.BackupInfo, i int) {
-	d.history = hist
-	labels := make([]string, len(hist))
-	for j := range hist {
-		labels[j] = "set"
-	}
-	d.ddHistSet = widgets.NewDropDown("Backup Set: ", labels, 48)
+	d.historyChoice.SetValues(hist)
 	d.rbSource.SetSelected(1)
 	d.ddHistSet.SetSelected(i)
+}
+
+func TestRestoreHistoryBindingSeparatesPlanAndDuplicateLabels(t *testing.T) {
+	d := restoreFormWithOptions()
+	first := &gosmo.BackupInfo{BackupSetID: 7, DeviceName: `E:\first\same.bak`, Position: 2}
+	second := &gosmo.BackupInfo{BackupSetID: 42, DeviceName: `E:\second\same.bak`, Position: 5}
+	if restoreHistoryLabel(first) != restoreHistoryLabel(second) {
+		t.Fatal("setup: expected duplicate display labels")
+	}
+	d.rbSource.SetSelected(1)
+	d.historyChoice.SetValues([]*gosmo.BackupInfo{second, nil, first})
+	d.ddHistSet.Focus(true)
+	d.ddHistSet.HandleKey(key(tcell.KeyF4))
+	d.ddHistSet.HandleKey(key(tcell.KeyDown))
+	if !d.planPicked() || d.historyPick() != nil {
+		t.Fatal("a present plan choice was confused with the first backup or absence")
+	}
+	d.ddHistSet.HandleKey(key(tcell.KeyDown))
+	src := d.sourceForRestore()
+	if d.planPicked() || d.historyPick() != first || src.setNumber != 2 ||
+		!slices.Equal(src.devices, []string{first.DeviceName}) {
+		t.Fatal("duplicate labels or reordered plan retargeted the restore")
+	}
+	d.historyChoice.SetValues([]*gosmo.BackupInfo{second})
+	if d.planPicked() || d.historyPick() != second || d.sourceForRestore().setNumber != 5 {
+		t.Fatal("source replacement retained a stale plan/backup")
+	}
+	d.historyChoice.SetValues(nil)
+	if d.planPicked() || d.historyPick() != nil || len(d.sourceForRestore().devices) != 0 {
+		t.Fatal("an empty history became a plan or retained an old device")
+	}
 }
 
 // A backup striped over two files is one history entry, and the restore has
@@ -129,6 +159,94 @@ func fileListOnlyResponse(rows ...[]driver.Value) fakeResponse {
 	return fakeResponse{match: "RESTORE FILELISTONLY", cols: len(names), colNames: names, rows: rows}
 }
 
+func TestStartRestoreKeepsOptionsDuringTargetCheck(t *testing.T) {
+	path := `E:\b\app.bak`
+	stop := errors.New("stop at verify")
+	sc, inst := newGConn(t,
+		fakeResponse{match: "FROM sys.databases"},
+		headerOn(path, 1),
+		fakeResponse{match: "RESTORE VERIFYONLY", err: stop},
+	)
+	app := newTestApp()
+	d := NewRestoreDialog(app)
+	d.show(nil, "AppDB")
+	d.sc = sc
+	d.fFile.SetValue(path)
+	d.cbVerify.SetChecked(true)
+	d.startRestore()
+	for deadline := time.Now().Add(5 * time.Second); !app.hasPending(); {
+		if time.Now().After(deadline) {
+			t.Fatal("target check did not queue completion")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	d.cbVerify.SetChecked(false)
+	app.drainPending()
+	tasks := app.tasks.All()
+	if len(tasks) != 1 {
+		t.Fatalf("expected one restore task: %s", d.status)
+	}
+	drainUntil(t, app, func() bool { return tasks[0].Done }, "restore reaches verification")
+	if !errors.Is(tasks[0].Err, stop) {
+		t.Fatalf("restore did not stop at the requested verification: %v; %v", tasks[0].Err, inst.Queries())
+	}
+}
+
+func TestRestoreOverwriteConfirmationKeepsSubmittedOptions(t *testing.T) {
+	path := `E:\b\app.bak`
+	stop := errors.New("stop at verify")
+	sc, _ := newGConn(t, agentDatabaseListResponse(), headerOn(path, 1),
+		fakeResponse{match: "RESTORE VERIFYONLY", err: stop})
+	app := newTestApp()
+	d := NewRestoreDialog(app)
+	d.show(nil, "appdb")
+	d.sc = sc
+	d.fFile.SetValue(path)
+	d.startRestore()
+	drainUntil(t, app, app.confirmTypedDialog().Visible, "the overwrite confirmation")
+	d.cbVerify.SetChecked(false)
+	for _, r := range "appd" {
+		app.confirmTypedDialog().HandleKey(tcell.NewEventKey(tcell.KeyRune, string(r), tcell.ModNone))
+	}
+	app.confirmTypedDialog().HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	tasks := app.tasks.All()
+	if len(tasks) != 1 {
+		t.Fatalf("the confirmation did not start one restore: %d tasks, status %q", len(tasks), d.status)
+	}
+	drainUntil(t, app, func() bool { return tasks[0].Done }, "restore reaches verification")
+	if !errors.Is(tasks[0].Err, stop) {
+		t.Fatalf("the confirmed restore lost its submitted verification: %v", tasks[0].Err)
+	}
+}
+
+func TestRestoreProgressSurvivesQueuedAnalyze(t *testing.T) {
+	path := `E:\b\app.bak`
+	sc, _ := newGConn(t, headerOn(path, 1), fileListOnlyResponse(
+		[]driver.Value{"AppDB", `D:\SQL\AppDB.mdf`, "D", "PRIMARY", int64(1), int64(0)},
+	))
+	app := newTestApp()
+	screen := tuikittest.NewScreen(100, 40)
+	d := withScreen(NewRestoreDialog(app), screen)
+	d.show(nil, "AppDB")
+	d.sc = sc
+	d.fFile.SetValue(path)
+	d.analyze()
+	for deadline := time.Now().Add(5 * time.Second); !app.hasPending(); {
+		if time.Now().After(deadline) {
+			t.Fatal("Analyze never posted its result")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	task, _ := app.tasks.Start(t.Context(), "Restore AppDB")
+	d.showProgress(task, "AppDB", path)
+	app.drainPending()
+	d.Draw(screen)
+	if screen.RowOf("Restore Database - Progress") < 0 || screen.RowOf("[ Cancel ]") < 0 {
+		t.Fatalf("Analyze replaced the running Restore view:\n%s", screen.Snapshot())
+	}
+}
+
 // The statement a restore from a striped, appended history entry builds:
 // every read and the RESTORE itself name both stripes, and the set is the
 // entry's own position.
@@ -146,12 +264,12 @@ func TestBuildRestoreOptionsForAStripedHistoryEntry(t *testing.T) {
 		),
 	)
 	d := restoreFormWithOptions()
-	// The dialog's connection, so relocAuto's default directories are the
+	// The dialog's connection, so automatic relocation's default directories are the
 	// server's (restoreRequest snapshots them through defaultDirs).
 	d.sc = sc
 	entry := &gosmo.BackupInfo{DeviceName: `E:\b\s1.bak`, Devices: []string{`E:\b\s1.bak`, `E:\b\s2.bak`}, Position: 3}
 	pickHistory(d, []*gosmo.BackupInfo{entry}, 0)
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 
 	req := d.restoreRequest(d.sourceForRestore(), "AppDB_Copy")
 	ropts, err := buildRestoreOptions(context.Background(), sc.Server, req)
@@ -199,9 +317,10 @@ func TestRestoreKeepsTheServerItStartedOn(t *testing.T) {
 	d.app, d.sc = app, sc1
 	d.fFile.SetValue(`E:\b\app.bak`)
 	d.cbVerify.SetChecked(true)
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 
-	d.beginRestore(d.sourceForRestore(), "AppDB_Copy")
+	d.beginRestore(d.restoreRequest(d.sourceForRestore(), "AppDB_Copy"))
+	task := app.tasks.All()[0]
 	deadline := time.Now().Add(5 * time.Second)
 	for len(inst1.Statements()) == 0 {
 		if time.Now().After(deadline) {
@@ -212,15 +331,15 @@ func TestRestoreKeepsTheServerItStartedOn(t *testing.T) {
 	d.sc = sc2 // what show(sc2) does
 	close(verifying)
 
-	for !d.task.Done {
+	for !task.Done {
 		if time.Now().After(deadline) {
 			t.Fatal("the restore task never finished")
 		}
 		app.drainPending()
 		time.Sleep(time.Millisecond)
 	}
-	if !errors.Is(d.task.Err, stop) {
-		t.Errorf("task error = %v, want the scripted file-list failure", d.task.Err)
+	if !errors.Is(task.Err, stop) {
+		t.Errorf("task error = %v, want the scripted file-list failure", task.Err)
 	}
 	if got := inst1.Reads("RESTORE"); len(got) != 2 {
 		t.Errorf("the first server got %d RESTORE reads, want HEADERONLY and FILELISTONLY: %q", len(got), got)
@@ -230,7 +349,7 @@ func TestRestoreKeepsTheServerItStartedOn(t *testing.T) {
 	}
 }
 
-// M7: Verify checks the set being restored, not VERIFYONLY's default of set 1
+// Verify checks the set being restored, not VERIFYONLY's default of set 1
 // — on a file appended to, the oldest backup — and asks for CHECKSUM exactly
 // when that set has checksums (the server refuses it on one without).
 func TestRestoreVerifiesTheSetBeingRestored(t *testing.T) {
@@ -259,19 +378,20 @@ func TestRestoreVerifiesTheSetBeingRestored(t *testing.T) {
 			d.app, d.sc = app, sc
 			pickHistory(d, []*gosmo.BackupInfo{{DeviceName: `E:\b\app.bak`, Position: 2}}, 0)
 			d.cbVerify.SetChecked(true)
-			d.rbReloc.SetSelected(relocAuto)
+			d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 
-			d.beginRestore(d.sourceForRestore(), "AppDB_Copy")
+			d.beginRestore(d.restoreRequest(d.sourceForRestore(), "AppDB_Copy"))
+			task := app.tasks.All()[0]
 			deadline := time.Now().Add(5 * time.Second)
-			for !d.task.Done {
+			for !task.Done {
 				if time.Now().After(deadline) {
 					t.Fatal("the restore task never finished")
 				}
 				app.drainPending()
 				time.Sleep(time.Millisecond)
 			}
-			if !errors.Is(d.task.Err, stop) {
-				t.Fatalf("task error = %v, want the scripted file-list failure", d.task.Err)
+			if !errors.Is(task.Err, stop) {
+				t.Fatalf("task error = %v, want the scripted file-list failure", task.Err)
 			}
 			stmts := inst.Statements()
 			if len(stmts) != 1 || !strings.Contains(stmts[0], "RESTORE VERIFYONLY") || !strings.HasSuffix(strings.TrimSpace(stmts[0]), tc.want) {
@@ -302,7 +422,7 @@ func TestBuildRestoreOptionsForALogSet(t *testing.T) {
 	full := &gosmo.BackupInfo{DeviceName: `E:\b\app.bak`, Position: 1, SetType: gosmo.BackupSetDatabase}
 	log := &gosmo.BackupInfo{DeviceName: `E:\b\app.bak`, Position: 2, SetType: gosmo.BackupSetLog}
 	pickHistory(d, []*gosmo.BackupInfo{full, log}, 1)
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 
 	req := d.restoreRequest(d.sourceForRestore(), "AppDB_Copy")
 	ropts, err := buildRestoreOptions(context.Background(), sc.Server, req)

@@ -3,6 +3,7 @@ package tui
 import (
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/radix29/gossms/internal/sqltext"
 	"github.com/radix29/gossms/internal/tui/sqlparse"
@@ -14,8 +15,10 @@ import (
 // sourceComplete reports a keyword-only position, where catalog identifiers
 // are not valid continuations. With an open '[' at from (prefix is what
 // follows it), only a data-type position answers, with its user-defined
-// types: no keyword or system type is written bracketed.
-func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, query *sqlparse.Query, from, cursor int, prefix string) (items []editor.CompletionItem, sourceComplete bool) {
+// types: no keyword or system type is written bracketed. doc is the whole
+// document buf (cut at the statement's end) begins: a template looks past the
+// statement, at the rest of the line and an END already written.
+func (p *QueryPanel) keywordCandidates(buf, doc []rune, tokens []sqlparse.Token, query *sqlparse.Query, from, cursor int, prefix string) (items []editor.CompletionItem, sourceComplete bool) {
 	bracket := from < len(buf) && buf[from] == '['
 	if sqlparse.HasSigil(prefix) || from < len(buf) && buf[from] == '"' ||
 		cursor < len(buf) && (sqltext.IsWordContinue(buf[cursor]) || buf[cursor] == '.') {
@@ -29,7 +32,9 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 	if columnType || ddlAction == "CREATE" && ddlType == "TABLE" {
 		userTypes = p.ddlTypes()
 	}
-	if ddlAction == "CREATE" && ddlType == "TABLE" {
+	// Inside a CHECK, DEFAULT or computed column, CAST(x AS ‸) and DATEADD(‸ have
+	// their answer already.
+	if ddlAction == "CREATE" && ddlType == "TABLE" && !(cc.only && len(cc.choices) > 0) {
 		if types, inside := ddlColumnTypeChoices(ddlTail, userTypes); inside {
 			cc.only, cc.choices, columnType = true, types, true
 		}
@@ -38,7 +43,7 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 		return nil, false
 	}
 	// CREATE OR ALTER (2016 SP1) and DROP … IF EXISTS (2016) are at the
-	// supported floor (docs/open-threads.md § Version support), so every
+	// supported floor (docs/testing.md § Version support), so every
 	// server is offered both; the WINDOW clause is SQL Server 2022's, gated
 	// with the builtins (builtinDefinitions).
 	f := cc.frame
@@ -60,21 +65,44 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 	s := keywordScope{buf: buf, from: from, fabric: fabric, cc: cc, f: f, clause: cc.clause,
 		statement: statement, statementStart: statementStart, ddlAction: ddlAction, ddlTail: ddlTail}
 	clause := cc.clause
+	control := false
+	templateTokens := f.tokens // what a completed keyword's template follows
 	if cc.only {
 		s.choices, s.sourceComplete = cc.choices, true
+	} else if choices, closed, ok := parenOperandChoices(tokens, from, ddlType, fabric); ok {
+		s.choices, s.sourceComplete, s.ended = choices, true, closed
+	} else if len(cc.caseNext) > 0 {
+		s.choices, s.sourceComplete = slices.Clone(cc.caseNext), true
 	} else if cc.caseDepth > 0 && clause != "WHEN" || cc.parenthesized {
 		return nil, false
 	} else if len(f.tokens) == 0 {
 		if f.window {
 			s.choices = []string{"PARTITION BY", "ORDER BY"}
+			if f.partitionOnly {
+				s.choices = s.choices[:1]
+			}
+		} else if choices, operator, ok := setOperandChoices(tokens, f.start, fabric); ok {
+			// A word typed after UNION starts the operand's own query.
+			s.choices, s.sourceComplete, templateTokens = choices, true, operator
 		} else if !f.predicate {
 			s.choices = statementKeywordChoices(fabric)
 		}
+	} else if choices, ok := controlBodyChoices(buf, f.tokens, from, fabric, ddlType == "FUNCTION"); ok && !f.window {
+		// A statement starts here: a table name cannot.
+		s.choices, s.sourceComplete = choices, true
+		control = keywordIs(f.tokens[len(f.tokens)-1], "ELSE")
+	} else if choices, only, ok := statementFollowChoices(f.tokens, fabric); ok && !f.window {
+		s.choices, s.sourceComplete = choices, only
+	} else if choices, ok := windowFrameChoices(buf, f.tokens); ok && f.window && f.framed {
+		s.choices, s.sourceComplete = choices, true
 	} else {
 		s.last = f.tokens[len(f.tokens)-1]
 		expressionStart := s.last.Start
 		if clause == "SELECT" && s.last.Kind == sqlparse.TokenStar {
 			expressionStart = cc.clauseStart
+		}
+		if clause == "OUTPUT" {
+			expressionStart = max(expressionStart, cc.clauseStart)
 		}
 		s.complete, s.tail = keywordExpressionComplete(buf, expressionStart, from, clause)
 		s.sourceComplete = s.complete && (clause == "FROM" || clause == "JOIN")
@@ -83,10 +111,19 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 		if fabric && cc.selectStart < 0 && s.complete && (clause == "FROM" || clause == "ON") {
 			s.choices = append(s.choices, "SELECT")
 		}
-		s.trailingClauseChoices()
+		// "SELECT *| FROM t": the block's own FROM follows, so nothing may end
+		// it here.
+		if clause != "SELECT" || !keywordNextIs(buf, cursor, "FROM") {
+			s.trailingClauseChoices()
+		}
+		// A star takes no alias: a comma or the next clause, never a name.
+		if clause == "SELECT" && s.last.Kind == sqlparse.TokenStar && s.complete {
+			s.sourceComplete = true
+		}
 	}
 
-	if predicateClause(clause) && (clause != "QUALIFY" || fabric) {
+	// After ELSE a statement starts: "SET NOCOUNT ON ELSE" has no join ON.
+	if predicateClause(clause) && (clause != "QUALIFY" || fabric) && !control && len(cc.caseNext) == 0 && !(cc.only && len(cc.choices) > 0) {
 		var only bool
 		s.choices, _, only = predicateChoices(buf, cc.clauseStart, from, s.choices)
 		s.sourceComplete = s.sourceComplete || only
@@ -131,15 +168,67 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 		if (word == "ASC" || word == "DESC") && (nextWord == "ASC" || nextWord == "DESC") {
 			nextIsWord = true
 		}
-		if columnType && (label == "NULL" || label == "NOT NULL") && (nextWord == "NULL" || nextWord == "NOT") {
+		if columnType && (label == "NULL" || label == "NOT NULL") && (nextWord == "NULL" || nextWord == "NOT" || nextWord == "MASKED") {
+			continue
+		}
+		if columnType && (label == "MASKED" || strings.HasPrefix(label, "'")) {
+			if strings.HasPrefix(strings.ToUpper(label), prefixUpper) && !nextIsWord && nextToken.Kind != sqltext.KindString &&
+				(label == "MASKED" || strings.HasSuffix(strings.TrimRightFunc(string(buf[:from]), unicode.IsSpace), "=")) {
+				// MASKED reopens on the mask functions its FUNCTION = takes (DROP
+				// MASKED takes none); a mask is the only thing there, so Enter
+				// commits it.
+				item := editor.CompletionItem{Text: label, Label: label, Detail: "mask function"}
+				if label == "MASKED" {
+					item.Detail, item.Soft = "keyword", prefix == ""
+					drop := false // the word before is DROP
+					for _, tok := range tokens {
+						if tok.Start >= from {
+							break
+						}
+						drop = keywordIs(tok, "DROP")
+					}
+					if !drop {
+						item.Text, item.CursorOffset, item.Reopen = "MASKED WITH (FUNCTION = )", -1, true
+					}
+				}
+				items = append(items, item)
+			}
+			continue
+		}
+		if label == securityPredicateLabel {
+			if strings.HasPrefix("SECURITY PREDICATE", prefixUpper) && completionLineTailEmpty(doc, cursor) {
+				_, unit := p.completionIndent(buf, from)
+				body := strings.ReplaceAll(strings.ReplaceAll(securityPredicateTemplate, "\n", "\n"+externalLineIndent(doc, cursor)), "\t", unit)
+				caret := strings.Index(body, "|")
+				items = append(items, editor.CompletionItem{Text: body[:caret] + body[caret+1:], Label: label, Detail: "keyword",
+					CursorOffset: -(len(body) - caret - 1), Soft: prefix == ""})
+			}
 			continue
 		}
 		if !strings.HasPrefix(strings.ToUpper(label), prefixUpper) || !function && (blocked[word] || nextIsWord) {
 			continue
 		}
+		if label == "EXTERNAL DATA SOURCE" || label == "EXTERNAL FILE FORMAT" || label == "EXTERNAL" {
+			create := keywordIs(s.last, "CREATE")
+			if create && (label == "EXTERNAL") == externalKindFollows(buf, cursor) {
+				continue
+			}
+			if label == "EXTERNAL" {
+				items = append(items, editor.CompletionItem{Text: label, Label: label, Detail: "keyword", AppendSpace: true, Soft: prefix == ""})
+				continue
+			}
+			_, unit := p.completionIndent(buf, cursor)
+			if item, ok := externalDDLKeyword(buf, cursor, prefix, label, keywordIs(s.last, "DROP"), create, unit); ok {
+				items = append(items, item)
+			}
+			continue
+		}
 		text := label
-		if cc.apply && label == "VALUES" {
-			items = append(items, editor.CompletionItem{Text: "(VALUES ())", Label: label, Detail: "table-valued constructor", CursorOffset: -2})
+		if s.sourceFunctions && label == "VALUES" {
+			// A derived table needs its alias, and VALUES its column names: three
+			// rows of three columns to fill, the caret in the first cell.
+			items = append(items, editor.CompletionItem{Text: valuesSourceTemplate, Label: label, Detail: "table-valued constructor",
+				CursorOffset: -len(valuesSourceTemplate[len("(VALUES ("):])})
 			continue
 		}
 		if function {
@@ -152,7 +241,11 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 			kind := completionBuiltins[label].kind
 			window := !columnType && (clause == "QUALIFY" || kind&builtinWindow != 0 && kind&builtinAggregate == 0 &&
 				(!fabric || kind&builtinFabricAggregate == 0))
-			items = append(items, completionCallItem(buf, cursor, label, detail, window))
+			item := fabricExists(completionCallItem(buf, cursor, label, detail, window), fabric)
+			if s.starModifiers && (label == "EXCLUDE" || label == "REPLACE" || label == "RENAME") {
+				item.Detail, item.Soft = "keyword", prefix == ""
+			}
+			items = append(items, item)
 			continue
 		}
 		if phrase {
@@ -162,27 +255,143 @@ func (p *QueryPanel) keywordCandidates(buf []rune, tokens []sqlparse.Token, quer
 		if s.jsonOptions && f.tokens[len(f.tokens)-1].Kind != sqlparse.TokenComma {
 			text, before = ", "+text, s.jsonBefore
 		}
+		// Templates write whole lines, so only at the end of one; a fully typed
+		// word is Soft there (Enter breaks the line, Tab expands).
+		templateSoft := prefix == "" || strings.EqualFold(prefix, label)
+		lineEnd := completionLineTailEmpty(doc, cursor)
+		if template, ok := statementTemplates[label]; ok && text == label && len(f.tokens) == 0 && lineEnd {
+			// The whole statement, as CASE expands: the caret lands on the target.
+			items = append(items, editor.CompletionItem{Text: label + " " + template, Label: label, Detail: "keyword",
+				CursorOffset: -len(template), Soft: templateSoft})
+			continue
+		}
+		if (label == "PIVOT" || label == "UNPIVOT") && clause == "FROM" && lineEnd {
+			items = append(items, p.pivotCompletionItem(buf, from, label, templateSoft))
+			continue
+		}
+		if (label == "BEGIN" || label == "BEGIN TRY" || label == "TRY") && text == label && lineEnd && !unmatchedEndFollows(doc, cursor) {
+			items = append(items, p.blockCompletionItem(buf, from, label, templateSoft))
+			continue
+		}
+		if template := templateBeforeText(label, clauseTemplate(label, buf, templateTokens, fabric), doc, cursor); template != "" && text == label &&
+			(lineEnd || !strings.Contains(template, "\n") && closeParenFollows(doc, cursor)) {
+			// The caret lands on the "|" the template marks.
+			_, unit := p.completionIndent(buf, from)
+			reopen := strings.HasSuffix(template, " |")
+			template = strings.ReplaceAll(strings.ReplaceAll(template, "\n", "\n"+externalLineIndent(doc, cursor)), "\t", unit)
+			caret := strings.Index(template, "|")
+			insert := label + template[:caret] + template[caret+1:]
+			items = append(items, editor.CompletionItem{Text: insert, Label: label, Detail: "keyword",
+				CursorOffset: -(len(template) - caret - 1), Soft: templateSoft, Reopen: reopen})
+			continue
+		}
 		items = append(items, editor.CompletionItem{Text: text, Label: label, Detail: "keyword", ReplaceBefore: before,
 			// With nothing typed ("WHERE o.name |") a keyword is Soft: Enter at the
 			// end of a line is a line break, not "=". A started word commits on
 			// Enter even where it could be a new alias ("FROM Orders o"):
 			// docs/decisions.md, Enter commits a keyword at an alias position.
-			AppendSpace: !columnType && clause != "DATEPART", Soft: prefix == ""})
+			// A fully typed word that ends a statement ("SET NOCOUNT ON",
+			// "COMMIT TRAN", "GO") is Soft too: nothing follows it to commit.
+			// A join's ON is not: its condition follows (a SET option's ON is
+			// settingCandidates').
+			AppendSpace: !columnType && clause != "DATEPART",
+			Soft:        prefix == "" || statementFinalWords[label] && strings.EqualFold(prefix, label) && label != "ON" && label != "OFF"})
 	}
 	return items, sourceComplete
 }
 
-func statementKeywordChoices(fabric bool) []string {
-	choices := []string{"SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "GRANT", "DENY", "REVOKE"}
-	if fabric {
-		choices = append(choices, "FROM")
+// completionIndent returns the leading whitespace of the line holding from,
+// tabs expanded, and one indent level: the editor inserts both verbatim.
+func (p *QueryPanel) completionIndent(buf []rune, from int) (indent, unit string) {
+	lineStart := from
+	for lineStart > 0 && buf[lineStart-1] != '\n' {
+		lineStart--
 	}
-	return choices
+	unit = strings.Repeat(" ", p.editor.IndentWidth())
+	var b strings.Builder
+	for _, r := range buf[lineStart:from] {
+		switch r {
+		case '\t':
+			b.WriteString(unit)
+		case ' ':
+			b.WriteByte(' ')
+		default:
+			return b.String(), unit
+		}
+	}
+	return b.String(), unit
+}
+
+// pivotCompletionItem writes PIVOT or UNPIVOT whole, one indent level in from
+// the current line: the caret on PIVOT's empty aggregate line, or in UNPIVOT's
+// IN list after placeholder names for its two new columns.
+func (p *QueryPanel) pivotCompletionItem(buf []rune, from int, label string, soft bool) editor.CompletionItem {
+	ind, unit := p.completionIndent(buf, from)
+	tail := "\n" + ind + unit + "FOR  IN ()\n" + ind + ") AS p"
+	head := ""
+	if label == "UNPIVOT" {
+		head, tail = "_value_col FOR _attribute_col IN (", ")\n"+ind+") AS u"
+	}
+	return editor.CompletionItem{Text: label + " (\n" + ind + unit + head + tail, Label: label, Detail: "keyword",
+		CursorOffset: -len(tail), Soft: soft}
+}
+
+// blockCompletionItem writes a BEGIN … END block, or BEGIN TRY (TRY after a
+// typed BEGIN) with its CATCH, whole: the caret on the empty indented line of
+// the (TRY) body.
+func (p *QueryPanel) blockCompletionItem(buf []rune, from int, label string, soft bool) editor.CompletionItem {
+	ind, unit := p.completionIndent(buf, from)
+	tail := "\n" + ind + "END"
+	if strings.HasSuffix(label, "TRY") {
+		tail = "\n" + ind + "END TRY\n" + ind + "BEGIN CATCH\n" + ind + unit + "\n" + ind + "END CATCH"
+	}
+	return editor.CompletionItem{Text: label + "\n" + ind + unit + tail, Label: label, Detail: "keyword",
+		CursorOffset: -len(tail), Soft: soft}
+}
+
+// statementTemplates complete a bulk-load statement whole after its phrase,
+// the caret before them on the target table: COPY INTO's WITH is required
+// (FILE_TYPE and the like), BULK INSERT's optional and left out.
+var statementTemplates = map[string]string{
+	"COPY INTO":   " FROM '' WITH ( )",
+	"BULK INSERT": " FROM ''",
+}
+
+// valuesSourceTemplate is VALUES as a data source (FROM, JOIN, APPLY, MERGE
+// USING): a derived table, so parenthesized and aliased with its columns.
+const valuesSourceTemplate = "(VALUES (, , ), (, , ), (, , )) AS v(a, b, c)"
+
+// securityPredicateLabel is no keyword but a snippet CREATE offers: the
+// schema-bound inline function a row-level security policy's predicate
+// calls, written whole with the caret on its name ("|"; a tab is one indent).
+const (
+	securityPredicateLabel    = "(security predicate)"
+	securityPredicateTemplate = "FUNCTION | ()\n\tRETURNS TABLE\nWITH SCHEMABINDING\nAS\n" +
+		"\tRETURN SELECT 1 AS fn_securitypredicate_result\n" +
+		"\tWHERE -- predicate using CAST(SESSION_CONTEXT(N'') AS int) or USER_NAME()"
+)
+
+// statementKeywordChoices are the words offered where a statement starts:
+// the common ones first, since the list keeps this order. Save points,
+// triggers (ENABLE/DISABLE TRIGGER), cursors and server administration are
+// not offered on Fabric DW, which has none of them; COPY INTO is Fabric DW's
+// own bulk load, beside BULK INSERT.
+func statementKeywordChoices(fabric bool) []string {
+	choices := []string{"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "DECLARE", "SET",
+		"IF", "BEGIN", "BEGIN TRY", "BEGIN TRAN", "WHILE", "BREAK", "CONTINUE", "RETURN", "GO", "GOTO", "WAITFOR",
+		"CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC", "EXECUTE", "PRINT", "RAISERROR", "THROW",
+		"COMMIT", "ROLLBACK", "USE", "GRANT", "DENY", "REVOKE", "REVERT", "BULK INSERT"}
+	if fabric {
+		return append(choices, "FROM", "COPY INTO")
+	}
+	return append(choices, "SAVE", "ENABLE", "DISABLE", "OPEN", "FETCH", "CLOSE", "DEALLOCATE",
+		"BACKUP", "RESTORE", "DBCC", "CHECKPOINT", "KILL", "RECONFIGURE")
 }
 
 func (s *keywordScope) nextStatementChoices(prefix string) {
 	direction := s.clause == "ORDER" && (keywordIs(s.last, "ASC") || keywordIs(s.last, "DESC"))
-	if prefix == "" || s.statement != "SELECT" || !(s.complete || direction) ||
+	afterControl := len(s.f.tokens) > 0 && controlLeader(s.f.tokens, 0)
+	if prefix == "" || !s.ended && (s.statement != "SELECT" && !afterControl || !(s.complete || direction)) ||
 		s.cc.only || s.cc.caseDepth > 0 || s.cc.queryDepth > 0 || s.cc.parenthesized ||
 		s.f.window || s.f.predicate || s.f.subquery {
 		return
@@ -224,10 +433,12 @@ type keywordScope struct {
 	// trailing-clause steps read.
 	complete bool
 	tail     sqltext.Token
+	ended    bool // the statement may end here, so a new line may start the next one
 
 	choices         []string
 	sourceComplete  bool
 	sourceFunctions bool // choices are table-valued functions
+	starModifiers   bool // choices include a star's modifiers (starModifierChoices)
 	jsonOptions     bool // choices are FOR JSON options, joined with ", "
 	jsonBefore      int  // blanks between the last option and the cursor
 }
@@ -253,7 +464,26 @@ func lastIs(words ...string) func(s *keywordScope) bool {
 	}
 }
 
+// variableAssigned reports a finished value of a SET @x = or a DECLARE @x
+// type =, where no name fits.
+func variableAssigned(s *keywordScope) bool {
+	if s.clause != "DECLARE" && (s.clause != "SET" || s.statement != "" || !keywordNextIsVariable(s.buf, s.cc.clauseStart)) {
+		return false
+	}
+	value, done := assignmentValue(s.buf, s.cc.clauseStart, s.from)
+	return value && done
+}
+
+func keywordNextIsVariable(buf []rune, at int) bool {
+	next := keywordNextToken(buf, at)
+	return next.Kind != sqltext.KindEnd && buf[next.Start] == '@'
+}
+
 var clauseRules = []clauseRule{
+	{match: variableAssigned, choices: func(s *keywordScope) []string {
+		s.ended = true // nothing continues the value: an operator is no keyword
+		return nil
+	}, complete: true},
 	{match: func(s *keywordScope) bool {
 		return len(s.f.tokens) == 1 && lastIs("CREATE", "ALTER", "DROP")(s)
 	}, choices: ddlObjectTypeChoices, complete: true},
@@ -263,7 +493,7 @@ var clauseRules = []clauseRule{
 	{match: func(s *keywordScope) bool {
 		return len(s.f.tokens) == 3 && keywordIs(s.f.tokens[0], "CREATE") && keywordIs(s.f.tokens[1], "OR") && keywordIs(s.last, "ALTER")
 	}, choices: func(s *keywordScope) []string {
-		choices := []string{"VIEW", "PROCEDURE", "FUNCTION"}
+		choices := []string{"VIEW", "PROCEDURE", "FUNCTION", securityPredicateLabel}
 		if !s.fabric {
 			choices = append(choices, "TRIGGER")
 		}
@@ -284,6 +514,7 @@ var clauseRules = []clauseRule{
 			keywordAliasPosition(keywordProjection(s.f.tokens[s.statementStart+1:]), s.f.start)
 	}, choices: fixedChoices("WHERE", "FROM"), complete: true},
 	{match: func(s *keywordScope) bool { return s.clause == "FOR" }, choices: forClauseChoices, complete: true},
+	{match: func(s *keywordScope) bool { return s.clause == "OUTPUT" && s.complete }, choices: outputFollowChoices, complete: true},
 	{match: lastIs("CROSS"), choices: fixedChoices("JOIN", "APPLY")},
 	{match: lastIs("OUTER"), choices: func(s *keywordScope) []string {
 		if len(s.f.tokens) > 1 {
@@ -303,10 +534,17 @@ var clauseRules = []clauseRule{
 			(lastIs("FROM", "JOIN", "APPLY")(s) || s.last.Kind == sqlparse.TokenComma)
 	}, choices: func(s *keywordScope) []string {
 		s.sourceFunctions = true
-		if s.cc.apply {
-			return append(slices.Clone(tableValuedCompletions), "VALUES(")
+		choices := slices.Clone(tableValuedCompletions)
+		// A DELETE's first FROM names its target; only a second one reads a source.
+		if s.statement != "DELETE" || slices.ContainsFunc(s.f.tokens[s.statementStart+1:len(s.f.tokens)-1],
+			func(tok sqlparse.Token) bool { return keywordIs(tok, "FROM") }) {
+			choices = append(choices, "VALUES(")
 		}
-		return tableValuedCompletions
+		return choices
+	}},
+	{match: func(s *keywordScope) bool { return s.statement == "MERGE" && lastIs("USING")(s) }, choices: func(s *keywordScope) []string {
+		s.sourceFunctions = true
+		return []string{"VALUES("}
 	}},
 	{match: func(s *keywordScope) bool { return s.clause == "SELECT" }, choices: selectChoices},
 	{match: func(s *keywordScope) bool { return s.clause == "HAVING" && !s.complete }, choices: func(s *keywordScope) []string {
@@ -345,17 +583,33 @@ func (s *keywordScope) applyClauseRules() {
 	}
 }
 
-// ddlObjectTypeChoices follows a bare CREATE, ALTER or DROP.
+// ddlObjectTypeChoices follows a bare CREATE, ALTER or DROP. CREATE leads
+// with OR ALTER and the routine kinds, the security predicate snippet among
+// them.
 func ddlObjectTypeChoices(s *keywordScope) []string {
-	choices := []string{"TABLE", "VIEW", "PROCEDURE", "FUNCTION", "SCHEMA"}
+	create := keywordIs(s.last, "CREATE")
+	choices := []string{"TABLE", "VIEW", "PROCEDURE", "FUNCTION"}
+	if create {
+		choices = append([]string{"OR ALTER"}, append(choices, securityPredicateLabel)...)
+	}
 	if !s.fabric {
-		choices = append(choices, "INDEX", "DATABASE", "TRIGGER", "SEQUENCE")
+		choices = append(choices, "TRIGGER")
+	}
+	choices = append(choices, "SCHEMA")
+	if !s.fabric {
+		choices = append(choices, "INDEX", "DATABASE", "SEQUENCE")
 		if !keywordIs(s.last, "ALTER") {
 			choices = append(choices, "TYPE", "SYNONYM")
 		}
 	}
-	if keywordIs(s.last, "CREATE") {
-		choices = append(choices, "OR ALTER")
+	if create {
+		// EXTERNAL alone; its DATA SOURCE or FILE FORMAT follows it
+		// (externalDDLKeyword), unless the kind is already on the right.
+		choices = append(choices, "EXTERNAL")
+	}
+	choices = append(choices, "EXTERNAL DATA SOURCE")
+	if !keywordIs(s.last, "ALTER") {
+		choices = append(choices, "EXTERNAL FILE FORMAT", "STATISTICS")
 	}
 	return choices
 }
@@ -398,9 +652,14 @@ func forClauseChoices(s *keywordScope) (choices []string) {
 	return choices
 }
 
-// selectChoices completes the projection list, or FROM after a finished one.
+// selectChoices completes the projection list, or FROM after a finished one;
+// on Fabric DW a finished star also takes its modifiers.
 func selectChoices(s *keywordScope) (choices []string) {
 	projection := keywordProjection(s.f.tokens[s.cc.selectStart:])
+	star := false
+	if s.fabric {
+		star, _ = starModifierTail(projection)
+	}
 	empty := len(projection) == 0 && s.tail.Kind != sqltext.KindString
 	if empty || !s.complete {
 		s.complete = false
@@ -417,14 +676,33 @@ func selectChoices(s *keywordScope) (choices []string) {
 	} else if !s.cc.hasFrom {
 		choices = []string{"FROM"}
 	}
+	if star && s.complete {
+		choices = append(choices, starModifierChoices...)
+		s.starModifiers = true
+	}
 	return choices
+}
+
+// outputFollowChoices follows a finished expression of an OUTPUT clause.
+func outputFollowChoices(s *keywordScope) []string {
+	switch s.cc.output.Verb {
+	case "INSERT":
+		return []string{"INTO", "VALUES", "SELECT"}
+	case "MERGE":
+		return []string{"INTO"}
+	}
+	return []string{"INTO", "FROM", "WHERE"}
 }
 
 // nextClauseChoices follows a finished expression in the current clause.
 func nextClauseChoices(s *keywordScope) []string {
 	switch s.clause {
 	case "FROM":
-		return []string{"WHERE", "JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "CROSS APPLY", "OUTER APPLY", "GROUP BY", "ORDER BY"}
+		choices := []string{"WHERE", "JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "CROSS APPLY", "OUTER APPLY"}
+		if s.statement == "SELECT" || s.statement == "" {
+			choices = append(choices, "PIVOT", "UNPIVOT")
+		}
+		return append(choices, "GROUP BY", "ORDER BY")
 	case "JOIN":
 		return []string{"ON"}
 	case "SET":
@@ -435,7 +713,14 @@ func nextClauseChoices(s *keywordScope) []string {
 		}
 	case "WHERE":
 		return []string{"AND", "OR", "GROUP BY", "ORDER BY"}
+	case "IF", "WHILE":
+		return []string{"AND", "OR"}
+	case "WHEN":
+		return []string{"THEN", "AND", "OR"}
 	case "ON":
+		if s.statement == "MERGE" {
+			return []string{"AND", "OR", "WHEN MATCHED THEN", "WHEN NOT MATCHED THEN", "WHEN NOT MATCHED BY SOURCE THEN"}
+		}
 		return []string{"AND", "OR", "WHERE", "JOIN", "CROSS APPLY", "OUTER APPLY", "GROUP BY", "ORDER BY"}
 	case "GROUP":
 		return []string{"HAVING", "ORDER BY"}
@@ -444,9 +729,30 @@ func nextClauseChoices(s *keywordScope) []string {
 	case "HAVING", "QUALIFY":
 		return []string{"AND", "OR", "ORDER BY"}
 	case "ORDER":
-		return []string{"ASC", "DESC"}
-	case "PARTITION":
 		if s.f.window {
+			if s.f.framed {
+				return []string{"ASC", "DESC", "ROWS BETWEEN", "RANGE BETWEEN"}
+			}
+			return []string{"ASC", "DESC"}
+		}
+		// A query's ORDER BY ends with OFFSET … ROWS [FETCH NEXT … ROWS ONLY].
+		for i := len(s.f.tokens) - 1; i >= 0 && s.f.tokens[i].Start >= s.cc.clauseStart; i-- {
+			if keywordIs(s.f.tokens[i], "FETCH") {
+				return nil
+			}
+			if keywordIs(s.f.tokens[i], "OFFSET") {
+				if keywordIs(s.last, "ROWS") || keywordIs(s.last, "ROW") {
+					return []string{"FETCH NEXT"}
+				}
+				if !keywordIs(s.last, "OFFSET") {
+					return []string{"ROWS"}
+				}
+				return nil
+			}
+		}
+		return []string{"ASC", "DESC", "OFFSET"}
+	case "PARTITION":
+		if s.f.window && !s.f.partitionOnly {
 			return []string{"ORDER BY"}
 		}
 	}
@@ -469,11 +775,18 @@ func (s *keywordScope) aliasChoices() {
 }
 
 // trailingClauseChoices adds the clauses that may follow the current one in
-// a query: WHERE … WINDOW, QUALIFY (Fabric) and FOR JSON|XML|BROWSE.
+// a query: WHERE … WINDOW, QUALIFY (Fabric), FOR JSON|XML|BROWSE and the set
+// operators, and the frame of an ordered window that takes one.
 func (s *keywordScope) trailingClauseChoices() {
 	direction := keywordIs(s.last, "ASC") || keywordIs(s.last, "DESC")
+	if s.f.window && s.f.framed && s.clause == "ORDER" && direction {
+		s.choices = append(s.choices, "ROWS BETWEEN", "RANGE BETWEEN")
+	}
 	if s.f.window || !(s.complete || s.clause == "ORDER" && direction) {
 		return
+	}
+	if s.clause == "ORDER" && direction {
+		s.choices = append(s.choices, "OFFSET")
 	}
 	switch s.clause {
 	case "SELECT":
@@ -495,6 +808,10 @@ func (s *keywordScope) trailingClauseChoices() {
 		}
 		if !s.fabric {
 			s.choices = append(s.choices, "FOR XML", "FOR BROWSE")
+		}
+		if s.clause != "ORDER" {
+			// A set operator ends the query block; ORDER BY sorts the whole set.
+			s.choices = append(s.choices, "UNION", "UNION ALL", "EXCEPT", "INTERSECT")
 		}
 	}
 }
@@ -528,7 +845,7 @@ func dmlClauseChoices(choices []string, tokens []sqlparse.Token, statement strin
 	return slices.DeleteFunc(choices, func(choice string) bool {
 		word, _, _ := strings.Cut(choice, " ")
 		switch word {
-		case "GROUP", "HAVING", "ORDER", "WINDOW", "QUALIFY", "FOR":
+		case "GROUP", "HAVING", "ORDER", "WINDOW", "QUALIFY", "FOR", "UNION", "EXCEPT", "INTERSECT":
 			return true
 		case "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "ON", "AS":
 			return !joins
@@ -557,7 +874,7 @@ futureScan:
 			}
 			depth--
 		default:
-			if depth == 0 && !tok.Quoted && !sqlparse.IsDistinctFrom(tokens, i) {
+			if depth == 0 && !tok.Quoted && !sqlparse.IsDistinctFrom(tokens, i) && !sqlparse.IsWithinGroup(tokens, i) {
 				future[strings.ToUpper(tok.Text)] = true
 			}
 		}

@@ -9,13 +9,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
 )
 
-// db create and db drop (phase 8, D9): both admin, as query run classes
-// CREATE and DROP DATABASE (D1).
+// db create and db drop: both admin, as query run classes CREATE and DROP
+// DATABASE.
 
 // db create's and db drop's own options.
 const (
@@ -397,10 +398,7 @@ func dropFields(ctx context.Context, srv *gosmo.Server, db *gosmo.Database, res 
 
 // snapshotsBlock is BLOCKED for a database with snapshots, naming them.
 func snapshotsBlock(name string, snaps []*gosmo.DatabaseSnapshot) *output.Error {
-	names := make([]string, len(snaps))
-	for i, s := range snaps {
-		names[i] = gosmo.QuoteName(s.Name)
-	}
+	names := slicex.Map(snaps, func(s *gosmo.DatabaseSnapshot) string { return gosmo.QuoteName(s.Name) })
 	return output.NewError(output.CodeBlocked,
 		fmt.Sprintf("%s has database snapshots: %s", name, strings.Join(names, ", ")),
 		"Drop the snapshots first, each with db drop <snapshot> --confirm <snapshot>.")

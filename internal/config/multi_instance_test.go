@@ -1,17 +1,66 @@
 package config
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
 	"testing"
 )
 
-// S13: two gossms instances each load config.json at start and save whenever
+func TestSettingsMapsMergeOnlyChangedEntries(t *testing.T) {
+	base := &Config{
+		XEventViewSettings: map[string]XEventViewSetting{
+			"edit": {Hidden: []string{"old"}}, "remove": {}, "untouched": {},
+		},
+		XEventHiddenColumns: map[string][]string{"edit": {"old"}, "remove": {"old"}},
+		TreeStyles:          map[ColorTheme]TreeStyle{ThemeDark: TreeStylePlus},
+	}
+	cur, dst := base.settingsSnapshot(), base.settingsSnapshot()
+	cur.XEventViewSettings["edit"].Hidden[0] = "local"
+	delete(cur.XEventViewSettings, "remove")
+	cur.XEventViewSettings["add"] = XEventViewSetting{Hidden: []string{"local"}}
+	dst.XEventViewSettings["edit"] = XEventViewSetting{Hidden: []string{"peer"}}
+	dst.XEventViewSettings["peer"] = XEventViewSetting{Hidden: []string{"peer"}}
+	delete(dst.XEventViewSettings, "untouched")
+	cur.XEventHiddenColumns = nil
+	dst.XEventHiddenColumns["peer"] = []string{"keep"}
+	cur.TreeStyles = map[ColorTheme]TreeStyle{ThemeDark: TreeStyleLines}
+	dst.TreeStyles[ThemeLight] = TreeStylePlus
+	mergeSettings(cur, base, dst)
+	if want := map[string]XEventViewSetting{
+		"edit": {Hidden: []string{"local"}}, "add": {Hidden: []string{"local"}},
+		"peer": {Hidden: []string{"peer"}},
+	}; !reflect.DeepEqual(dst.XEventViewSettings, want) {
+		t.Errorf("named settings merge: %v, want %v", dst.XEventViewSettings, want)
+	}
+	if !reflect.DeepEqual(dst.XEventHiddenColumns, map[string][]string{"peer": {"keep"}}) {
+		t.Errorf("clear removed another instance's new entry: %v", dst.XEventHiddenColumns)
+	}
+	if dst.TreeStyles[ThemeDark] != TreeStyleLines || dst.TreeStyles[ThemeLight] != TreeStylePlus {
+		t.Errorf("theme map lost independent changes: %v", dst.TreeStyles)
+	}
+	empty := new(Config)
+	mergeSettings(&Config{XEventViewSettings: map[string]XEventViewSetting{"new": {}}}, nil, empty)
+	if _, ok := empty.XEventViewSettings["new"]; !ok {
+		t.Fatal("first map entry was not added to a nil destination")
+	}
+	empty.XEventViewSettings = nil
+	mergeSettings(new(Config), base, empty)
+	if len(empty.XEventViewSettings) != 0 {
+		t.Fatal("deleting entries from an already cleared map restored them")
+	}
+	dst.XEventViewSettings["edit"].Hidden[0] = "destination-only"
+	if cur.XEventViewSettings["edit"].Hidden[0] != "local" ||
+		base.XEventViewSettings["edit"].Hidden[0] != "old" {
+		t.Fatal("merge aliased the local settings or their baseline")
+	}
+}
+
+// Two gossms instances each load config.json at start and save whenever
 // they connect. These pin that a save replays only its own process's changes
 // onto the file as it is now, instead of writing back the list it loaded.
 
@@ -132,35 +181,6 @@ func TestSaveFailureKeepsPendingChanges(t *testing.T) {
 	}
 }
 
-// First run with two instances: both find no key and generate one. Exactly one
-// key may end up in use, or the loser's passwords are sealed with a key that
-// is no longer on disk.
-func TestConcurrentFirstRunsAgreeOnOneKey(t *testing.T) {
-	for range 20 {
-		dir := t.TempDir()
-		const n = 8
-		keys := make([][]byte, n)
-		errs := make([]error, n)
-		var wg sync.WaitGroup
-		for i := range n {
-			wg.Go(func() { keys[i], errs[i] = loadOrCreateKey(dir) })
-		}
-		wg.Wait()
-		onDisk, err := os.ReadFile(filepath.Join(dir, keyFileName))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range n {
-			if errs[i] != nil {
-				t.Fatalf("loadOrCreateKey #%d: %v", i, errs[i])
-			}
-			if !bytes.Equal(keys[i], onDisk) {
-				t.Fatalf("caller #%d got a key that is not the one on disk", i)
-			}
-		}
-	}
-}
-
 func TestTrackedSaveKeepsAnotherInstancesPins(t *testing.T) {
 	path := trackedPath(t)
 	a, b := LoadTrackedQueriesFrom(path), LoadTrackedQueriesFrom(path)
@@ -190,10 +210,10 @@ func TestTrackedSaveKeepsAnotherInstancesPins(t *testing.T) {
 	}
 }
 
-// U9: two instances saving at the same instant. Each keeps re-saving its own
-// connection with a new ExtraProperties (outside the dedup name); after every save its latest value must be
-// on disk. Without the file lock the other instance's re-read can predate
-// this write and its own write then drops it.
+// Two instances saving at the same instant. Each keeps re-saving its own
+// connection with a new ExtraProperties (outside the dedup name); after every
+// save its latest value must be on disk. Without the file lock the other
+// instance's re-read can predate this write and its own write then drops it.
 func TestConcurrentSavesDoNotLoseEachOther(t *testing.T) {
 	scratchConfigDir(t)
 	const rounds = 200
@@ -233,7 +253,7 @@ func extraOf(conns []Connection, server string) string {
 	return "<missing>"
 }
 
-// U9 for tracked_queries.json: each instance pins its own ids; every pin
+// The same for tracked_queries.json: each instance pins its own ids; every pin
 // must survive.
 func TestConcurrentTrackedSavesDoNotLoseEachOther(t *testing.T) {
 	path := trackedPath(t)
@@ -262,7 +282,7 @@ func TestConcurrentTrackedSavesDoNotLoseEachOther(t *testing.T) {
 	}
 }
 
-// S1: base is a deep copy, so a setting changed in place — a map entry, or a
+// Base is a deep copy, so a setting changed in place — a map entry, or a
 // slice inside one — still differs from it and is saved. A shallow snapshot
 // shares the map, compares equal to itself, and drops the change.
 func TestSaveKeepsASettingChangedInPlace(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -90,11 +91,17 @@ func fabricPropertyUnavailable(ctx context.Context, sc *db.ServerConn, err error
 
 func pageDatabaseGeneral(sc *db.ServerConn, dbName string) propPage {
 	return propPage{
-		title: "General",
+		title:     "General",
+		givesAway: true,
 		load: func(ctx context.Context) (*propsheet.Form, propApply, error) {
 			d, err := sc.Server.DatabaseByName(ctx, dbName)
 			if err != nil {
 				return nil, nil, err
+			}
+			if d.State == gosmo.DatabaseOnline {
+				// Collation is empty for one AUTO_CLOSE had closed; a refused
+				// read leaves the row empty, as before.
+				_, _ = d.ReadCollation(ctx)
 			}
 			space, err := d.SpaceUsed(ctx)
 			if err != nil && !fabricPropertyUnavailable(ctx, sc, err) {
@@ -121,10 +128,7 @@ func pageDatabaseGeneral(sc *db.ServerConn, dbName string) propPage {
 			if err != nil {
 				return nil, nil, err
 			}
-			loginNames := make([]string, len(logins))
-			for i, l := range logins {
-				loginNames[i] = l.Name
-			}
+			loginNames := slicex.Map(logins, func(l *gosmo.Login) string { return l.Name })
 			slices.Sort(loginNames)
 			lastFull, lastDiff, lastLog := "Never", "Never", "Never"
 			if historyErr != nil {
@@ -204,16 +208,15 @@ func pageDatabaseGeneral(sc *db.ServerConn, dbName string) propPage {
 				if err != nil {
 					return err
 				}
-				if owner, ok := ownerRow.ChangedTo(); ok {
-					if err := d.SetOwner(ctx, owner); err != nil {
-						return err
-					}
-				}
 				if recoveryRow.Dirty() {
 					model := gosmo.RecoveryModel(recoveryItems[recoveryRow.Selected()])
 					if err := d.SetRecoveryModel(ctx, model); err != nil {
 						return err
 					}
+				}
+				// Last: the login may not alter the database once it is another's.
+				if owner, ok := ownerRow.ChangedTo(); ok {
+					return d.SetOwner(ctx, owner)
 				}
 				return nil
 			}

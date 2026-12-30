@@ -6,10 +6,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gdamore/tcell/v3"
+	"github.com/radix29/gokit/textenc"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/query"
-	"github.com/radix29/gossms/internal/textenc"
+	"github.com/radix29/gossms/internal/sqltext"
 	"github.com/radix29/gossms/internal/tui/planview"
 	"github.com/radix29/gossms/internal/tui/sqledit"
 	"github.com/radix29/gossms/internal/tui/sqlparse"
@@ -35,7 +37,7 @@ const (
 // one tab per result set plus a Messages tab (PRINT output, rows-affected
 // counts, errors). It implements layout.Panel.
 type QueryPanel struct {
-	rect        core.Rect
+	frame       *layout.TitleFrame
 	title       string
 	editor      *editor.Editor
 	results     *controls.DataGrid
@@ -44,6 +46,9 @@ type QueryPanel struct {
 	planView    *planview.PlanView // nil until the first Show Estimated/Actual Execution Plan; see planTabActive
 	splitter    *layout.Splitter
 	active      bool
+
+	// The connection row and its database picker (query_panel_database.go).
+	connectionHeader *controls.HeaderBar
 
 	// resultsShown is false until the first run, or the first notice a run attempt
 	// leaves (showResultsPane): until then the editor takes the whole panel and the
@@ -70,6 +75,9 @@ type QueryPanel struct {
 	// cleared with connectingTo. qp.database stays the previous connection's until
 	// the dial succeeds.
 	connectingDB string
+	// connectRun is the in-flight dial: a newer one or Close supersedes it, and
+	// its late result closes the connection instead of installing it.
+	connectRun latest
 	// profile is the saved profile conn was opened from, "" for none: the
 	// connection bar's name for the server. Kept here because conn's own options
 	// carry the database the panel opened in, which matches no saved entry when
@@ -81,14 +89,21 @@ type QueryPanel struct {
 	// else runs on the session between runs, so it goes stale only if the session
 	// dies, which rolls the transaction back.
 	tranCount int
+	// tranUnknown is set when a run's post-run state read failed (timeout, SET
+	// NOEXEC ON, an empty answer): tranCount is then from before that run, which
+	// may have opened a transaction, so the close, reconnect and quit prompts treat
+	// the session as possibly holding one (confirmOpenTransactions re-reads first).
+	// Cleared by the next state that is read, and with the session.
+	tranUnknown bool
 
 	filePath    string      // last path used by Save; "" if never saved
 	savedText   string      // editor text as of the last save/load; compared by Dirty; set only by markSaved
+	fileStamp   fileStamp   // filePath on disk as last read or written; see saveQueryPanel
 	resultsMode ResultsMode // Grid/Text/File — set via Query menu
 
-	// lang is what the editor's text is written in: it picks the highlighter and
-	// Edit > Format Document's formatter. Set only through setLanguage, so the
-	// two never disagree; the zero value, SQL, matches NewQueryPanel's editor.
+	// lang is what the editor's text is written in: it picks the highlighter,
+	// Edit > Format Document's formatter and whether T-SQL's editing rules apply
+	// (setLanguage). Set only through setLanguage, so they never disagree; the zero value, SQL, matches NewQueryPanel's editor.
 	lang format.Language
 
 	// dirty caches Dirty's answer for document version dirtyVer; dirtyValid
@@ -102,19 +117,24 @@ type QueryPanel struct {
 	// Zero values suit a panel with no file. See decodeTextFile.
 	fileEnc textenc.Encoding
 	fileEOL textenc.EOL
+	// fileLossy says filePath holds bytes that could not be decoded, shown as
+	// U+FFFD: saving over it destroys them, so saveQueryPanel asks.
+	fileLossy bool
 
 	// runMode is the resultsMode the in-flight or most recent execution started
 	// under, snapshotted by runQuery. Anything that must agree with how that run went
 	// reads this, not resultsMode, which the Query menu can change mid-run.
 	runMode ResultsMode
 
-	result    *query.Result // last execution's result; nil until first run
-	activeTab int           // 0..len(result.Sets)-1 = result grids; len(result.Sets) = Messages
-	tabRect   core.Rect     // results tab bar row; zero rect while hidden
+	result *query.Result // last execution's result; nil until first run
+	tabs   *controls.TabGroup
 
 	// sorts is the column order picked for each grid tab of result, with a header
 	// click or the cell menu (query_panel_sort.go).
 	sorts resultSorts
+
+	// runText is the script last run, whose table Copy As INSERT names.
+	runText string
 
 	// textMemo is the last Results to Text rendering and what it was rendered from,
 	// so switching back to a set already seen reuses it (formatting is a pass over
@@ -140,11 +160,6 @@ type QueryPanel struct {
 	// see formatActiveDocument.
 	formatRun latest
 	formatJob *formatJob
-
-	// statusRect is the results area's bottom row, where drawResultsStatus paints the
-	// execution status for every tab the DataGrid isn't drawing (the grid renders the
-	// same line inside its own rect). Zero when the area is too short to spare a row.
-	statusRect core.Rect
 
 	// execStart marks when the in-flight execution began, read by
 	// updateResultsStatus for the live elapsed timer, which the execDone ticker wakes
@@ -210,10 +225,15 @@ type QueryPanel struct {
 	// window (sqlparse.BatchCache). Also live across calls, never reset.
 	completionBatch sqlparse.BatchCache
 
+	// nameMarks are the script's table names, for underlining the unknown ones
+	// (query_panel_names.go).
+	nameMarks nameMarks
+
 	executing bool
 	cancel    context.CancelFunc
 	// ending is "Committing" or "Rolling back" while endTransactions holds the
-	// latch (executing, no cancel), "" otherwise; CancelExecution reads it.
+	// latch (executing, no cancel), "Checking" while recheckTransactions does, ""
+	// otherwise; CancelExecution reads it.
 	ending string
 
 	// liveRun is the in-flight run's Live Query Statistics poller, idle when the run
@@ -233,7 +253,6 @@ type queryDragZone int
 
 const (
 	qZoneSplitter queryDragZone = iota
-	qZoneTabs
 	qZoneEditor
 	qZoneResults
 	// qZoneUnclaimed is a press no sub-region wanted. It still owns the gesture, so
@@ -247,6 +266,9 @@ func NewQueryPanel(app *App, title string) *QueryPanel {
 	results := controls.NewDataGrid()
 	results.SetCellCursor(true)
 	results.SetRowNumbers(true)
+	results.SetFrameEdges(true, true) // flush in the panel frame: docs/ui-rules.md § Panels
+	results.SetFrameBottom(true)      // the frame's bottom border is the next row
+	results.SetTrailingSeparator(theme.Active().ShowGridTrailingSeparator)
 	results.OnCopyRequest = app.copyWithStatus
 	p := new(QueryPanel{
 		app:      app,
@@ -256,59 +278,123 @@ func NewQueryPanel(app *App, title string) *QueryPanel {
 		splitter: layout.NewStackSplitter("─── Results ─── " + layout.ResizeHint),
 	})
 	results.SetStatusStyle(p.resultsStatusStyle)
-	// Before anything sets text: SetText expands tabs at the editor's current width,
+	// SSMS's query/results splitter is the document's own bar, not the gap
+	// between tool windows (theme.StyleInnerSplitter).
+	p.splitter.SetInner(true)
+	p.frame = layout.NewTitleFrame(queryPanelBody{p})
+	p.connectionHeader = &controls.HeaderBar{Title: true, ActionAfterLeft: true, OnAction: p.openDatabasePicker}
+	p.frame.SetHeader(p.connectionHeader)
+	// Before anything sets text: SetText expands code tabs at the editor's current width,
 	// and savedText is seeded from Text() afterwards; see controls.SetIndentWidth.
 	p.editor.SetIndentWidth(app.cfg.IndentWidth)
-	p.editor.SetIndentRule(sqledit.IndentRule)
+	p.editor.SetIndentRule(sqledit.IndentRule(p.editor))
 	sqledit.Configure(p.editor)
 	p.editor.SetWrapMode(app.wordWrap)
 	p.editor.SetCurrentLineHighlight(true)
+	p.editor.SetPairFinder(sqledit.PairAt)
+	p.editor.SetUnderliner(p.unknownTableSpans)
+	// Flush in the panel frame (docs/ui-rules.md § Panels), above either the
+	// results splitter bar or the frame's bottom border.
+	p.editor.SetFrameEdges(true, true)
 	p.messages = editor.NewEditor(p.messagesHighlighter)
 	p.messages.SetReadOnly(true)
 	p.messages.OnDoubleClick = p.goToMessageLine
+	p.syncMessagesGutter()
 	p.resultsText = editor.NewEditor(nil)
 	p.resultsText.SetReadOnly(true)
+	// Against the frame's side; below them is the results status row, not a line.
+	p.messages.SetFrameEdges(true, false)
+	p.resultsText.SetFrameEdges(true, false)
 	// The read-only views get the same right-click menu as the SQL editor, which
 	// offers them Copy and Select All (showClipboardMenu).
 	p.messages.OnRightClick = func(x, y int) { app.showClipboardMenu(p.messages, x, y) }
 	p.resultsText.OnRightClick = func(x, y int) { app.showClipboardMenu(p.resultsText, x, y) }
-	// An XML or JSON cell goes to its own query tab with matching highlighting
-	// instead of the grid's 60-column popup; anything else falls through to the
-	// popup. The declared column type comes from the active result set, since a
-	// value's text isn't a reliable XML tell (classifyCellKind).
+	p.tabs = controls.NewTabGroupWithPages([]controls.TabPage{{HideFooter: true}}, func(int) {
+		p.renderActiveTab()
+	})
+	p.tabs.Layout = controls.TabGroupLayout{FooterRows: 1, MinHeight: 2, Hidden: true}
+	p.tabs.Navigation = controls.TabNavigation{ConsumeBoundary: true}
+	p.tabs.ActiveSummary = false
+	p.tabs.ContentFocusOnly = true
+	p.tabs.SetSharedContent(results)
+	results.OnSourceChanging = func() { p.tabs.CancelPageInput(p.tabs.ActiveIndex()) }
+	// An XML or JSON cell opens as a value tree (or, as text, in its own query
+	// tab with matching highlighting) instead of the grid's 60-column popup;
+	// anything else falls through to the popup. The declared column type comes
+	// from the active result set, since a value's text isn't a reliable XML
+	// tell (classifyCellKind).
 	results.OnShowValue = func(col int, column, value string) bool {
+		if rs, ok := p.activeResultSet(); ok && app.openForClauseValue(rs) {
+			return true
+		}
 		return app.openCellValuePanel(p.columnType(col), column, value)
 	}
 	// A double-click shows the clicked cell's value, as right-click > Show Value:
 	// the first press has already selected that cell.
 	results.OnRowDoubleClick = func(int) { results.ShowValue() }
-	results.OnHeaderClick = p.sortResultsByColumn
-	results.OnMenuItems = p.resultMenuItems
+	results.OnSortRequest = p.setResultSort
+	results.CanSort = func() bool {
+		_, ok := p.activeResultSet()
+		return ok && p.resultsMode != ResultsModeText
+	}
+	results.OnMenuItems = p.gridCellMenuItems
 	results.OnGridMenuItems = p.gridExportMenuItems
 	p.editor.OnRightClick = func(x, y int) { app.showClipboardMenu(p.editor, x, y) }
+	// A triple-click, or a double-click on a line number, selects the statement
+	// there, as Ctrl+Enter does at the cursor. A single click on a line number
+	// selects the line (the editor's own); one on the text only places the cursor.
+	// Declined outside SQL rather than unset there: unset, a line number would
+	// no longer select its line.
+	p.editor.OnBlockClick = func(row, col int) bool {
+		return p.lang == format.LangSQL && sqledit.SelectStatementAt(p.editor, row, col)
+	}
 	p.editor.SetCompletionProvider(p.newCompletionProvider())
 	return p
 }
 
 // setLanguage makes l the panel's language and gives the editor l's highlighter
-// (none for plain text). A fresh highlighter each time: the built-ins carry
-// per-Editor comment state and must not be shared (controls.SetHighlighter).
+// (none for plain text) and, for SQL, its paired-token marks, smart indent, line
+// comment and tab expansion (the other languages keep every tab, so set the
+// language before the text). Completion and statement selection check p.lang
+// when asked. A fresh highlighter each time: the built-ins carry per-Editor
+// comment state and must not be shared (controls.SetHighlighter).
 func (p *QueryPanel) setLanguage(l format.Language) {
 	p.lang = l
 	var h editor.Highlighter
+	var pairs editor.PairFinder
+	var tabs editor.DataSpans
+	var indent func(left string) int
+	var comment string
+	var word func(r rune) bool
 	switch l {
 	case format.LangSQL:
-		h = sqledit.Highlighter(theme.Active())
+		h, pairs, tabs = sqledit.Highlighter(theme.Active()), sqledit.PairAt, sqledit.TabData
+		indent, comment = sqledit.IndentRule(p.editor), sqledit.LineComment
+		word = sqltext.IsWordContinue
 	case format.LangXML:
 		h = editor.XMLHighlighter(theme.Active())
 	case format.LangJSON:
 		h = editor.JSONHighlighter(theme.Active())
 	}
 	p.editor.SetHighlighter(h)
+	p.editor.SetPairFinder(pairs)
+	p.editor.SetTabExpansion(tabs)
+	p.editor.SetIndentRule(indent)
+	p.editor.SetLineComment(comment)
+	p.editor.SetWordRune(word)
+	p.editor.CloseCompletion()
+}
+
+// selectStatementAtCursor is Ctrl+Enter and Query > Execute at Cursor: it selects
+// the T-SQL statement at the cursor. Other languages have none.
+func (p *QueryPanel) selectStatementAtCursor() {
+	if p.lang == format.LangSQL {
+		sqledit.SelectStatementAtCursor(p.editor)
+	}
 }
 
 // Title returns the panel's tab title: the file's base name once associated with
-// one, otherwise the counter-based "Query N".
+// one, otherwise the counter-based "QN" (nextQueryTitle).
 func (p *QueryPanel) Title() string {
 	if p.filePath != "" {
 		return filepath.Base(p.filePath)
@@ -325,8 +411,8 @@ func (p *QueryPanel) FilePath() string { return p.filePath }
 // can show a "*".
 //
 // The tab bar asks this from both tabSegments and Draw every frame, and Text()
-// materialises the whole script (a 20k-line script cost ~90 ms per keystroke,
-// B10). So the answer is cached per document version, and a recompute walks the
+// materialises the whole script (a 20k-line script cost ~90 ms per keystroke).
+// So the answer is cached per document version, and a recompute walks the
 // document's lines against savedText rather than building Text(). It compares
 // text rather than versions because undoing back to the saved text must read as
 // clean and the version never repeats.
@@ -341,8 +427,10 @@ func (p *QueryPanel) Dirty() bool {
 
 // markSaved records the editor's current text as the saved state. Every write of
 // savedText goes through here, so the Dirty cache never answers for the old
-// baseline.
+// baseline. It ends the undo step being typed, so that Undo stops at the saved
+// text (and the panel reads clean there).
 func (p *QueryPanel) markSaved() {
+	p.editor.BreakUndoRun()
 	p.savedText = p.editor.Text()
 	p.dirtyValid = false
 }
@@ -381,53 +469,56 @@ func (p *QueryPanel) SetResultsMode(m ResultsMode) {
 		ResultsModeText: "Results To Text",
 		ResultsModeFile: "Results To File",
 	}[m]
-	p.renderActiveTab()
+	p.bindResultTabs(p.tabs.ActiveIndex())
 	p.app.setStatus(label + " selected for " + p.title)
 }
 
-// SetBounds positions the panel and lays out the editor/splitter/results.
-func (p *QueryPanel) SetBounds(x, y, w, h int) {
-	p.rect = core.Rect{X: x, Y: y, W: w, H: h}
-	// Row 0 is the title bar; the splitter manages everything below it.
-	p.splitter.SetBounds(x, y+1, w, h-1)
-	p.layoutChildren()
+// SetBounds positions the panel: the title row, then the editor/splitter/results.
+func (p *QueryPanel) SetBounds(x, y, w, h int) { p.frame.SetBounds(x, y, w, h) }
+
+// queryPanelBody is the panel below its connection bar: the editor and, once
+// shown, the splitter and results.
+type queryPanelBody struct{ p *QueryPanel }
+
+func (b queryPanelBody) SetBounds(x, y, w, h int) {
+	b.p.splitter.SetBounds(x, y, w, h)
+	b.p.layoutChildren()
+}
+
+func (b queryPanelBody) Draw(s tcell.Screen) {
+	p := b.p
+	p.editor.Draw(s)
+	if !p.resultsShown {
+		return
+	}
+	p.splitter.Focus(p.resultsHasFocus())
+	p.splitter.Draw(s)
+	p.updateResultsStatus()
+	p.results.SetTrailingSeparator(theme.Active().ShowGridTrailingSeparator)
+	p.tabs.DrawContent(s)
+}
+
+func (b queryPanelBody) DrawOverlay(s tcell.Screen) {
+	p := b.p
+	if p.resultsShown {
+		p.tabs.DrawOverlay(s)
+	}
+	// Drawn last, after the results grid's own overlay; see the "overlays drawn last"
+	// rule in ~/go/tuikit/ARCHITECTURE.md § Overlays.
+	p.editor.DrawOverlay(s)
 }
 
 func (p *QueryPanel) layoutChildren() {
 	if !p.resultsShown {
-		p.editor.SetBounds(p.rect.X, p.rect.Y+1, p.rect.W, p.rect.H-1)
-		p.tabRect, p.statusRect = core.Rect{}, core.Rect{}
+		r := p.splitter.Bounds()
+		p.editor.SetBounds(r.X, r.Y, r.W, r.H)
+		p.tabs.SetBounds(0, 0, 0, 0)
 		return
 	}
 	top := p.splitter.FirstRect()
 	bottom := p.splitter.SecondRect()
 	p.editor.SetBounds(top.X, top.Y, top.W, top.H)
-	// Once a result or plan exists, the first row of the results area is its tab bar.
-	// results, messages, resultsText and planView share the rect below it; only one
-	// is drawn or routed to at a time.
-	respY, respH := bottom.Y, bottom.H
-	if (p.result != nil || p.planView != nil) && bottom.H > 1 {
-		p.tabRect = core.Rect{X: bottom.X, Y: bottom.Y, W: bottom.W, H: 1}
-		respY, respH = bottom.Y+1, bottom.H-1
-	} else {
-		p.tabRect = core.Rect{}
-	}
-	// DataGrid draws its own status bar on the last row of its rect; the other three
-	// don't, so they get one row less and drawResultsStatus paints the same line into
-	// the gap. Sized here rather than per tab, so switching tabs needs no relayout.
-	// Below two rows nothing is left to give up.
-	p.statusRect = core.Rect{}
-	otherH := respH
-	if respH > 1 {
-		otherH = respH - 1
-		p.statusRect = core.Rect{X: bottom.X, Y: respY + respH - 1, W: bottom.W, H: 1}
-	}
-	p.results.SetBounds(bottom.X, respY, bottom.W, respH)
-	p.messages.SetBounds(bottom.X, respY, bottom.W, otherH)
-	p.resultsText.SetBounds(bottom.X, respY, bottom.W, otherH)
-	if p.planView != nil {
-		p.planView.SetBounds(bottom.X, respY, bottom.W, otherH)
-	}
+	p.tabs.SetBounds(bottom.X, bottom.Y, bottom.W, bottom.H)
 }
 
 // showResultsPane lays out the results area below the editor; see resultsShown.
@@ -453,27 +544,23 @@ func (p *QueryPanel) editorHasFocus() bool  { return p.active && !p.resultsFocus
 func (p *QueryPanel) resultsHasFocus() bool { return p.active && p.resultsFocused }
 
 // syncFocusVisuals applies editorHasFocus/resultsHasFocus to the editor's cursor,
-// the results grid's selection highlight and the Messages editor's cursor. Called
+// the active results child's highlight/cursor. Called
 // whenever p.active or p.resultsFocused changes, so at most one sub-region shows
 // as focused.
 func (p *QueryPanel) syncFocusVisuals() {
 	p.editor.Focus(p.editorHasFocus())
-	p.results.Focus(p.resultsHasFocus())
-	p.messages.Focus(p.resultsHasFocus())
-	if p.planView != nil {
-		p.planView.SetActive(p.resultsHasFocus())
-	}
+	p.tabs.Focus(p.resultsHasFocus())
 }
 
 // activeResultSet returns the result set the active tab shows, or ok false when
 // the active tab isn't one (Messages, Execution Plan) or there is no result.
-// Every caller indexing result.Sets by activeTab goes through here:
-// setResult/setActiveTab keep the indices in step, but a mismatch would panic.
+// The group's selected index is the only selection authority.
 func (p *QueryPanel) activeResultSet() (query.ResultSet, bool) {
-	if p.result == nil || p.activeTab < 0 || p.activeTab >= len(p.result.Sets) {
+	index := p.tabs.ActiveIndex()
+	if p.result == nil || index < 0 || index >= len(p.result.Sets) {
 		return query.ResultSet{}, false
 	}
-	return p.result.Sets[p.activeTab], true
+	return p.result.Sets[index], true
 }
 
 // columnType returns the declared SQL Server type of the active result set's

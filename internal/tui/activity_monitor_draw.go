@@ -7,191 +7,144 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/tui/dashboard"
 	fabricui "github.com/radix29/gossms/internal/tui/fabricdw"
+	"github.com/radix29/tuikit/charts"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/theme"
 	"github.com/radix29/tuikit/widgets"
 )
 
 // Draw renders the shared heading when present, controls and active tab.
 func (am *ActivityMonitor) Draw(s tcell.Screen) {
-	core.FillRect(s, am.rect, ' ', theme.StylePanel())
+	am.DrawContent(s)
+	am.DrawOverlay(s)
+}
+
+func (am *ActivityMonitor) DrawContent(s tcell.Screen) {
+	if am.tab.canvasTab() {
+		if err := am.rateChoice.RefreshInline(); err != nil {
+			am.app.setStatus(err.Error())
+		}
+		if am.tab.fabricTab() {
+			history := len(am.tools.Cells) - 1
+			cell := am.fabric.HistoryChoice.Button(&am.tools, history, am.app.contextMenu, func() core.Rect { return am.toolRect })
+			cell.KeepVisible, cell.MinWidth = true, am.tools.Cells[history].MinWidth
+			am.tools.Cells[history] = cell
+		}
+	}
+	am.tabBar().DrawContent(s)
+}
+
+func (am *ActivityMonitor) DrawOverlay(s tcell.Screen) {
+	am.group.DrawOverlay(s)
+}
+
+// tabBar binds the offered pages, current header data and collector actions.
+// Its indices are positions in visibleTabs, not amTab values.
+func (am *ActivityMonitor) tabBar() *controls.TabGroup {
+	tabs := am.visibleTabs()
+	if am.group == nil {
+		am.group = controls.NewTabGroupWithPages(nil, func(i int) { am.setTab(am.tabs[i]) })
+		am.group.OnFocus = func() { am.group.FocusContent(true) }
+	}
+	if !slices.Equal(am.tabs, tabs) {
+		pages := make([]controls.TabPage, len(tabs))
+		for i, tab := range tabs {
+			var content controls.TabContent
+			switch tab {
+			case amTabSessions:
+				content = am.sess
+			case amTabBlock:
+				content = am.blk
+			case amTabWaits:
+				content = am.waitsPane
+			default:
+				content = newAMCanvasPage(am, tab)
+			}
+			pages[i] = controls.TabPage{Label: amTabLabels[tab], Content: content}
+		}
+		am.tabs = tabs
+		am.group.SetPages(pages)
+	}
+	b := am.group
+	b.SetActiveIndex(slices.Index(tabs, am.tab))
+	b.Navigation = controls.TabNavigation{Cycling: true, ConsumeBoundary: true}
+	b.Layout = controls.TabGroupLayout{HeaderRows: 2, KeepHeader: true}
+	b.ActiveSummary = false
+	b.Tools, b.ToolsPrefix, b.Menu = &am.tools, am.toolPrefix, am.app.contextMenu
+	b.ToolsText, b.ReserveToolsText = "", false
+	if am.tab.canvasTab() {
+		b.ToolsText = am.collectionStatus()
+	}
 	if am.tab.fabricTab() {
-		am.layoutTools()
-		chrome := am.rect
-		chrome.H = min(chrome.H, am.tabRect.Bottom()-chrome.Y)
-		core.FillRect(s, chrome, ' ', theme.StyleChartSectionText())
-		am.fabric.DrawControls(s)
-	} else {
-		r := am.rect
-		r.H = min(r.H, 2)
-		core.FillRect(s, r, ' ', theme.StyleChartSectionText())
+		b.ReserveToolsText = b.ToolsText != "" && b.ToolsText != noSamplesStatus
 	}
 	h := am.header()
+	refresh := h.SampleTime != "" || !h.SampleAt.IsZero()
 	if am.initialLoading() {
 		h.SampleTime = "Refreshing" + widgets.SpinnerDots3.Frame(time.Since(am.loadingAt))
 	}
-	drawPanelTitle(s, am.rect, h, am.active, !am.refreshRect.IsZero(), am.refreshTools.Cells[0].Disabled)
-	am.drawTabBar(s)
-	am.drawToolbar(s)
-	if am.tab.canvasTab() {
-		am.drawDashboard(s)
-		return
+	b.Header = dashboard.MonitorHeader(h)
+	b.Header.Title = true
+	b.HeaderNote = nil
+	if !am.tab.fabricTab() && am.tab.canvasTab() {
+		text := am.collectionStatus()
+		if text == noSamplesStatus {
+			text = ""
+		}
+		am.collectorNote.State = widgets.StateFrame{Text: text, Severity: widgets.StateError}
+		b.HeaderNote = &am.collectorNote
 	}
-	am.procTab().draw(s)
-}
-
-// tabBar returns the offered tabs' bar, built fresh each call; drawing and
-// hit-testing share it so clicks land where they look. Its indices are
-// positions in visibleTabs, not amTab values.
-func (am *ActivityMonitor) tabBar() *controls.TabBar {
-	tabs := am.visibleTabs()
-	labels := make([]string, len(tabs))
-	for i, t := range tabs {
-		labels[i] = amTabLabels[t]
+	if refresh {
+		b.Header.ActionLabel = refreshButtonLabel
+		b.Header.ActionDisabled = am.refreshTools.Cells[0].Disabled
+		b.Header.OnAction = func() { am.refreshTools.RunCell(0) }
 	}
-	pal := theme.Active()
-	b := &controls.TabBar{
-		Labels: labels,
-		Active: slices.Index(tabs, am.tab),
-		Inset:  1,
-		// Same background as the dashboard section bars, so the dividing
-		// strips read as one system.
-		BarStyle: tcell.StyleDefault.Background(pal.ChartSectionBg).Foreground(pal.Text),
-		OnSelect: func(i int) { am.setTab(tabs[i]) },
-	}
-	if am.tab.fabricTab() {
-		b.BarStyle = theme.StyleChartSectionText()
-	}
-	b.SetBounds(am.tabRect.X, am.tabRect.Y, am.tabRect.W)
+	b.SetBounds(am.rect.X, am.rect.Y, am.rect.W, am.rect.H)
+	b.Focus(am.active)
+	// AM cycles whole pages with Tab; it has no separate strip focus stop.
+	b.FocusContent(true)
 	return b
 }
 
-// drawTabBar renders the offered tabs, styled like QueryPanel's result tabs.
-func (am *ActivityMonitor) drawTabBar(s tcell.Screen) {
-	if am.tabRect.H != 1 {
-		return
-	}
-	am.tabBar().Draw(s)
-}
-
-// drawToolbar renders the active tab's refresh controls.
-func (am *ActivityMonitor) drawToolbar(s tcell.Screen) {
-	if am.toolRect.H != 1 {
-		return
-	}
-	// Buttons wear the tooltip scheme: both are the panel's raised surfaces. Each
-	// is dimmed from its Disabled field; More never is, its contents being gated
-	// per control once opened. The prefix and collection state below go into
-	// columns the cells leave free.
-	prefixStyle := theme.StyleMenuDim()
-	am.tools.Draw(s, am.toolRect, nil, false)
-	if am.toolPrefix != "" && am.prefixVisible() {
-		core.DrawTextClipped(s, am.toolRect.X+1, am.toolRect.Y, am.toolRect.W-2,
-			prefixStyle, am.toolPrefix)
-	}
-	// Keep collector messages and failures beside the controls;
-	// the fixed heading above the tabs carries the refresh time.
-	if am.tab.canvasTab() {
-		// Fit into the space the controls leave, rather than right-aligned over
-		// the row and partly overpainted by buttons.
-		avail := am.toolRect.Right() - am.toolsEnd - 1
-		core.DrawTextRight(s, am.toolsEnd, am.toolRect.Y, avail,
-			theme.StyleMenuDim(), am.collectionText())
-	}
-
-}
-
-// drawDashboard blits the visible window of the active dashboard's fixed-size
-// off-screen canvas, then the scrollbars. Panel proportions never depend on the
-// viewport.
-func (am *ActivityMonitor) drawDashboard(s tcell.Screen) {
-	if am.viewRect.W <= 0 || am.viewRect.H <= 0 {
-		return
-	}
-	cw, ch := am.canvasSize()
-	previous := am.canvas
-	c := am.dashboardCanvas(cw, ch)
-
-	// Clamped here too: a resize can shrink the canvas under an older scroll
-	// offset.
-	vp := am.viewport()
-	am.panned(vp.Clamp())
-	c.Blit(s, core.Rect{X: vp.X, Y: vp.Y, W: am.viewRect.W, H: am.viewRect.H}, am.viewRect)
-
-	pal := theme.Active()
-	track := tcell.StyleDefault.Background(pal.GridHeader).Foreground(pal.Border)
-	thumb := tcell.StyleDefault.Background(pal.BorderActive).Foreground(pal.BorderActive)
-	vp.DrawScrollbars(s, track, thumb)
-
-	// Last, so the tooltip sits on top. Re-resolved against the freshly rebuilt
-	// hit map, moving it onto its sample's current column.
-	if !am.tab.fabricTab() || am.fabric.PinNeedsRefresh(c != previous, *vp) {
-		am.refreshTooltip()
-	}
-	am.drawTooltip(s, c)
-}
-
-// dashboardCanvas returns the active tab's canvas, re-rendering only when an
-// input changed. Draw runs on every event and a full render (eleven charts on
-// 150x61) costs milliseconds.
-//
-// Everything the render reads must be in the key, or the panel shows a stale
-// dashboard.
-func (am *ActivityMonitor) dashboardCanvas(cw, ch int) *core.Buffer {
-	key := amCanvasKey{
-		tab:      am.tab,
-		w:        cw,
-		h:        ch,
-		gen:      am.viewGen,
-		header:   am.header(),
-		interval: am.drawInterval(),
-		palette:  *theme.Active(),
-	}
-	if am.canvas != nil && am.canvasKey == key {
-		return am.canvas
-	}
-
-	c := core.NewBuffer(cw, ch)
-	// The panel ground first: the renders leave column gutters and the corner
-	// under each Y axis unpainted, and Blit copies those cells as they are. Left
-	// colourless they showed the screen's default ground (a strip of a different
-	// shade), and DimArea skips them, so they stayed bright behind a dialog.
-	c.Fill(' ', theme.StylePanel())
-	r := c.Rect()
-	if !am.tab.fabricTab() {
+func (am *ActivityMonitor) drawDashboard(s tcell.Screen, r core.Rect, key amCanvasKey) []charts.PlotHit {
+	if !key.tab.fabricTab() {
 		// The native identity row now lives above the tabs. Keep the existing
 		// renderers and chart clocks, placing that row just above the canvas.
 		r.Y--
 		r.H++
 	}
-	switch am.tab {
+	switch key.tab {
 	case amTabFabricPools, amTabFabricWarehouse:
-		am.hits, am.fabric.Buckets = fabricui.DrawFabric(c, c.Rect(), am.buildFabricView())
+		hits, buckets := fabricui.DrawFabric(s, r, am.buildFabricView())
+		am.fabric.Buckets = buckets
+		return hits
 	case amTabSample:
 		r.Y--
 		r.H++
 		v := am.sample
 		v.Header = key.header
-		am.hits = dashboard.DrawSample(c, r, v)
+		return dashboard.DrawSample(s, r, v)
 	case amTabTempDB:
 		v := am.tempdb
 		v.Header = key.header
 		v.Interval = key.interval
-		am.hits = dashboard.DrawTempDB(c, r, v)
+		return dashboard.DrawTempDB(s, r, v)
+	case amTabWaits:
+		v := am.waits
+		v.Header = key.header
+		v.Interval = key.interval
+		return dashboard.DrawWaits(s, r, v)
 	case amTabInstance:
 		v := am.instance
 		v.Header = key.header
 		v.Interval = key.interval
-		am.hits = dashboard.DrawInstance(c, r, v)
+		return dashboard.DrawInstance(s, r, v)
 	default:
 		v := am.history
 		v.Header = key.header
 		v.Interval = key.interval
-		am.hits = dashboard.DrawHistory(c, r, v)
+		return dashboard.DrawHistory(s, r, v)
 	}
-	am.canvas, am.canvasKey = c, key
-	return c
 }
 
 // drawInterval is the time one plotted column covers on the active tab, read at

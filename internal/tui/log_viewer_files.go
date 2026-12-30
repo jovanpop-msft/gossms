@@ -8,7 +8,7 @@ import (
 
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
-	"github.com/radix29/gossms/internal/fileutil"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/layout"
 )
@@ -40,7 +40,8 @@ func (lv *LogViewer) showLogTypeMenu() {
 // merged before. Merging, including across families, is the checklist reached
 // from the last entry.
 func (lv *LogViewer) showLogFileMenu() {
-	files := lv.files[lv.logType]
+	logType := lv.logType
+	files := lv.files[logType]
 	// The other family's list suffices to open the checklist: an instance whose
 	// Agent log cannot be enumerated must not lock the user out of merging the SQL
 	// Server files, and the reverse.
@@ -52,25 +53,20 @@ func (lv *LogViewer) showLogFileMenu() {
 	}
 	items := make([]controls.MenuItem, 0, len(files)+2)
 	for _, f := range files {
-		num := f.Number
+		ref := newLogFileRef(logType, f)
 		label := errorLogFileLabel(f)
 		// Every selected file is bulleted: with three merged, one bullet would
 		// misdescribe the grid.
-		if lv.isSelected(logFileRef{Type: lv.logType, Num: num}) {
+		if lv.isSelected(ref) {
 			label = controls.ChoiceMark + label
 		}
 		items = append(items, controls.MenuItem{Label: label, Action: func() {
-			lv.ShowLog(lv.logType, num)
+			lv.ShowLogs(logType, []logFileRef{ref})
 		}})
 	}
 	items = append(items,
 		controls.MenuItem{Divider: true},
-		controls.MenuItem{Label: "Select Files...", Action: func() {
-			// Seeded here, not in logFileChecklist, which every tick's refresh
-			// re-enters: seeding there would undo the tick that called it.
-			lv.pending = slices.Clone(lv.sel)
-			lv.showLogFileChecklist()
-		}})
+		controls.MenuItem{Label: "Select Files...", Action: lv.showLogFileChecklist})
 	lv.popMenu(logToolFile, items)
 }
 
@@ -92,7 +88,7 @@ func (lv *LogViewer) enumeratedFamilies() []gosmo.ErrorLogType {
 
 // showLogFileChecklist pops the multi-file picker: one tickable row per file,
 // every enumerated family in turn, then Select All / Clear, then the entry that
-// reads the ticked set. Toggles edit pending, so dismissing the menu leaves
+// reads the ticked set. Toggles edit a draft, so dismissing the menu leaves
 // the grid describing the files it actually holds.
 //
 // The set may span families. Archive numbers are not comparable across them,
@@ -102,81 +98,74 @@ func (lv *LogViewer) enumeratedFamilies() []gosmo.ErrorLogType {
 // Agent logs of the same minute side by side is the reason to look at the Agent
 // log at all.
 func (lv *LogViewer) showLogFileChecklist() {
-	lv.popMenu(logToolFile, lv.logFileChecklist())
-	lv.app.contextMenu.SetRefresh(lv.logFileChecklist)
+	lv.filesChecklist.SetConfig(containers.ChecklistConfig[logFileRef]{
+		Values: lv.checklistFiles,
+		Label:  lv.checklistFileLabel,
+		Group:  func(ref logFileRef) string { return ref.Type.String() },
+		Mode:   containers.ChecklistStaged,
+		Seed:   func() []logFileRef { return lv.sel },
+		Commit: func(refs []logFileRef) { lv.ShowLogs(lv.logType, refs) },
+		CommitLabel: func(refs []logFileRef) string {
+			return lv.checklistApplyLabel(refs, len(lv.enumeratedFamilies()) > 1)
+		},
+		CommitEnabled: func(refs []logFileRef) bool { return len(refs) > 0 },
+		CommitReason:  func([]logFileRef) string { return "tick at least one file" },
+		Extra: func() []controls.MenuItem {
+			return []controls.MenuItem{
+				{Divider: true},
+				{Label: "Select All", KeepOpen: true, Action: func() { lv.filesChecklist.SetDraft(lv.checklistFiles()) }},
+				{Label: "Clear", KeepOpen: true, Action: lv.filesChecklist.ClearDraft},
+				{Divider: true},
+			}
+		},
+		Empty: func() []controls.MenuItem {
+			return []controls.MenuItem{{Label: "(log list not loaded — Refresh)", Action: lv.Refresh}}
+		},
+	})
+	x, y := lv.Tools.MenuAnchor(logToolFile, lv.Bounds())
+	if err := lv.filesChecklist.Show(lv.app.contextMenu, x, y); err != nil {
+		lv.app.setStatus(err.Error())
+	}
 }
 
-// logFileChecklist builds showLogFileChecklist's rows from pending, as each
-// tick's refresh rebuilds them (the ☑/☐ and the Read entry's count follow).
-func (lv *LogViewer) logFileChecklist() []controls.MenuItem {
-	families := lv.enumeratedFamilies()
-	if len(families) == 0 {
-		return []controls.MenuItem{
-			{Label: "(log list not loaded — Refresh)", Action: lv.Refresh},
-		}
-	}
-	// Named only when there is something to tell apart: with one family
-	// enumerated, rows stay unprefixed.
-	named := len(families) > 1
-	items := make([]controls.MenuItem, 0, 8)
+func (lv *LogViewer) checklistFiles() []logFileRef {
 	var all []logFileRef
-	for i, t := range families {
-		if i > 0 {
-			items = append(items, controls.MenuItem{Divider: true})
-		}
+	for _, t := range lv.enumeratedFamilies() {
 		for _, f := range lv.files[t] {
-			all = append(all, logFileRef{Type: t, Num: f.Number})
+			all = append(all, newLogFileRef(t, f))
 		}
-		items = append(items, controls.CheckItems(lv.files[t],
-			func(f *gosmo.ErrorLogFile) bool {
-				return slices.Contains(lv.pending, logFileRef{Type: t, Num: f.Number})
-			},
-			func(f *gosmo.ErrorLogFile) string {
-				if named {
-					return logFamilyShortName(t) + " — " + errorLogFileLabel(f)
-				}
-				return errorLogFileLabel(f)
-			},
-			func(f *gosmo.ErrorLogFile) {
-				ref := logFileRef{Type: t, Num: f.Number}
-				if j := slices.Index(lv.pending, ref); j >= 0 {
-					lv.pending = slices.Delete(lv.pending, j, j+1)
-				} else {
-					lv.pending = append(lv.pending, ref)
-				}
-			})...)
 	}
-	return append(items,
-		controls.MenuItem{Divider: true},
-		controls.MenuItem{Label: "Select All", KeepOpen: true, Action: func() { lv.pending = all }},
-		controls.MenuItem{Label: "Clear", KeepOpen: true, Action: func() { lv.pending = nil }},
-		controls.MenuItem{Divider: true},
-		controls.MenuItem{
-			Label:   lv.checklistApplyLabel(named),
-			Enabled: func() bool { return len(lv.pending) > 0 },
-			Note:    "tick at least one file",
-			Action:  func() { lv.ShowLogs(lv.logType, lv.pending) },
-		})
+	return all
+}
+
+func (lv *LogViewer) checklistFileLabel(ref logFileRef) string {
+	for _, f := range lv.files[ref.Type] {
+		if newLogFileRef(ref.Type, f) == ref {
+			if len(lv.enumeratedFamilies()) > 1 {
+				return logFamilyShortName(ref.Type) + " — " + errorLogFileLabel(f)
+			}
+			return errorLogFileLabel(f)
+		}
+	}
+	return logFileFamilyLabel(ref)
 }
 
 // checklistApplyLabel names what the checklist's last entry will read, so the
 // count is visible before the menu closes. named carries the single-file rule:
 // the family is part of the name only while more than one is on offer.
-func (lv *LogViewer) checklistApplyLabel(named bool) string {
-	if len(lv.pending) == 1 {
+func (lv *LogViewer) checklistApplyLabel(refs []logFileRef, named bool) string {
+	if len(refs) == 1 {
 		if named {
-			return "Read " + logFileFamilyLabel(lv.pending[0])
+			return "Read " + logFileFamilyLabel(refs[0])
 		}
-		return "Read " + logFileShortLabel(lv.pending[0])
+		return "Read " + logFileShortLabel(refs[0])
 	}
-	return fmt.Sprintf("Read %d files", len(lv.pending))
+	return fmt.Sprintf("Read %d files", len(refs))
 }
 
-// popMenu shows items under tool i, or at the panel's top-left if that cell
-// didn't fit.
+// popMenu shows items as tool i's menu (ToolRow.ShowMenu).
 func (lv *LogViewer) popMenu(i int, items []controls.MenuItem) {
-	x, y := lv.tools.MenuAnchor(i, lv.rect)
-	lv.app.contextMenu.Show(x, y, items)
+	lv.Tools.ShowMenu(lv.app.contextMenu, i, lv.Bounds(), items)
 }
 
 // export writes the entries currently shown (the filtered set, not the whole
@@ -196,26 +185,7 @@ func (lv *LogViewer) export() {
 	case lv.multiFile():
 		name = fmt.Sprintf("%s-log-%dfiles.txt", family, len(lv.sel))
 	}
-	lv.app.fileDialog().ShowSave("Export Log", name, func(path string) {
-		// Rendered on the UI goroutine, with only the write off it: applyFilter reuses
-		// shown's backing array, so a slice snapshot would be rewritten under the
-		// goroutine by the next filter keystroke.
-		text := lv.exportText()
-		n := len(lv.shown)
-		lv.app.safego("exporting a log", func() {
-			// On the UI goroutine this would freeze the app: a big log to a network path
-			// takes seconds.
-			err := fileutil.WriteAtomic(path, []byte(text), 0o644)
-			lv.app.postAndWake(func() {
-				if err != nil {
-					lv.app.setStatus(fmt.Sprintf("Export failed: %v", err))
-					return
-				}
-				lv.app.setStatus(fmt.Sprintf("Exported %d entries to %s", n, path))
-			})
-		})
-		lv.app.setStatus(fmt.Sprintf("Exporting %d entries to %s...", n, path))
-	})
+	lv.app.exportRows("Export Log", name, func() (string, int) { return lv.exportText(), len(lv.shown) })
 }
 
 // exportText renders the shown entries as the tab-separated file's contents.

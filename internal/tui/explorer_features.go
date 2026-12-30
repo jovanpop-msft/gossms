@@ -16,6 +16,7 @@ const (
 	oeLinkedServers
 	oeServerTriggers
 	oeAgent
+	oeSSISCatalogs
 	oeReplication
 	oeAlwaysOn
 	oeResourceGovernor
@@ -23,6 +24,7 @@ const (
 	oeDatabaseXEvents
 	oeServerLogs
 	oeDatabaseMail
+	oePolicyManagement
 	oeServerCredentials
 	oeCryptographicProviders
 	oeServerAudits
@@ -76,10 +78,11 @@ const (
 
 const (
 	oeServerObjectFeatures = oeBackupDevices | oeEndpoints | oeLinkedServers | oeServerTriggers
-	oeManagementFeatures   = oeResourceGovernor | oeServerXEvents | oeServerLogs | oeDatabaseMail
-	oeExternalResources    = oeExternalFileFormats | oeExternalLibraries
+	oeManagementFeatures   = oeResourceGovernor | oeServerXEvents | oeServerLogs | oeDatabaseMail |
+		oePolicyManagement
+	oeExternalResources = oeExternalFileFormats | oeExternalLibraries
 
-	oeInstanceFeatures = oeServerObjectFeatures | oeManagementFeatures | oeAgent |
+	oeInstanceFeatures = oeServerObjectFeatures | oeManagementFeatures | oeAgent | oeSSISCatalogs |
 		oeReplication | oeAlwaysOn | oeServerCredentials | oeCryptographicProviders |
 		oeServerAudits | oeBackup | oeRestore | oeBackupHistory
 )
@@ -108,14 +111,23 @@ func explorerSupport(sc *db.ServerConn) explorerFeatures {
 		f |= oeExternalFunctions
 	}
 	if info.IsDatabaseScoped() {
-		f &^= oeResourceGovernor | oeDatabaseMail | oeReplication | oeServerXEvents
+		f &^= oeResourceGovernor | oeDatabaseMail | oePolicyManagement | oeReplication | oeServerXEvents | oeSSISCatalogs
 		f |= oeDatabaseXEvents
+	}
+	if info.IsManagedInstance() {
+		// Microsoft lists Policy-Based Management as unsupported there.
+		f &^= oePolicyManagement
 	}
 	if info != nil && info.EngineEdition == gosmo.EngineAzureSQLDatabase {
 		// Azure SQL retains ordinary database objects (including CHECK/DML/DDL
 		// triggers), but has no CLR, FileTables, ML libraries or SQL Server Audit.
 		f &^= oeInstanceFeatures | oeCreateServerRole | oeServiceBroker | oeCLR |
 			oeFileTables | oeExternalLibraries | oeDatabaseAudits
+	}
+	if info != nil && info.Platform == "Linux" {
+		// Integration Services has no catalog there: it is CLR code in an UNSAFE
+		// assembly.
+		f &^= oeSSISCatalogs
 	}
 	if !info.AtLeast(gosmo.SQLServer2017) {
 		f &^= oeGraphTables | oeExternalLibraries

@@ -3,8 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -66,11 +68,7 @@ func pageAGReadOnlyRouting(sc *db.ServerConn, agName string) propPage {
 
 			headers := []string{"Server instance", "Read-only routing URL", "Read-only routing list"}
 			gridRows := func() [][]string {
-				rows := make([][]string, len(edits))
-				for i, e := range edits {
-					rows[i] = []string{e.name, e.url, e.list}
-				}
-				return rows
+				return slicex.Map(edits, func(e *agRoutingEdit) []string { return []string{e.name, e.url, e.list} })
 			}
 			grid := controls.NewDataGrid()
 			grid.SetData(headers, gridRows())
@@ -107,15 +105,14 @@ func pageAGReadOnlyRouting(sc *db.ServerConn, agName string) propPage {
 				listRow.SetValue(current.list)
 			}
 			reload := propsheet.BindGridDetail(grid, headers, gridRows, commitCurrent, syncFromSelection)
+			onDetailEdit([]propsheet.Row{urlRow, listRow}, func() {
+				commitCurrent()
+				redrawGrid(grid, headers, gridRows())
+			})
 
 			gridRow := propsheet.NewGridRow(grid, 9)
 			gridRow.DirtyFn = func() bool {
-				for _, e := range edits {
-					if e.dirty() {
-						return true
-					}
-				}
-				return false
+				return slices.ContainsFunc(edits, (*agRoutingEdit).dirty)
 			}
 			gridRow.RevertFn = func() {
 				for _, e := range edits {

@@ -11,15 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
 )
 
-// The maint group (phase 8): maint backup (admin, as query run classes
-// BACKUP, D1) and maint backup-history (read), D4; maint restore is in
-// maint_restore.go, the index and statistics commands in maint_index.go,
-// maint checkdb in maint_checkdb.go.
+// The maint group: maint backup (admin, as query run classes BACKUP) and maint
+// backup-history (read); maint restore is in maint_restore.go, the index and
+// statistics commands in maint_index.go, maint checkdb in maint_checkdb.go.
 
 // The maint backup commands' own options; --to and --type are shared names
 // (security grant's --to, object list's --type).
@@ -307,10 +307,7 @@ func backupRefused(ctx context.Context, db *gosmo.Database, action gosmo.BackupA
 
 // backupFields is maint backup's record of the backup it makes, or would.
 func backupFields(db, typ string, opts gosmo.BackupOptions) []output.Field {
-	to := make([]string, len(opts.Devices))
-	for i, t := range opts.Devices {
-		to[i] = t.String()
-	}
+	to := slicex.Map(opts.Devices, func(t gosmo.BackupTarget) string { return t.String() })
 	compression := "default"
 	if opts.Compression != nil {
 		compression = map[bool]string{true: "on", false: "off"}[*opts.Compression]
@@ -332,11 +329,7 @@ func backupFields(db, typ string, opts gosmo.BackupOptions) []output.Field {
 func backupSetFields(ctx context.Context, srv *gosmo.Server, opts gosmo.BackupOptions, typ string, res *output.Result) []output.Field {
 	keys := []string{"setNumber", "backupStart", "backupFinish", "sizeBytes", "compressedBytes", "compressed", "hasChecksums"}
 	nulls := func() []output.Field {
-		f := make([]output.Field, len(keys))
-		for i, k := range keys {
-			f[i] = output.Field{Key: k, Null: true}
-		}
-		return f
+		return slicex.Map(keys, func(k string) output.Field { return output.Field{Key: k, Null: true} })
 	}
 	headers, err := srv.BackupHeaders(ctx, opts.Devices...)
 	if err != nil {

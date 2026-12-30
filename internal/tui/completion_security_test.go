@@ -38,6 +38,9 @@ func newSecurityCompletionPanel(t *testing.T) *QueryPanel {
 		securityName{class: "OBJECT", schema: "dbo", name: "Orders", objectClass: gosmo.SecurableTable},
 		securityName{class: "OBJECT", schema: "dbo", name: "MessageQueue", objectClass: securityQueueClass},
 		securityName{class: "OBJECT", schema: "dbo", name: "RunReport", objectClass: gosmo.SecurableProcedure})
+	seed(p.database, "schemas", securityName{class: "SCHEMA", name: "dbo"}, securityName{class: "SCHEMA", name: "empty"},
+		securityName{class: "SCHEMA", name: "db_owner", fixed: true}, securityName{class: "SCHEMA", name: "sales"},
+		securityName{class: "SCHEMA", name: "sys"})
 	seed(p.database, "database-principals",
 		securityName{class: "USER", name: "reader"}, securityName{class: "ROLE", name: "report role"},
 		securityName{class: "USER", name: "odd] user"},
@@ -54,7 +57,7 @@ func TestSecurityCompletionGrammar(t *testing.T) {
 		not  []string
 	}{
 		{"GR|", []string{"GRANT"}, nil},
-		{"DE|", []string{"DENY", "DELETE"}, nil},
+		{"DE|", []string{"DENY", "DELETE", "DECLARE", "DEALLOCATE"}, nil},
 		{"RE|", []string{"REVOKE"}, nil},
 		{"GRANT |", []string{"SELECT", "CREATE TABLE", "CONTROL SERVER", "ALTER ANY LOGIN"}, []string{"COUNT", "Customers"}},
 		{"CREATE PROCEDURE p AS GRANT |", []string{"SELECT", "CREATE TABLE", "CONTROL SERVER"}, []string{"dbo.Customers"}},
@@ -80,7 +83,7 @@ func TestSecurityCompletionGrammar(t *testing.T) {
 		{"GRANT SELECT ON |", []string{"OBJECT::", "SCHEMA::", "DATABASE::", "dbo.Customers"}, []string{"COUNT", "SERVER::"}},
 		{"GRANT CONTROL ON SERVER |", []string{"ROLE::"}, nil},
 		{"GRANT SELECT ON OBJECT::dbo.Cus|", []string{"Customers"}, []string{"COUNT"}},
-		{"GRANT SELECT ON SCHEMA::|", []string{"dbo", "sales"}, nil},
+		{"GRANT SELECT ON SCHEMA::|", []string{"dbo", "empty", "sales", "sys"}, nil},
 		{"GRANT SELECT ON DATABASE::|", []string{"testdb"}, nil},
 		{"GRANT SELECT ON dbo.Customers |", []string{"TO"}, []string{"FROM", "WHERE"}},
 		{"REVOKE SELECT ON dbo.Customers |", []string{"TO", "FROM"}, nil},
@@ -212,7 +215,7 @@ func TestSecurityCompletionEditor(t *testing.T) {
 		{"GRANT SELECT ON dbo.Customers (", "odd", ") TO reader", "GRANT SELECT ON dbo.Customers ([odd]] col]|) TO reader"},
 		{"GRANT SELECT ON dbo.Customers TO [", "report", "", "GRANT SELECT ON dbo.Customers TO [report role] |"},
 		{"GRANT SELECT ON dbo.", "cus", " TO reader", "GRANT SELECT ON dbo.Customers |TO reader"},
-		{"GRANT SELECT ON dbo.Customers TO [", "rea", "] WITH GRANT OPTION", "GRANT SELECT ON dbo.Customers TO reader |WITH GRANT OPTION"},
+		{"GRANT SELECT ON dbo.Customers TO [", "rea", "] WITH GRANT OPTION", "GRANT SELECT ON dbo.Customers TO [reader] |WITH GRANT OPTION"},
 		{"GRANT SELECT ON dbo.Customers TO ", "rea", " -- keep", "GRANT SELECT ON dbo.Customers TO reader |-- keep"},
 		{"GRANT SELECT ON dbo.Customers TO ", "rea", "\nSELECT 1", "GRANT SELECT ON dbo.Customers TO reader |\nSELECT 1"},
 		{"GRANT SELECT ON dbo.Customers TO ", "odd", "", "GRANT SELECT ON dbo.Customers TO [odd]] user] |"},
@@ -472,7 +475,7 @@ func TestSecurityCompletionTypedCatalogs(t *testing.T) {
 			f.On("WHERE r.type = 'R'", gosmotest.Rows([]any{"TargetServerRole", int64(10), false, "dbo", "[]", now, now}))
 			f.On("FROM   sys.endpoints", gosmotest.Rows([]any{int64(10), "TargetEndpoint", "dbo", "TCP", "DATABASE_MIRRORING", "STARTED", false, int64(5022)}))
 			f.On("FROM sys.availability_groups", gosmotest.Rows([]any{"guid", "TargetGroup", "", "", "WSFC", "PRIMARY",
-				int64(1), int64(1), int64(1), false, false, false, false, int64(0), false, "", "", ""}))
+				int64(1), int64(1), int64(1), false, false, false, false, int64(0), false, "", "", "", ""}))
 			f.On("FROM   sys.assemblies", gosmotest.Rows([]any{"TargetAssembly", int64(10), "dbo", "", "SAFE_ACCESS", true, true, now, now}))
 			f.On("FROM   sys.asymmetric_keys", gosmotest.Rows([]any{"TargetAsymmetric", int64(10), int64(1), "RSA_2048", int64(2048), "", []byte{1}, "dbo", "", ""}))
 			f.On("FROM   sys.symmetric_keys", gosmotest.Rows([]any{"TargetSymmetric", int64(10), int64(1), "dbo", "AES_256", int64(256), "guid", now, now, "", nil, nil, nil}))

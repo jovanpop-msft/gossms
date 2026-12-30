@@ -45,7 +45,7 @@ func planForm(t *testing.T) *RestoreDialog {
 	d.ddHistDB = widgets.NewDropDown("Database:   ", []string{"AppDB"}, 40)
 	d.cbTail = widgets.NewCheckBox("Tail-log backup first")
 	d.cbClose.SetChecked(true)
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 	at := func(h int) time.Time { return time.Date(2026, 10, 27, h, 0, 0, 0, time.UTC) }
 	d.allHistory = []*gosmo.BackupInfo{
 		{BackupSetID: 4, SetType: gosmo.BackupSetLog, BackupFinish: at(4), DeviceName: `E:\b\log2.trn`, Devices: []string{`E:\b\log2.trn`}, FirstLSN: "200", LastLSN: "400"},
@@ -53,10 +53,10 @@ func planForm(t *testing.T) *RestoreDialog {
 		{BackupSetID: 2, SetType: gosmo.BackupSetLog, BackupFinish: at(2), DeviceName: `E:\b\log1.trn`, Devices: []string{`E:\b\log1.trn`}, FirstLSN: "90", LastLSN: "200"},
 		{BackupSetID: 1, SetType: gosmo.BackupSetDatabase, BackupFinish: at(1), DeviceName: `E:\b\full.bak`, Devices: []string{`E:\b\full.bak`}, FirstLSN: "100", LastLSN: "120", BackupSetGUID: "g1"},
 	}
-	d.planOffered = true
 	pickHistory(d, d.allHistory, 0)
-	d.ddHistSet = widgets.NewDropDown("Backup Set: ", []string{planEntryLabel, "a", "b", "c", "d"}, 48)
+	d.historyChoice.SetValues(append([]*gosmo.BackupInfo{nil}, d.allHistory...))
 	d.ddHistSet.SetSelected(0)
+	d.buildForm()
 	return d
 }
 
@@ -199,17 +199,18 @@ func TestRestorePlanReadsHistoryBeforeTheTailLog(t *testing.T) {
 	d.app, d.sc = app, sc
 	d.cbTail.SetChecked(true)
 
-	d.beginRestore(d.sourceForRestore(), "AppDB")
+	d.beginRestore(d.restoreRequest(d.sourceForRestore(), "AppDB"))
+	task := app.tasks.All()[0]
 	deadline := time.Now().Add(5 * time.Second)
-	for !d.task.Done {
+	for !task.Done {
 		if time.Now().After(deadline) {
 			t.Fatal("the restore task never finished")
 		}
 		app.drainPending()
 		time.Sleep(time.Millisecond)
 	}
-	if !errors.Is(d.task.Err, broken) {
-		t.Errorf("task error = %v, want the history failure", d.task.Err)
+	if !errors.Is(task.Err, broken) {
+		t.Errorf("task error = %v, want the history failure", task.Err)
 	}
 	for _, q := range append(inst.Statements(), inst.Reads("BACKUP")...) {
 		if strings.Contains(q, "BACKUP LOG") {
@@ -220,19 +221,21 @@ func TestRestorePlanReadsHistoryBeforeTheTailLog(t *testing.T) {
 
 // runPlanTask runs d's plan as the Restore button does, into AppDB, and waits
 // for the task to finish.
-func runPlanTask(t *testing.T, d *RestoreDialog) {
+func runPlanTask(t *testing.T, d *RestoreDialog) *Task {
 	t.Helper()
 	app := newTestApp()
 	d.app = app
-	d.beginRestore(d.sourceForRestore(), "AppDB")
+	d.beginRestore(d.restoreRequest(d.sourceForRestore(), "AppDB"))
+	task := app.tasks.All()[0]
 	deadline := time.Now().Add(5 * time.Second)
-	for !d.task.Done {
+	for !task.Done {
 		if time.Now().After(deadline) {
 			t.Fatal("the restore task never finished")
 		}
 		app.drainPending()
 		time.Sleep(time.Millisecond)
 	}
+	return task
 }
 
 // assertNoTailLog fails the test when inst saw the tail-log backup.
@@ -245,7 +248,7 @@ func assertNoTailLog(t *testing.T, inst *gFake) {
 	}
 }
 
-// B1: every set's header is read before the tail-log backup. A backup file
+// Every set's header is read before the tail-log backup. A backup file
 // deleted since the history recorded it must refuse the plan while the
 // database is still online, not after the tail log has left it RESTORING.
 func TestRestorePlanReadsEverySetBeforeTheTailLog(t *testing.T) {
@@ -259,14 +262,14 @@ func TestRestorePlanReadsEverySetBeforeTheTailLog(t *testing.T) {
 	d := planForm(t)
 	d.sc = sc
 	d.cbTail.SetChecked(true)
-	runPlanTask(t, d)
-	if d.task.Err == nil || !strings.Contains(d.task.Err.Error(), "Cannot open backup device") {
-		t.Errorf("task error = %v, want the header failure", d.task.Err)
+	task := runPlanTask(t, d)
+	if task.Err == nil || !strings.Contains(task.Err.Error(), "Cannot open backup device") {
+		t.Errorf("task error = %v, want the header failure", task.Err)
 	}
 	assertNoTailLog(t, inst)
 }
 
-// B1: with Verify ticked, every history set is verified before the tail-log
+// With Verify ticked, every history set is verified before the tail-log
 // backup, so a set that fails verification refuses the plan with the database
 // still online.
 func TestRestorePlanVerifiesEverySetBeforeTheTailLog(t *testing.T) {
@@ -283,14 +286,14 @@ func TestRestorePlanVerifiesEverySetBeforeTheTailLog(t *testing.T) {
 	d.sc = sc
 	d.cbTail.SetChecked(true)
 	d.cbVerify.SetChecked(true)
-	runPlanTask(t, d)
-	if d.task.Err == nil || !strings.Contains(d.task.Err.Error(), "not valid") {
-		t.Errorf("task error = %v, want the verify failure", d.task.Err)
+	task := runPlanTask(t, d)
+	if task.Err == nil || !strings.Contains(task.Err.Error(), "not valid") {
+		t.Errorf("task error = %v, want the verify failure", task.Err)
 	}
 	assertNoTailLog(t, inst)
 }
 
-// B1: a plan that runs reads and verifies every history set, then backs up the
+// A plan that runs reads and verifies every history set, then backs up the
 // tail, then restores — and verifies the tail only once its file exists, just
 // before restoring it.
 func TestRestorePlanRunsInOrder(t *testing.T) {
@@ -310,9 +313,8 @@ func TestRestorePlanRunsInOrder(t *testing.T) {
 	d.sc = sc
 	d.cbTail.SetChecked(true)
 	d.cbVerify.SetChecked(true)
-	runPlanTask(t, d)
-	if d.task.Err != nil {
-		t.Fatalf("task error = %v", d.task.Err)
+	if task := runPlanTask(t, d); task.Err != nil {
+		t.Fatalf("task error = %v", task.Err)
 	}
 	var order []string
 	for _, q := range inst.Queries() {

@@ -5,8 +5,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/textutil"
 	gosmo "github.com/radix29/gosmo"
-	"github.com/radix29/gossms/internal/textutil"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // log_viewer_rows.go is what the read's rows become on screen: grid columns,
@@ -57,7 +59,7 @@ func (lv *LogViewer) cells(r logRow) []string {
 // applyFilter rebuilds shown from entries and hands it to the grid, matching a
 // case-insensitive substring over source and message. Empty shows everything.
 func (lv *LogViewer) applyFilter() {
-	lv.invalidateDetailCache()
+	lv.Details.Invalidate()
 	needle := strings.ToLower(strings.TrimSpace(lv.filter.Value()))
 	lv.shown = lv.shown[:0]
 	for _, r := range lv.entries {
@@ -65,20 +67,10 @@ func (lv *LogViewer) applyFilter() {
 			lv.shown = append(lv.shown, r)
 		}
 	}
-	rows := make([][]string, 0, len(lv.shown))
-	for _, r := range lv.shown {
-		rows = append(rows, lv.cells(r))
-	}
-	lv.grid.SetData(lv.gridColumns(), rows)
-	lv.detail.Scroll = 0
+	rows := slicex.Map(lv.shown, func(r logRow) []string { return lv.cells(r) })
+	lv.Grid.SetData(lv.gridColumns(), rows)
+	lv.Details.Scroll = 0
 	lv.setStatus(lv.summary())
-}
-
-// invalidateDetailCache forces the next detailLines call to re-wrap. The cache
-// is keyed on the entry pointer, but the file-naming lines can change on a
-// fresh enumeration ("Archive #3" renamed) without the entry changing.
-func (lv *LogViewer) invalidateDetailCache() {
-	lv.detailCacheEntry, lv.detailCache = nil, nil
 }
 
 // summary is the status line under the grid: how much of the file is shown,
@@ -148,14 +140,14 @@ func (lv *LogViewer) showSearch() {
 	}
 	lv.app.logSearchDialog().ShowLogSearch(lv.search, func(search gosmo.LogSearch) {
 		lv.search = search
-		lv.detail.Scroll = 0
+		lv.Details.Scroll = 0
 		lv.Load()
 	})
 }
 
 // setStatus writes the panel's one-line state into the grid's status bar,
 // beside the rows it describes.
-func (lv *LogViewer) setStatus(s string) { lv.grid.SetStatus(s) }
+func (lv *LogViewer) setStatus(s string) { lv.Grid.SetStatus(s) }
 
 // logEntryMatches reports whether needle (already lowercased) appears in the
 // entry's source or message.
@@ -201,7 +193,7 @@ func splitLogLines(s string) []string {
 // selectedLogRow is the row the grid's cursor is on, and whether there is one.
 // Indexed against shown, which the grid was built from.
 func (lv *LogViewer) selectedLogRow() (logRow, bool) {
-	row := lv.grid.SelectedRow()
+	row := lv.Grid.SelectedRow()
 	if row < 0 || row >= len(lv.shown) {
 		return logRow{}, false
 	}

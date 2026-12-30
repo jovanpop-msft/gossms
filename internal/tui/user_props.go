@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -33,13 +34,11 @@ func userPropPages(d *PropDialog, sc *db.ServerConn, dbName, userName string) []
 		// (TestAnObjectScopedPageNamesItsSecurable).
 		withRequiresOn(pageUserGeneral(sc, dbName, namePtr), dbName, "", userName, gate.AlterAnyUser),
 		withRequires(pagePrincipalOwnedSchemas(sc, dbName, namePtr, "user"), dbName, gate.AlterAnySchema, gate.ControlDB),
-		// Gated on the user, not on the roles it lists: membership checks ALTER on
-		// the member as well as on the role, so a user carrying a class-4 DENY cannot
-		// be added to any role (verified live 2026-09-04: ALTER ROLE db_datareader
-		// ADD MEMBER u refused under DENY ALTER ON USER::u). The per-role half is not
-		// expressible in one page-level banner, the same reason Login Properties'
-		// User Mapping declares nothing.
-		withRequiresOn(pageUserMembership(sc, dbName, namePtr), dbName, "", userName, gate.AlterAnyDBRoleMembers),
+		// Membership declares nothing, deliberately: what permits ALTER ROLE r ADD/DROP
+		// MEMBER depends on the role, and the owner of one role holds no database-wide
+		// right. The page locks the other rows itself. See
+		// gate.MayChangeDatabaseRoleMembers.
+		pageUserMembership(sc, dbName, namePtr),
 		withRequires(pageDatabasePrincipalSecurables(d, sc, dbName, namePtr), dbName, gate.ControlDB),
 		pagePrincipalEffectivePermissions(d, sc, dbName, namePtr),
 		// Named for the same reason General is: sp_addextendedproperty at
@@ -132,10 +131,7 @@ func pageUserGeneral(sc *db.ServerConn, dbName string, userName *string) propPag
 				if fixedLogin {
 					rows = append(rows, propsheet.Static("Login name", "n/a"))
 				} else {
-					loginNames := make([]string, len(logins))
-					for i, l := range logins {
-						loginNames[i] = l.Name
-					}
+					loginNames := slicex.Map(logins, func(l *gosmo.Login) string { return l.Name })
 					loginItems := append([]string{noneItem}, loginNames...)
 					loginRow = propsheet.SelectPreserving("Login name", loginItems, u.LoginName, noneItem)
 					rows = append(rows, loginRow)
@@ -146,10 +142,7 @@ func pageUserGeneral(sc *db.ServerConn, dbName string, userName *string) propPag
 						propsheet.Static("Mapped to", orDefault(u.MappedObject, "(not found)")),
 						propsheet.Static("Default schema", "n/a"))
 				} else {
-					schemaNames := make([]string, len(schemas))
-					for i, s := range schemas {
-						schemaNames[i] = s.Name
-					}
+					schemaNames := slicex.Map(schemas, func(s *gosmo.Schema) string { return s.Name })
 					schemaRow = propsheet.SelectPreserving("Default schema", schemaNames, u.DefaultSchema, unsetItem)
 					rows = append(rows, schemaRow)
 				}
@@ -282,38 +275,34 @@ func pageUserMembership(sc *db.ServerConn, dbName string, userName *string) prop
 			}
 			rolesGrid := propsheet.NewToggleGrid([]string{"Member", "Role", "Description"}, []int{0}, 10)
 			rolesGrid.SetRows(text, values)
+			caps := sc.DatabaseCapabilities(ctx, dbName)
+			locked := lockRoleRows(rolesGrid, len(roles), func(i int) bool {
+				return gate.MayChangeDatabaseRoleMembers(sc.Capabilities(), caps, dbName, roles[i])
+			})
 
 			roleTypeStatic := propsheet.Static("Role type", "")
 			ownerStatic := propsheet.Static("Owner", "")
 			membersStatic := propsheet.Static("Members", "")
-			syncFromSelection := func(row int) {
-				if row < 0 || row >= len(roles) {
-					roleTypeStatic.SetValue("")
-					ownerStatic.SetValue("")
-					membersStatic.SetValue("")
-					return
-				}
+			detail := propsheet.NewStaticBlock(roleTypeStatic, ownerStatic, membersStatic)
+			detail.BindGrid(rolesGrid.Grid, func(row int) []string {
 				r := roles[row]
 				roleType := "Database role"
 				if r.IsFixedRole {
 					roleType = "Fixed database role"
 				}
-				roleTypeStatic.SetValue(roleType)
-				ownerStatic.SetValue(r.Owner)
-				membersStatic.SetValue(strconv.Itoa(len(r.Members)))
-			}
-			rolesGrid.Grid.OnSelectRow = syncFromSelection
-			if len(roles) > 0 {
-				syncFromSelection(0)
-			}
+				return []string{roleType, r.Owner, strconv.Itoa(len(r.Members))}
+			})
 
-			f := propsheet.NewForm(
-				propsheet.Section("Database role membership"),
-				rolesGrid,
+			rows := []propsheet.Row{propsheet.Section("Database role membership"), rolesGrid}
+			if len(locked) > 0 {
+				rows = append(rows, propsheet.Note(databaseRolesLockedNote))
+			}
+			rows = append(rows,
 				propsheet.Section("Selected role"),
 				roleTypeStatic, ownerStatic, membersStatic,
 				propsheet.Note("Space/Enter (or click) on Member toggles this user's membership in the selected role."),
 			)
+			f := propsheet.NewForm(rows...)
 
 			apply := func(ctx context.Context) error {
 				d, err := sc.Server.DatabaseByName(ctx, dbName)

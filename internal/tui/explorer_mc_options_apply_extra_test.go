@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/radix29/gossms/internal/config"
@@ -26,9 +27,9 @@ func TestOptionsCancelKeepsClassicExplorerAndConfig(t *testing.T) {
 
 	d := withScreen(NewOptionsDialog(a), a.screen)
 	d.Show()
-	d.ddTheme.SetSelected(2) // MC
-	d.rbIconStyle.SetSelected(1)
-	d.doButton(1)
+	d.ddTheme.SetSelected(slices.Index(config.AllColorThemes(), config.ThemeMC))
+	d.ddIconStyle.SetSelected(1)
+	pressOptionsButton(d, optionsCancel)
 
 	if a.cfg.Theme != config.ThemeDark || a.cfg.IconStyle != config.IconStylePortable {
 		t.Fatalf("cancel changed cfg: %v/%v", a.cfg.Theme, a.cfg.IconStyle)
@@ -70,8 +71,8 @@ func TestOptionsApplyMCKeepsSelectionAndAnchorAcrossIconStyles(t *testing.T) {
 
 		d := withScreen(NewOptionsDialog(a), a.screen)
 		d.Show()
-		d.ddTheme.SetSelected(3) // MC - retro
-		d.rbIconStyle.SetSelected(i)
+		d.ddTheme.SetSelected(slices.Index(config.AllColorThemes(), config.ThemeMCRetro))
+		d.ddIconStyle.SetSelected(i)
 		d.apply()
 
 		if a.cfg.Theme != config.ThemeMCRetro || a.cfg.IconStyle != style {

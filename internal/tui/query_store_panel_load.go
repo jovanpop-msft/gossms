@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/loop"
 )
 
 // query_store_panel_load.go is the report read: the options the toolbar's
@@ -19,6 +21,7 @@ import (
 // from another tree node comes through here, so an open panel switches view
 // instead of a second being created.
 func (p *QueryStorePanel) ShowReport(title string) {
+	p.choices.invalidate()
 	p.reportIdx = queryStoreReportIndex(title)
 	// Any report pick leaves a drill-down, Query Wait Statistics' own included: the
 	// Report menu is the mouse's way back to the category list.
@@ -123,14 +126,12 @@ func (p *QueryStorePanel) Load() { p.load(false) }
 // then mean something else (row 4 of the old ranking is not row 4 of the new one).
 func (p *QueryStorePanel) load(keepView bool) {
 	if !p.app.isConnected(p.conn) {
+		p.reportRead.Abandon()
+		p.busy = false
 		p.applyResult(qsResult{}, false)
 		p.setStatus("Not connected")
 		return
 	}
-	// Begin supersedes and cancels whatever report read is out. Uncancelled, a
-	// superseded read keeps holding a connection on the shared host until
-	// qsReadTimeout.
-	ctx, seq := p.reportRead.BeginTimeout(p.conn.Server.Context(), qsReadTimeout)
 	p.busy = true
 	p.setStatus("Running " + p.viewTitle() + "...")
 	p.refreshToolLabels()
@@ -139,10 +140,13 @@ func (p *QueryStorePanel) load(keepView bool) {
 	// The window the report's query really reads; for Regressed Queries half the
 	// toolbar's (queryStoreReport.effectiveOptions).
 	opts := report.effectiveOptions(p.options())
-	// safegoRepair, not safego: busy is cleared in the callback below, which a panic
-	// on the read goroutine never reaches, and both toolbars are gated on it, so every
-	// selector and Refresh would sit inert until the panel was closed.
-	p.app.safegoRepair("running a Query Store report", func() { p.readPanicked(seq) }, func() {
+	loop.RunLatest(p.app.runner(), &p.reportRead, sc.Server.Context(), "running a Query Store report", loop.LatestRunOptions{
+		Timeout: qsReadTimeout,
+		Repair: func() {
+			p.busy = false
+			p.setStatus("The report stopped unexpectedly — see the log for details")
+		},
+	}, func(ctx context.Context) (qsResult, error) {
 		d := sc.Server.DatabaseRef(dbName)
 		info, infoErr := d.QueryStore().Options(ctx)
 		var res qsResult
@@ -159,20 +163,17 @@ func (p *QueryStorePanel) load(keepView bool) {
 			// Panel only: the Detail Browser grid has no drill-down for the row to open.
 			res = withAllCategoriesRow(res)
 		}
-		p.app.postAndWake(func() {
-			if !p.reportRead.Done(seq) {
-				return
-			}
-			p.busy = false
-			if err != nil {
-				p.res = qsResult{}
-				p.grid.SetError(displayError(err))
-				p.loadPlans(0)
-				p.loadSeriesIfShown(0)
-				return
-			}
-			p.applyResult(res, keepView)
-		})
+		return res, err
+	}, func(res qsResult, err error) {
+		p.busy = false
+		if err != nil {
+			p.res = qsResult{}
+			p.grid.SetError(displayError(err))
+			p.loadPlans(0)
+			p.loadSeriesIfShown(0)
+			return
+		}
+		p.applyResult(res, keepView)
 	})
 }
 
@@ -189,18 +190,6 @@ func qsOffResult(info *gosmo.QueryStoreInfo) qsResult {
 		res.rows = append(res.rows, qsResultRow{cells: cells})
 	}
 	return res
-}
-
-// readPanicked releases the busy latch after a panic on the read goroutine
-// (Load's safegoRepair step). Guarded by seq like the normal completion: a newer
-// Load set busy for itself, and clearing it would re-enable a toolbar whose read
-// is still out.
-func (p *QueryStorePanel) readPanicked(seq int) {
-	if !p.reportRead.Done(seq) {
-		return
-	}
-	p.busy = false
-	p.setStatus("The report stopped unexpectedly — see the log for details")
 }
 
 // applyResult puts a finished report on screen and follows it with the plans of
@@ -280,6 +269,7 @@ func (p *QueryStorePanel) drillIn() bool {
 			d.label, p.stat))
 		return true
 	}
+	p.choices.invalidate()
 	p.drill, p.drillFrom = &d, row
 	p.Load()
 	return true
@@ -294,6 +284,7 @@ func (p *QueryStorePanel) drillOut() bool {
 	if p.busy {
 		return true
 	}
+	p.choices.invalidate()
 	p.drill = nil
 	p.load(false)
 	return true

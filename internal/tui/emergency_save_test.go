@@ -3,12 +3,14 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
-// S12: a panic on the UI goroutine ends the process, and cmd/gossms's run
+// A panic on the UI goroutine ends the process, and cmd/gossms's run
 // recovers it only to restore the terminal and exit. This drives the same shape
 // — a posted callback panics while the loop drains it, a deferred recover calls
 // the save — and asserts the unsaved text reached disk.
@@ -81,6 +83,31 @@ func TestEmergencySaveNeverOverwrites(t *testing.T) {
 	}
 }
 
+// A file's name may be as long as the file system takes, which leaves no room
+// for the stamp: the text is saved under a shortened name, cut between
+// characters, and two that shorten alike stay apart.
+func TestEmergencySaveShortensALongName(t *testing.T) {
+	for _, name := range []string{strings.Repeat("q", 251), strings.Repeat("é", 125), strings.Repeat("報", 83)} {
+		a := newTestApp()
+		dirtyPanel(a, name+".sql", "first")
+		dirtyPanel(a, name+".sql", "second")
+
+		paths, errs := a.emergencySaveTo(t.TempDir(), time.Now())
+		if len(errs) != 0 || len(paths) != 2 {
+			t.Errorf("%d-byte name: %d file(s), errs %v; want two files, no errors", len(name)+4, len(paths), errs)
+			continue
+		}
+		for i, want := range []string{"first", "second"} {
+			if got, _ := os.ReadFile(paths[i]); string(got) != want {
+				t.Errorf("file %d = %q, want %q", i+1, got, want)
+			}
+			if base := filepath.Base(paths[i]); !utf8.ValidString(base) || filepath.Ext(base) != ".sql" {
+				t.Errorf("file %d is named %q, want whole characters and .sql", i+1, base)
+			}
+		}
+	}
+}
+
 // run calls it whatever state the panic left, including before buildUI.
 func TestEmergencySaveOnAnUnbuiltApp(t *testing.T) {
 	var nilApp *App
@@ -93,22 +120,25 @@ func TestEmergencySaveOnAnUnbuiltApp(t *testing.T) {
 }
 
 func TestRecoveredFileStem(t *testing.T) {
-	for in, want := range map[string]string{
-		"Query 1":     "Query_1",
-		"orders.sql":  "orders",
-		`a/b\c:d*e`:   "a_b_c_d_e",
-		"..":          "query",
-		"":            "query",
-		"Données.sql": "Données",
-		"x.sql.sql":   "x.sql",
+	for _, tt := range []struct{ in, ext, want string }{
+		{"Query 1", ".sql", "Query_1"},
+		{"orders.sql", ".sql", "orders"},
+		{"ORDERS.SQL", ".sql", "ORDERS"},
+		{`a/b\c:d*e`, ".sql", "a_b_c_d_e"},
+		{"..", ".sql", "query"},
+		{"", ".sql", "query"},
+		{"Données.sql", ".sql", "Données"},
+		{"x.sql.sql", ".sql", "x.sql"},
+		{"plan.xml", ".xml", "plan"},
+		{"plan.sql", ".xml", "plan.sql"},
 	} {
-		if got := recoveredFileStem(in); got != want {
-			t.Errorf("recoveredFileStem(%q) = %q, want %q", in, got, want)
+		if got := recoveredFileStem(tt.in, tt.ext); got != tt.want {
+			t.Errorf("recoveredFileStem(%q, %q) = %q, want %q", tt.in, tt.ext, got, tt.want)
 		}
 	}
 }
 
-// U6: SIGHUP/SIGTERM runs the save on the UI goroutine, which then quits.
+// SIGHUP/SIGTERM runs the save on the UI goroutine, which then quits.
 // newTestApp has no screen, so the "event loop" is this test draining pending.
 func TestSaveOnSignalSavesOnTheUIGoroutineAndQuits(t *testing.T) {
 	a := newTestApp()

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -150,10 +151,7 @@ func loadAgentOperatorsChildren(l loaderCtx, node *explorerNode) ([]*explorerNod
 // loadAgentAdminChildren returns the administration folder's report leaves (see
 // agentReportTitles, agent_reports.go).
 func loadAgentAdminChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
-	out := make([]*explorerNode, 0, len(agentReportTitles))
-	for _, title := range agentReportTitles {
-		out = append(out, l.node(title, NodeAgentReport, "", title, ""))
-	}
+	out := slicex.Map(agentReportTitles, func(title string) *explorerNode { return l.node(title, NodeAgentReport, "", title, "") })
 	return out, nil
 }
 

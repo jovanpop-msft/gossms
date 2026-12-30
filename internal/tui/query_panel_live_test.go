@@ -100,6 +100,30 @@ func runPoller(t *testing.T, src *fakeLiveSource) []liveUpdate {
 	return got
 }
 
+func TestPollLiveStatsDoesNotReadAfterCompletion(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "query-completed", true: "poller-cancelled"}[cancelled], func(t *testing.T) {
+			for range 32 {
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				if cancelled {
+					cancel()
+				} else {
+					close(done)
+				}
+				src := &fakeLiveSource{profiles: []fakeProfileAnswer{{}}}
+				reports := 0
+				// A zero-delay tick and completion are both ready.
+				pollLiveStats(ctx, src, 1, done, liveTiming{}, nil, func(liveUpdate) { reports++ })
+				cancel()
+				if src.calls != 0 || reports != 0 {
+					t.Fatalf("completed poller made %d profile reads and %d reports", src.calls, reports)
+				}
+			}
+		})
+	}
+}
+
 // The in-flight plan is tens of kilobytes and a plan serialisation on the
 // server: the poller reads it for the first statement, keeps it while the
 // counters name the same statement, and reads it again only when the batch
@@ -213,6 +237,7 @@ func TestLiveTabBecomesTheExecutionPlanTab(t *testing.T) {
 	qp := NewQueryPanel(a, "Query 1")
 	qp.planView = qp.newPlanView()
 	qp.planView.SetLive(nil, nil)
+	qp.bindResultTabs(0)
 
 	if tabs := qp.resultTabs(); len(tabs) != 2 || tabs[0] != "Live Query Statistics" || tabs[1] != "Messages" {
 		t.Fatalf("running: resultTabs() = %v, want [Live Query Statistics Messages]", tabs)
@@ -236,7 +261,7 @@ func TestLiveTabBecomesTheExecutionPlanTab(t *testing.T) {
 		}
 	}
 	if !qp.planTabActive() {
-		t.Errorf("active tab = %d, want the Execution Plan tab (2)", qp.activeTab)
+		t.Errorf("active tab = %d, want the Execution Plan tab (2)", qp.tabs.ActiveIndex())
 	}
 }
 
@@ -246,13 +271,14 @@ func TestLiveRunFinishedOffTheLiveTabKeepsTheUsualTab(t *testing.T) {
 	qp := NewQueryPanel(a, "Query 1")
 	qp.planView = qp.newPlanView()
 	qp.planView.SetLive(nil, nil)
-	qp.activeTab = 1 // Messages
+	qp.bindResultTabs(0)
+	qp.tabs.SetActiveIndex(1) // Messages
 
 	res := newTestResult(1, false)
 	res.PlanXML = []string{testPlanXML}
 	qp.setRunResult(res, false)
-	if qp.activeTab != 0 {
-		t.Errorf("active tab = %d, want 0 (Results)", qp.activeTab)
+	if qp.tabs.ActiveIndex() != 0 {
+		t.Errorf("active tab = %d, want 0 (Results)", qp.tabs.ActiveIndex())
 	}
 }
 
@@ -264,6 +290,7 @@ func TestLiveUpdateAfterTheRunEndsIsDropped(t *testing.T) {
 	_, token := qp.liveRun.Begin(context.Background())
 	qp.planView = qp.newPlanView()
 	qp.planView.SetLive(nil, nil)
+	qp.bindResultTabs(0)
 
 	res := newTestResult(1, false)
 	res.PlanXML = []string{testPlanXML}
@@ -354,7 +381,7 @@ func TestPollLiveStatsWatchSlowsInTheBackgroundAndWakes(t *testing.T) {
 			t.Errorf("a background watch read %d times before its first maxBackoff wait", n)
 		}
 		wake <- struct{}{}
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(uiTimeout)
 		for time.Now().Before(deadline) {
 			src.mu.Lock()
 			n = src.calls

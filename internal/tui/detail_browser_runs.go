@@ -99,6 +99,19 @@ func (r *detailRuns) forget(node *explorerNode) { delete(r.pending, node) }
 // loader derives each read's timeout from it, never from sc.Server.Context(),
 // or cancelling it would stop nothing.
 func (db *DetailBrowser) fetch(fetchCtx context.Context, app *App, sc *dbconn.ServerConn, node *explorerNode, seq int) {
+	if db.embedded && isSchemaDetailFolder(node) {
+		db.loadSchemaContents(fetchCtx, app, sc, node, seq)
+		return
+	}
+	if db.embedded && node.data.Type == NodeColumns && sc.Server.Info().IsDatabaseScoped() && !sc.IsFabricDW() {
+		shared := db.sharedColumns
+		if shared != nil && (shared.node != node.Parent || !shared.reusable()) {
+			shared = nil
+			db.sharedColumns = nil
+		}
+		db.loadTableColumns(fetchCtx, app, sc, node, seq, shared)
+		return
+	}
 	if app.groupBySchema && groupedFolderTypes[node.data.Type] {
 		db.loadGroupedFolderDetails(fetchCtx, app, sc, node, seq)
 		return
@@ -107,9 +120,15 @@ func (db *DetailBrowser) fetch(fetchCtx context.Context, app *App, sc *dbconn.Se
 		db.loadObjectDetails(fetchCtx, app, sc, node, seq, config)
 		return
 	}
+	if config, ok := principalDetailConfigFor(node.data.Type); ok {
+		db.loadPrincipalDetails(fetchCtx, app, sc, node, seq, config.load)
+		return
+	}
 	switch node.data.Type {
 	case NodeSchemaGroup:
 		db.loadSchemaGroupDetails(fetchCtx, app, sc, node, seq)
+	case NodeUsedBy:
+		db.loadUsedByDetails(fetchCtx, app, sc, node, seq)
 	case NodeServer:
 		db.loadServerDetails(fetchCtx, app, sc, node, seq)
 	case NodeDatabases:
@@ -118,19 +137,31 @@ func (db *DetailBrowser) fetch(fetchCtx context.Context, app *App, sc *dbconn.Se
 		db.loadLoginsDetails(fetchCtx, app, sc, node, seq)
 	case NodeDatabase:
 		db.loadDatabaseDetails(fetchCtx, app, sc, node, seq)
+	case NodeDatabaseSnapshot:
+		db.loadDatabaseSnapshotDetails(fetchCtx, app, sc, node, seq)
 	case NodeTables, NodeSystemTables, NodeFileTables, NodeExternalTables, NodeGraphTables:
 		db.loadTablesFolderDetails(fetchCtx, app, sc, node, node.data, "", seq)
+	case NodeViews, NodeSystemViews, NodeStoredProcedures, NodeSystemProcedures,
+		NodeFunctions, NodeSystemFunctions, NodeExternalFunctions, NodeUsers:
+		db.loadSharedFolderDetails(fetchCtx, app, sc, node, node.data, "", false, seq)
 	default:
 		// The fetch reads a snapshot, never the live node (see explorerNode.snapshot).
 		// node stays as the identity postFinal and panicRepair key off, both on the UI
 		// goroutine.
 		snap := node.snapshot()
+		dir := db.extDir
 		app.safegoRepair("loading Object Explorer details", db.panicRepair(node, seq), func() {
 			ctx, cancel := context.WithTimeout(fetchCtx, childFetchTimeout)
 			defer cancel()
+			if r, ok := externalDataSourceListing(ctx, sc, snap, dir); ok {
+				db.postFinalResult(app, node, seq, r)
+				return
+			}
 			var objs []nodeData
 			cols, rows, err := fetchNodeDetails(ctx, sc, snap, &objs)
-			db.postFinalResult(app, node, seq, &detailResult{cols: cols, rows: rows, objs: objs, err: err})
+			db.postFinalResult(app, node, seq, &detailResult{
+				cols: cols, rows: rows, objs: objs, err: err, uncacheable: ctx.Err() != nil,
+			})
 		})
 	}
 }
@@ -171,7 +202,6 @@ func (db *DetailBrowser) postPartialObjects(app *App, seq int, cols []string, ro
 		if !db.run.Current(seq) {
 			return
 		}
-		db.grid.SetFillLastColumn(isPropertyValueColumns(cols))
 		db.setCharts(nil)
 		db.showRows(cols, rows, objs)
 	})
@@ -205,8 +235,8 @@ func (db *DetailBrowser) postFinalResult(app *App, node *explorerNode, seq int, 
 func (db *DetailBrowser) cacheOnlyObjects(app *App, node *explorerNode, seq int, cols []string, rows [][]string, objs []nodeData, err error) {
 	app.postAndWake(func() {
 		db.cacheIfCurrent(node, seq, &detailResult{cols: cols, rows: rows, objs: objs, err: err})
-		if db.run.Current(seq) && db.sort.col != "" {
-			db.resort()
+		if db.run.Current(seq) && db.base.cols != nil && db.grid.Sort().Column != "" {
+			db.grid.SetSort(db.grid.Sort())
 		}
 	})
 }
@@ -220,8 +250,30 @@ func (db *DetailBrowser) cacheIfCurrent(node *explorerNode, seq int, result *det
 	if db.run.pending[node] != seq {
 		return
 	}
-	db.cache[node] = result
+	if !result.uncacheable && !summaryRetryable(result.err) {
+		db.cache[node] = result
+	}
 	db.run.forget(node)
+}
+
+// summaryRetryable reports an error worth reading again on the next visit (a
+// timeout, a cancel, a transient failure, anywhere in a joined or wrapped
+// chain), whose result must therefore not be cached.
+func summaryRetryable(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || gosmo.IsTransient(err) {
+		return true
+	}
+	switch err := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, cause := range err.Unwrap() {
+			if summaryRetryable(cause) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return summaryRetryable(err.Unwrap())
+	}
+	return false
 }
 
 // maxRowFetchConcurrency bounds how many per-row backfill goroutines one
@@ -255,6 +307,14 @@ func fetchNodeDetails(ctx context.Context, sc *dbconn.ServerConn, node *explorer
 // left out when empty: a server-scoped object has neither, and a blank row
 // reads as a value that failed to load.
 func basicDetailRows(node *explorerNode) [][]string {
+	if node.data.Type == NodeSchema {
+		return [][]string{
+			{"Name", node.label},
+			{"Schema ID", unavailableValue},
+			{"Owner", unavailableValue},
+			{"Is System", unavailableValue},
+		}
+	}
 	rows := [][]string{
 		{"Name", node.label},
 		{"Type", nodeDisplayType(node.data)},
@@ -290,7 +350,8 @@ func nodeDetail(f func(context.Context, *dbconn.ServerConn, *explorerNode) ([]st
 // detailLoaders maps a NodeType to its purpose-built Details view. A type
 // with no entry falls to fetchNodeDetails' fallback: a folder lists its
 // children (fetchChildObjectsDetail), a leaf gets a Property/Value grid. The
-// progressive types fetch dispatches itself never reach this table
+// progressive-only types fetch dispatches itself never reach this table.
+// Shared folder entries still serve synchronous schema/group projections
 // (TestDetailLoadersCoverage).
 var detailLoaders = map[NodeType]detailLoader{
 	NodeAgentJobs:            serverDetail(agentServerDetail),
@@ -324,13 +385,13 @@ var detailLoaders = map[NodeType]detailLoader{
 	NodeAgentErrorLog: nodeDetail(errorLogFileDetail),
 
 	NodeSystemDatabases:   systemDatabasesDetail,
-	NodeViews:             viewsFolderDetail,
-	NodeSystemViews:       viewsFolderDetail,
-	NodeStoredProcedures:  storedProceduresFolderDetail,
-	NodeSystemProcedures:  storedProceduresFolderDetail,
-	NodeFunctions:         functionsFolderDetail,
-	NodeSystemFunctions:   functionsFolderDetail,
-	NodeExternalFunctions: functionsFolderDetail,
+	NodeViews:             moduleFolderDetail,
+	NodeSystemViews:       moduleFolderDetail,
+	NodeStoredProcedures:  moduleFolderDetail,
+	NodeSystemProcedures:  moduleFolderDetail,
+	NodeFunctions:         moduleFolderDetail,
+	NodeSystemFunctions:   moduleFolderDetail,
+	NodeExternalFunctions: moduleFolderDetail,
 	NodeColumns:           columnsFolderDetail,
 	NodeViewColumns:       columnsFolderDetail,
 	NodeKeys:              keysFolderDetail,
@@ -343,6 +404,8 @@ var detailLoaders = map[NodeType]detailLoader{
 	NodeApplicationRoles:  applicationRolesFolderDetail,
 	NodeUsers:             usersFolderDetail,
 	NodeSchemas:           schemasFolderDetail,
+
+	NodeFunctionParameters: nodeDetail(functionParametersRows),
 
 	NodePartitionFunction:   nodeDetail(storageSecurityDetail),
 	NodePartitionScheme:     nodeDetail(storageSecurityDetail),
@@ -396,7 +459,6 @@ var detailLoaders = map[NodeType]detailLoader{
 	NodeExternalLibrary:    nodeDetail(externalDetail),
 
 	NodeDatabaseSnapshots:           databaseSnapshotsFolderDetail,
-	NodeDatabaseSnapshot:            nodeDetail(databaseSnapshotDetail),
 	NodeCredentials:                 credentialsFolderDetail,
 	NodeCredential:                  nodeDetail(credentialDetail),
 	NodeCryptographicProviders:      cryptographicProvidersFolderDetail,
@@ -435,6 +497,18 @@ var detailLoaders = map[NodeType]detailLoader{
 	NodeExternalResourcePools:       externalResourcePoolsFolderDetail,
 	NodeExternalResourcePool:        nodeDetail(externalResourcePoolDetail),
 	NodeDatabaseMail:                serverDetail(databaseMailDetail),
+	NodePolicies:                    policiesFolderDetail,
+	NodeSystemPolicies:              policiesFolderDetail,
+	NodePolicyConditions:            policyConditionsFolderDetail,
+	NodeSystemPolicyConditions:      policyConditionsFolderDetail,
+	NodePolicyFacets:                policyFacetsFolderDetail,
+	NodePolicyFacet:                 nodeDetail(policyFacetDetail),
+	NodeSSISCatalog:                 serverDetail(ssisCatalogDetail),
+	NodeSSISProjects:                ssisProjectsFolderDetail,
+	NodeSSISProject:                 ssisProjectDetail,
+	NodeSSISPackage:                 nodeDetail(ssisPackageDetail),
+	NodeSSISEnvironments:            ssisEnvironmentsFolderDetail,
+	NodeSSISEnvironment:             nodeDetail(ssisEnvironmentDetail),
 	NodeReplication:                 serverDetail(replicationDetail),
 	NodeLocalPublications:           serverDetail(localPublicationsDetail),
 	NodeLocalSubscriptions:          serverDetail(localSubscriptionsDetail),
@@ -472,97 +546,13 @@ func systemDatabasesDetail(ctx context.Context, sc *dbconn.ServerConn, node *exp
 
 var moduleFolderColumns = []string{"Name", "Created", "Modified"}
 
-func viewsFolderDetail(ctx context.Context, sc *dbconn.ServerConn, node *explorerNode, objs *[]nodeData) ([]string, [][]string, error) {
-	dbObj, err := sc.Server.DatabaseByName(ctx, node.data.DBName)
+func moduleFolderDetail(ctx context.Context, sc *dbconn.ServerConn, node *explorerNode, objs *[]nodeData) ([]string, [][]string, error) {
+	records, err := folderModules(ctx, sc, node.data)
 	if err != nil {
 		return nil, nil, err
 	}
-	list := dbObj.Views
-	system := node.data.Type == NodeSystemViews
-	if system {
-		list = dbObj.SystemViews
-	}
-	views, err := list(ctx, serverFilter(node.data.Filter))
-	if err != nil {
-		return nil, nil, err
-	}
-	views = filterObjects(node.data.Filter, views, func(v *gosmo.View) nodeData {
-		return nodeData{Name: v.Name, Schema: v.Schema, CreateDate: v.CreateDate}
-	})
-	rows := make([][]string, 0, len(views)+1)
-	if !system {
-		rows = append(rows, []string{"System Views", "", ""})
-		*objs = append(*objs, nodeData{Type: NodeSystemViews, DBName: node.data.DBName, conn: sc})
-	}
-	for _, v := range views {
-		rows = append(rows, []string{v.Schema + "." + v.Name, formatSQLDate(v.CreateDate), formatSQLDate(v.ModifyDate)})
-		*objs = append(*objs, nodeData{Type: NodeView, DBName: node.data.DBName, Schema: v.Schema, Name: v.Name, IsSystem: system})
-	}
-	return moduleFolderColumns, rows, nil
-}
-
-func storedProceduresFolderDetail(ctx context.Context, sc *dbconn.ServerConn, node *explorerNode, objs *[]nodeData) ([]string, [][]string, error) {
-	dbObj, err := sc.Server.DatabaseByName(ctx, node.data.DBName)
-	if err != nil {
-		return nil, nil, err
-	}
-	list := dbObj.StoredProcedures
-	system := node.data.Type == NodeSystemProcedures
-	if system {
-		list = dbObj.SystemStoredProcedures
-	}
-	procs, err := list(ctx, serverFilter(node.data.Filter))
-	if err != nil {
-		return nil, nil, err
-	}
-	procs = filterObjects(node.data.Filter, procs, func(p *gosmo.StoredProcedure) nodeData {
-		return nodeData{Name: p.Name, Schema: p.Schema, CreateDate: p.CreateDate}
-	})
-	rows := make([][]string, 0, len(procs)+1)
-	if !system {
-		rows = append(rows, []string{"System Procedures", "", ""})
-		*objs = append(*objs, nodeData{Type: NodeSystemProcedures, DBName: node.data.DBName, conn: sc})
-	}
-	for _, p := range procs {
-		rows = append(rows, []string{p.Schema + "." + p.Name, formatSQLDate(p.CreateDate), formatSQLDate(p.ModifyDate)})
-		*objs = append(*objs, nodeData{Type: NodeStoredProcedure, DBName: node.data.DBName, Schema: p.Schema, Name: p.Name, IsSystem: system})
-	}
-	return moduleFolderColumns, rows, nil
-}
-
-func functionsFolderDetail(ctx context.Context, sc *dbconn.ServerConn, node *explorerNode, objs *[]nodeData) ([]string, [][]string, error) {
-	n := node.data
-	dbObj, err := sc.Server.DatabaseByName(ctx, n.DBName)
-	if err != nil {
-		return nil, nil, err
-	}
-	list := dbObj.UserDefinedFunctions
-	switch n.Type {
-	case NodeSystemFunctions:
-		list = dbObj.SystemFunctions
-	case NodeExternalFunctions:
-		list = dbObj.ExternalFunctions
-	}
-	functions, err := list(ctx, serverFilter(n.Filter))
-	if err != nil {
-		return nil, nil, err
-	}
-	object := func(f *gosmo.UserDefinedFunction) nodeData {
-		return nodeData{
-			Type: NodeFunction, DBName: n.DBName, Schema: f.Schema, Name: f.Name,
-			CreateDate: f.CreateDate, FuncType: f.FuncType, IsSystem: n.Type == NodeSystemFunctions, conn: sc,
-		}
-	}
-	functions = filterObjects(n.Filter, functions, object)
-	rows := make([][]string, 0, len(functions)+1)
-	if n.Type == NodeFunctions {
-		rows = append(rows, []string{"System Functions", "", ""})
-		*objs = append(*objs, nodeData{Type: NodeSystemFunctions, DBName: n.DBName, conn: sc})
-	}
-	for _, f := range functions {
-		rows = append(rows, []string{f.Schema + "." + f.Name, formatSQLDate(f.CreateDate), formatSQLDate(f.ModifyDate)})
-		*objs = append(*objs, object(f))
-	}
+	rows, objects := records.projection("")
+	*objs = append(*objs, objects...)
 	return moduleFolderColumns, rows, nil
 }
 

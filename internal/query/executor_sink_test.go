@@ -31,6 +31,7 @@ const (
 	msgAffected
 	msgLastInsertID // sqlexp's sixth type; go-mssqldb never sends one
 	msgBreak        // breaks the connection, as a killed session or a failover does
+	msgLost         // the link is lost here: nothing more is queued, and only the rows return errLinkLost
 	msgDone         // a statement's DONE with count and no set: MsgRowsAffected, then MsgNextResultSet
 )
 
@@ -51,6 +52,14 @@ type fakeMsg struct {
 	// lengthPanic, if set, is what ColumnTypeLength panics with, as go-mssqldb
 	// does for a CLR user-defined type column it cannot describe.
 	lengthPanic string
+
+	// holdRest, on a msgSet, sends the messages after it only from inside
+	// NextResultSet, as go-mssqldb does for a statement still running when the
+	// client asks for its result: the call returns once they are all queued.
+	holdRest bool
+	// cut, on a msgSet followed by msgLost, loses the link after its rows, before
+	// the set's end: its MsgNextResultSet is never queued.
+	cut bool
 }
 
 // fakeMsgConn replays one scripted batch per QueryContext call carrying a
@@ -75,7 +84,22 @@ type fakeMsgConn struct {
 	dbAfterBatch string
 	invalid      bool
 	failExec     string
-	execs        []string
+	// cutOn is text whose statement's answer never comes: the connection breaks
+	// with cutErr, on an ExecContext or, being stateQuery, on the state read.
+	cutOn  string
+	cutErr error
+	// onExec, when set, answers every ExecContext that nothing above fails.
+	onExec func(q string) error
+	// stateErr fails the post-run state read (not Open's) with it, as a
+	// deadline does; stateNoRows answers it with no row, as SET NOEXEC ON does.
+	stateErr    error
+	stateNoRows bool
+	// A COMMIT or ROLLBACK that succeeds ends the transactions (tranCount 0),
+	// unless stateNoRows says the session is under SET NOEXEC ON, where it is
+	// compiled and not run; keepTranCount keeps the count regardless, as a
+	// COMMIT that ended only some of them would.
+	keepTranCount bool
+	execs         []string
 	// batchTexts is the text of every scripted batch QueryContext served, in order.
 	batchTexts []string
 }
@@ -109,6 +133,18 @@ func (c *fakeMsgConn) ExecContext(_ context.Context, q string, _ []driver.NamedV
 	if c.failExec != "" && strings.Contains(q, c.failExec) {
 		return nil, errors.New("fakeMsgConn: scripted exec failure")
 	}
+	if c.cutOn != "" && strings.Contains(q, c.cutOn) {
+		c.invalid = true
+		return nil, c.cutErr
+	}
+	if c.onExec != nil {
+		if err := c.onExec(q); err != nil {
+			return nil, err
+		}
+	}
+	if strings.Contains(q, " TRANSACTION") && !c.stateNoRows && !c.keepTranCount {
+		c.tranCount = 0
+	}
 	return driver.RowsAffected(0), nil
 }
 
@@ -118,6 +154,16 @@ func (c *fakeMsgConn) QueryContext(ctx context.Context, q string, _ []driver.Nam
 		// that forgot to detach fails here.
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if q == stateQuery && q == c.cutOn {
+			c.invalid = true
+			return nil, c.cutErr
+		}
+		if q == stateQuery && c.stateErr != nil {
+			return nil, c.stateErr
+		}
+		if q == stateQuery && c.stateNoRows {
+			return &fakeMsgRows{sets: []fakeMsg{{cols: []string{"", "", ""}}}}, nil
 		}
 		if q == stateQuery || q == openQuery {
 			return &fakeMsgRows{sets: []fakeMsg{{cols: []string{"", "", ""}, rows: [][]driver.Value{{c.spid, c.dbName, c.tranCount}}}}}, nil
@@ -149,48 +195,60 @@ func (c *fakeMsgConn) QueryContext(ctx context.Context, q string, _ []driver.Nam
 	}
 	// A batch with no result set still yields one empty zero-column set, as TDS
 	// does for an INSERT.
-	if len(rows.sets) == 0 {
+	if len(rows.sets) == 0 && !slices.ContainsFunc(script, func(m fakeMsg) bool { return m.kind == msgLost }) {
 		rows.sets = append(rows.sets, fakeMsg{})
 	}
 
-	// The buffer is 15; enqueueing before Query returns keeps tests
-	// single-goroutine, so keep scripts short.
+	// The buffer is 15 and nothing reads it before Query returns, so keep
+	// scripts short, or put the long part behind a holdRest set.
 	enqueue := func(raw sqlexp.RawMessage) error { return sqlexp.ReturnMessageEnqueue(ctx, rm, raw) }
-	for _, m := range script {
-		var err error
-		switch m.kind {
-		case msgSet:
-			// MsgNext announces a set; the closing MsgNextResultSet makes the
-			// client call rows.NextResultSet.
-			err = enqueue(sqlexp.MsgNext{})
-			if err == nil && m.counted {
+	var send func(script []fakeMsg) error
+	send = func(script []fakeMsg) error {
+		for i, m := range script {
+			var err error
+			switch m.kind {
+			case msgSet:
+				// MsgNext announces a set; the closing MsgNextResultSet makes the
+				// client call rows.NextResultSet.
+				err = enqueue(sqlexp.MsgNext{})
+				if err == nil && m.counted {
+					err = enqueue(sqlexp.MsgRowsAffected{Count: m.count})
+				}
+				if err == nil && !m.cut {
+					err = enqueue(sqlexp.MsgNextResultSet{})
+				}
+			case msgNotice:
+				err = enqueue(sqlexp.MsgNotice{Message: fakeNotice(m.text)})
+			case msgError:
+				err = enqueue(sqlexp.MsgError{Error: m.err})
+			case msgAffected:
 				err = enqueue(sqlexp.MsgRowsAffected{Count: m.count})
+			case msgLastInsertID:
+				err = enqueue(sqlexp.MsgLastInsertID{Value: m.count})
+			case msgDone:
+				err = enqueue(sqlexp.MsgRowsAffected{Count: m.count})
+				if err == nil {
+					err = enqueue(sqlexp.MsgNextResultSet{})
+				}
+			case msgBreak:
+				c.invalid = true
+			case msgLost:
+				c.invalid = true
+				rows.lost = errLinkLost
+				return nil
 			}
-			if err == nil {
-				err = enqueue(sqlexp.MsgNextResultSet{})
+			if err != nil {
+				return err
 			}
-		case msgNotice:
-			err = enqueue(sqlexp.MsgNotice{Message: fakeNotice(m.text)})
-		case msgError:
-			err = enqueue(sqlexp.MsgError{Error: m.err})
-		case msgAffected:
-			err = enqueue(sqlexp.MsgRowsAffected{Count: m.count})
-		case msgLastInsertID:
-			err = enqueue(sqlexp.MsgLastInsertID{Value: m.count})
-		case msgDone:
-			err = enqueue(sqlexp.MsgRowsAffected{Count: m.count})
-			if err == nil {
-				err = enqueue(sqlexp.MsgNextResultSet{})
+			if m.holdRest {
+				rows.held = func() error { return send(script[i+1:]) }
+				return nil
 			}
-		case msgBreak:
-			c.invalid = true
 		}
-		if err != nil {
-			return nil, err
-		}
+		// The final one ends the loop.
+		return enqueue(sqlexp.MsgNextResultSet{})
 	}
-	// The final one ends the loop.
-	if err := enqueue(sqlexp.MsgNextResultSet{}); err != nil {
+	if err := send(script); err != nil {
 		return nil, err
 	}
 	return rows, nil
@@ -205,7 +263,14 @@ type fakeMsgRows struct {
 	sets []fakeMsg
 	set  int
 	i    int
+	held func() error // sends the messages after a holdRest set
+	// started: sets[set] has been reached. As in the driver, the rows begin ahead
+	// of the first set or DONE, and Next or NextResultSet moves onto it.
+	started bool
+	lost    error // what advancing past the last set returns, for io.EOF
 }
+
+var errLinkLost = errors.New("fakeMsgConn: read: EOF")
 
 func (r *fakeMsgRows) Columns() []string { return r.sets[r.set].cols }
 func (r *fakeMsgRows) Close() error      { return nil }
@@ -232,8 +297,12 @@ func (r *fakeMsgRows) ColumnTypeLength(int) (int64, bool) {
 }
 
 func (r *fakeMsgRows) Next(dest []driver.Value) error {
+	r.started = true
 	s := r.sets[r.set]
 	if r.i >= len(s.rows) {
+		if s.cut {
+			return errLinkLost
+		}
 		return io.EOF
 	}
 	copy(dest, s.rows[r.i])
@@ -241,10 +310,25 @@ func (r *fakeMsgRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func (r *fakeMsgRows) HasNextResultSet() bool { return r.set+1 < len(r.sets) }
+// HasNextResultSet is always true, as in the driver: the rows stay open for the
+// message loop to end.
+func (r *fakeMsgRows) HasNextResultSet() bool { return true }
 
 func (r *fakeMsgRows) NextResultSet() error {
-	if !r.HasNextResultSet() {
+	if held := r.held; held != nil {
+		r.held = nil
+		if err := held(); err != nil {
+			return err
+		}
+	}
+	if !r.started && len(r.sets) > 0 {
+		r.started = true
+		return nil
+	}
+	if r.set+1 >= len(r.sets) {
+		if r.lost != nil {
+			return r.lost
+		}
 		return io.EOF
 	}
 	r.set++

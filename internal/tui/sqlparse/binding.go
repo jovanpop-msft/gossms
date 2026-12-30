@@ -3,6 +3,8 @@ package sqlparse
 import (
 	"slices"
 	"strings"
+
+	"github.com/radix29/gossms/internal/sqltext"
 )
 
 // ---------------------------------------------------------------------------
@@ -52,6 +54,9 @@ type BindingColumn struct {
 	// nullable by default, and guessing the other way would make every column the
 	// scanner reads least about claim NOT NULL.
 	Nullable bool
+
+	// Identity and Generated report an IDENTITY and a GENERATED ALWAYS column.
+	Identity, Generated bool
 }
 
 // HasSigil reports whether name is a temp table or variable name rather than
@@ -97,7 +102,18 @@ func ScanBindings(tokens []Token) []Binding {
 			}
 			continue
 		}
-		if depth != 0 || t.Kind != TokenKeyword {
+		if depth != 0 {
+			continue
+		}
+		if isWord(t, "RETURNS") {
+			// A multi-statement function's result: "RETURNS @t TABLE (...)".
+			if b, next, ok := scanDeclareTableBinding(tokens, i); ok {
+				out = append(out, b)
+				i = next - 1
+			}
+			continue
+		}
+		if t.Kind != TokenKeyword {
 			continue
 		}
 		switch t.Text {
@@ -137,7 +153,8 @@ func scanCreateTableBinding(tokens []Token, i int) (Binding, int, bool) {
 	return Binding{Name: tokens[i+2].Text, Columns: cols, Start: tokens[i+2].Start}, next, true
 }
 
-// scanDeclareTableBinding reads "DECLARE @t [AS] TABLE ( ... )" at index i.
+// scanDeclareTableBinding reads "DECLARE @t [AS] TABLE ( ... )" at index i, or
+// the same after RETURNS.
 // A DECLARE of anything but a table variable — the overwhelmingly common
 // case — fails the TABLE test and costs three index comparisons.
 func scanDeclareTableBinding(tokens []Token, i int) (Binding, int, bool) {
@@ -168,7 +185,8 @@ func scanDeclareTableBinding(tokens []Token, i int) (Binding, int, bool) {
 // round.
 //
 // "INSERT INTO #t" is not a binding (the table exists and the insert says nothing
-// about its columns), so only a statement led by SELECT or WITH counts.
+// about its columns), nor is an OUTPUT ... INTO #t, so only a statement led by
+// SELECT, or by a WITH whose main statement is one, counts.
 func scanSelectIntoBinding(tokens []Token, starts []int, i int) (Binding, bool) {
 	if i+1 >= len(tokens) || tokens[i+1].Kind != TokenIdent || !strings.HasPrefix(tokens[i+1].Text, "#") {
 		return Binding{}, false
@@ -177,6 +195,17 @@ func scanSelectIntoBinding(tokens []Token, starts []int, i int) (Binding, bool) 
 	if lo >= hi || tokens[lo].Kind != TokenKeyword ||
 		(tokens[lo].Text != "SELECT" && tokens[lo].Text != "WITH") {
 		return Binding{}, false
+	}
+	depth := 0
+	for _, t := range tokens[lo:i] {
+		switch {
+		case t.Kind == TokenParenOpen:
+			depth++
+		case t.Kind == TokenParenClose:
+			depth--
+		case depth == 0 && t.Kind == TokenKeyword && t.Text != "SELECT" && sqltext.IsDMLLeader(t.Text):
+			return Binding{}, false
+		}
 	}
 	name := tokens[i+1].Text
 	p := &queryParser{toks: tokens[lo:hi]}
@@ -295,6 +324,10 @@ func classifyColumnDef(item []Token) (BindingColumn, bool) {
 		if j < len(item) && item[j].Kind == TokenParenOpen {
 			col.TypeArgs, j = typeArgs(item, j)
 		}
+	}
+	for _, t := range item[j:] {
+		col.Identity = col.Identity || isWord(t, "IDENTITY")
+		col.Generated = col.Generated || isWord(t, "GENERATED")
 	}
 	for k := j; k+1 < len(item); k++ {
 		if item[k].Kind == TokenKeyword && item[k].Text == "NOT" &&
@@ -460,10 +493,5 @@ func queryReadsVariable(q *Query, depth int) bool {
 			return true
 		}
 	}
-	for _, cte := range q.CTEs {
-		if queryReadsVariable(cte.Body, depth+1) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(q.CTEs, func(cte CTE) bool { return queryReadsVariable(cte.Body, depth+1) })
 }

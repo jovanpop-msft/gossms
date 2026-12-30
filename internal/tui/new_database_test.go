@@ -13,7 +13,7 @@ import (
 	"github.com/radix29/tuikit/propsheet"
 )
 
-// New Database driven through its real prefetch and all three applies.
+// New Database driven through its real prefetch and its applies.
 //
 // This dialog's risk is not the CREATE statement — gosmo builds and tests that
 // — but the three things only this layer decides:
@@ -231,16 +231,40 @@ func TestNewDatabaseAppliesOnlyTheMaintenanceRowsThatMoved(t *testing.T) {
 		// model is SIMPLE at 160 in the fixture, so both of these moved.
 		editSelect(t, form, "Recovery model", "BULK_LOGGED")
 		editSelect(t, form, "Compatibility level", "150")
-		// Neither is the first login in the list.
-		editSelect(t, form, "Owner", "otheruser")
-
 		if err := apply(context.Background()); err != nil {
 			t.Fatalf("apply: %v", err)
 		}
 		assertStatementHas(t, onlyStatementWith(t, inst, "SET RECOVERY"), "ALTER DATABASE [AppDB] SET RECOVERY BULK_LOGGED")
 		assertStatementHas(t, onlyStatementWith(t, inst, "COMPATIBILITY_LEVEL"), "SET COMPATIBILITY_LEVEL = 150")
-		assertStatementHas(t, onlyStatementWith(t, inst, "ALTER AUTHORIZATION"), "ON DATABASE::[AppDB] TO [otheruser]")
 	})
+}
+
+// A login with CREATE ANY DATABASE alone may set the options and add the
+// filegroups only while it owns the new database, so the owner is the run's
+// last statement.
+func TestNewDatabaseChangesTheOwnerLast(t *testing.T) {
+	d, inst := newDatabaseDialog(t)
+	general, _ := d.page(t, "General")
+	editText(t, general, "Database name", newDatabaseName)
+	// Not the first login in the list.
+	editSelect(t, general, "Owner", "otheruser")
+	options, _ := d.page(t, "Options")
+	editSelect(t, options, "Auto shrink", "ON")
+
+	for i, apply := range d.applyFns {
+		if err := apply(context.Background()); err != nil {
+			t.Fatalf("step %d (%s): %v", i, d.stepName(i), err)
+		}
+	}
+	stmts := inst.Statements()
+	if len(stmts) != 3 || !strings.HasPrefix(stmts[0], "CREATE DATABASE [AppDB]") ||
+		!strings.Contains(stmts[1], "AUTO_SHRINK ON") ||
+		stmts[2] != "ALTER AUTHORIZATION ON DATABASE::[AppDB] TO [otheruser]" {
+		t.Errorf("want CREATE, the option, then the owner, got:\n%s", strings.Join(stmts, "\n"))
+	}
+	if got := d.stepName(len(d.applyFns) - 1); got != "setting the owner" {
+		t.Errorf("a refused owner change is reported as %q", got)
+	}
 }
 
 // The Options page's apply targets the name typed on General, through a
@@ -321,7 +345,7 @@ func TestNewDatabaseFilegroupsAddOnlyTheOnesStillListed(t *testing.T) {
 	form, apply := d.page(t, "Filegroups")
 	for _, name := range []string{"FG_Archive", "FG_Scratch", "FG_Current"} {
 		editText(t, form, "New filegroup name", name)
-		// A first file, or Read-only/Default below is refused (M3).
+		// A first file, or Read-only/Default below is refused.
 		editText(t, form, "First file logical name", name+"_1")
 		clickButton(t, form, "Add")
 	}
@@ -428,8 +452,8 @@ func TestNewDatabaseWithNoDefaultDirectoryRefusesAnUnpathedFile(t *testing.T) {
 }
 
 // A filegroup added without a first file is created empty, and Read-only or
-// Default on it is Msg 5050 — after the database was created (review plan
-// M3). The form refuses the tick; with a first file it passes.
+// Default on it is Msg 5050 — after the database was created. The form refuses
+// the tick; with a first file it passes.
 func TestNewDatabaseEmptyFilegroupCannotBeReadOnlyOrDefault(t *testing.T) {
 	for _, col := range []int{0, 1} {
 		d, _ := newDatabaseDialog(t)
@@ -468,7 +492,7 @@ func TestNewDatabasePreflightRejectsANameThatExists(t *testing.T) {
 	}
 }
 
-// A6, the other call site: New Database's Compatibility level dropdown is
+// The other call site: New Database's Compatibility level dropdown is
 // capped the same way Database Properties' is. Two pages read the one helper,
 // and only one of them passing the server major would look right in every
 // unit test of the helper itself.

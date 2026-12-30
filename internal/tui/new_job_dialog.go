@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
@@ -22,6 +23,7 @@ type njobPrefetch struct {
 	loginNames    []string
 	categories    []string
 	dbNames       []string
+	stepTypes     jobStepTypes
 	schedules     []*gosmo.Schedule
 	operatorNames []string
 }
@@ -40,19 +42,17 @@ func fetchNewJobPrefetch(ctx context.Context, sc *db.ServerConn) (*njobPrefetch,
 	if err != nil {
 		return nil, err
 	}
-	loginNames := make([]string, len(logins))
-	for i, l := range logins {
-		loginNames[i] = l.Name
-	}
+	loginNames := slicex.Map(logins, func(l *gosmo.Login) string { return l.Name })
 	cats, err := sc.Server.Categories(ctx, gosmo.CategoryClassJob)
 	if err != nil {
 		return nil, err
 	}
-	catNames := make([]string, len(cats))
-	for i, c := range cats {
-		catNames[i] = c.Name
-	}
+	catNames := slicex.Map(cats, func(c *gosmo.Category) string { return c.Name })
 	dbNames, err := databaseNames(ctx, sc)
+	if err != nil {
+		return nil, err
+	}
+	stepTypes, err := loadJobStepTypes(ctx, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -64,19 +64,21 @@ func fetchNewJobPrefetch(ctx context.Context, sc *db.ServerConn) (*njobPrefetch,
 	if err != nil {
 		return nil, err
 	}
-	opNames := make([]string, len(ops))
-	for i, o := range ops {
-		opNames[i] = o.Name
-	}
+	opNames := slicex.Map(ops, func(o *gosmo.Operator) string { return o.Name })
 	return &njobPrefetch{
 		existingNames: existing, msdbCollation: msdbColl, loginNames: loginNames, categories: catNames,
-		dbNames: dbNames, schedules: scheds, operatorNames: opNames,
+		dbNames: dbNames, stepTypes: stepTypes, schedules: scheds, operatorNames: opNames,
 	}, nil
 }
 
 // NewJobDialog is the New Job creation dialog.
 type NewJobDialog struct {
 	newObjectDialog[njobPrefetch]
+
+	// startName and startStep are what the job starts with, for one opened from
+	// something it is to run (showNewJobWith).
+	startName string
+	startStep *jobStepEdit
 }
 
 // NewNewJobDialog creates the dialog and wires its callbacks.
@@ -97,8 +99,8 @@ func NewNewJobDialog(app *App) *NewJobDialog {
 func (d *NewJobDialog) buildPages(pf *njobPrefetch) {
 	sc := d.sc
 
-	generalForm, generalApply, jobName, enabled := buildNewJobGeneralPage(sc, pf)
-	stepsForm, stepsApply, stepCount := buildNewJobStepsPage(sc, pf, jobName, d.app.cfg.IndentWidth)
+	generalForm, generalApply, jobName, enabled := buildNewJobGeneralPage(sc, pf, d.startName)
+	stepsForm, stepsApply, stepCount := buildNewJobStepsPage(d.app, sc, pf, jobName, d.startStep)
 	schedulesForm, schedulesApply := buildNewJobSchedulesPage(sc, pf, jobName)
 	notificationsForm, notificationsApply := buildNewJobNotificationsPage(sc, pf, jobName)
 

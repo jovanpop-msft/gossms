@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
-	"github.com/radix29/gossms/internal/tui/dashboard"
+	fabricdata "github.com/radix29/gossms/internal/fabricdw"
 	"github.com/radix29/tuikit/charts"
 	"github.com/radix29/tuikit/theme"
 )
@@ -19,6 +19,11 @@ func (f *State) PoolNames() []string {
 				names = append(names, p.Name)
 			}
 		}
+		for name := range s.PoolMetadata {
+			if name != "" && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
 	}
 	if f.Pool != "" && !slices.Contains(names, f.Pool) {
 		names = append(names, f.Pool)
@@ -27,18 +32,10 @@ func (f *State) PoolNames() []string {
 	return names
 }
 
-func (f *State) Header(header dashboard.Header, warehouse string) FabricView {
-	v := FabricView{
-		Header: header, Database: warehouse, Capacity: "N/A",
-	}
-	if warehouse == "" {
-		v.Database = "(not selected)"
-		v.Header.Status = "Select a warehouse in Object Explorer to load activity"
-	}
-	return v
-}
+// SelectWarehouseStatus is the Activity Monitor status while no warehouse is selected.
+const SelectWarehouseStatus = "Select a warehouse in Object Explorer to load activity"
 
-func (f *State) BuildView(header dashboard.Header, warehouse string, warehouseActivity bool) FabricView {
+func (f *State) BuildView(warehouse string, warehouseActivity bool) FabricView {
 	p := theme.Active()
 	cyan, green, yellow, blue, red, purple, neutral := p.ChartCyan, p.ChartGreen, p.ChartYellow, p.ChartBlue, p.ChartRed, p.ChartPurple, p.ChartNeutral
 	palette := []tcell.Color{green, yellow, cyan, blue, red, purple, neutral}
@@ -49,11 +46,20 @@ func (f *State) BuildView(header dashboard.Header, warehouse string, warehouseAc
 			break
 		}
 	}
-	v := f.Header(header, warehouse)
+	v := FabricView{Database: warehouse, Capacity: "N/A"}
+	if warehouse == "" {
+		v.Database = "(not selected)"
+	}
 	v.WarehouseActivity = warehouseActivity
 	v.Interval, v.MinGutter = Interval, f.Gutter
 	v.Pools = []FabricPoolView{
-		{Name: f.Pool, Series: []charts.Series{{Label: "Vnodes %", Short: "Vnodes", Color: poolColor}}},
+		{Name: f.Pool,
+			Series: []charts.Series{{Label: "Vnodes %", Short: "Vnodes", Color: poolColor}},
+			Used:   []charts.Series{{Label: "Vnodes used", Short: "Used", Color: poolColor}}},
+	}
+	v.PoolKPIs = []charts.KPI{
+		{Label: "Max usage:", Value: "N/A"},
+		{Label: "Read optimized:", Value: "N/A"},
 	}
 	v.CPU = []charts.Series{{Label: "No pool", Short: "No pool", Color: green}}
 	v.IO = []charts.Series{
@@ -90,15 +96,20 @@ func (f *State) BuildView(header dashboard.Header, warehouse string, warehouseAc
 	for _, p := range s.Pools {
 		if p.Name == f.Pool {
 			v.Pools[0].Series[0].Values = p.Usage
+			v.Pools[0].Used[0].Values = p.Used
+			v.Pools[0].Times = p.Times
 			break
 		}
 	}
-	if len(v.Pools[0].Series[0].Values) == 0 {
-		missing := make([]float64, len(s.Times))
-		for i := range missing {
-			missing[i] = math.NaN()
+	metadata := s.PoolMetadata[f.Pool]
+	if value := metadata.OptimizedForReads; value != nil {
+		v.PoolKPIs[1].Value = "No"
+		if *value {
+			v.PoolKPIs[1].Value = "Yes"
 		}
-		v.Pools[0].Series[0].Values = missing
+	}
+	if metadata.MaxResourcePercentage != nil {
+		v.PoolKPIs[0].Value = fabricdata.FormatFabricNumber(*metadata.MaxResourcePercentage) + "%"
 	}
 	v.CPU = nil
 	for i, p := range s.CPU {

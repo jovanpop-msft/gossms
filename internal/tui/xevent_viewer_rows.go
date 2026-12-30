@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/showplan"
 	"github.com/radix29/gossms/internal/xevent"
@@ -19,7 +20,7 @@ import (
 // xeMaxCellRunes is how much of a value a grid cell renders. A showplan or a
 // batch runs to megabytes; the grid shows a column's width of it, and
 // flattening the whole value for every drawn row would be the panel's cost.
-// The details pane, Show Value and Export use the whole value (D4).
+// The details pane, Show Value and Export use the whole value.
 const xeMaxCellRunes = 256
 
 // xeSQLFields are the fields holding statement text, which the cell menu
@@ -33,14 +34,16 @@ type xeRowSource struct{ v *XEventViewer }
 
 func (s xeRowSource) Len() int {
 	if s.v.grouped() {
-		return len(s.v.display)
+		return len(s.v.hierarchy.Rows())
 	}
 	return len(s.v.shown)
 }
 
 func (s xeRowSource) Row(i int) []string {
 	if g, ok := s.v.groupAt(i); ok {
-		return s.v.groupCells(g)
+		cells := s.v.groupCells(g)
+		cells[0] = s.v.groupRows.Label(i, cells[0])
+		return cells
 	}
 	e, ok := s.v.eventAt(i)
 	if !ok {
@@ -71,10 +74,11 @@ func (s xeRowSource) RowKind(i int) controls.RowKind {
 // group's while grouped, none on a group row.
 func (v *XEventViewer) eventAt(row int) (*xevent.Event, bool) {
 	if v.grouped() {
-		if row < 0 || row >= len(v.display) || v.display[row].event == nil {
+		rows := v.hierarchy.Rows()
+		if row < 0 || row >= len(rows) || rows[row].event == nil {
 			return nil, false
 		}
-		return v.display[row].event, true
+		return rows[row].event, true
 	}
 	if row < 0 || row >= len(v.shown) {
 		return nil, false
@@ -118,11 +122,7 @@ func (v *XEventViewer) visibleColumns() []xevent.Column {
 
 // headers names the current columns for the grid and the export.
 func (v *XEventViewer) headers() []string {
-	out := make([]string, len(v.columns))
-	for i, c := range v.columns {
-		out[i] = xevent.Header(c, v.columns)
-	}
-	return out
+	return slicex.Map(v.columns, func(c xevent.Column) string { return xevent.Header(c, v.columns) })
 }
 
 // columnKeys names the current columns' identities for the grid, beside
@@ -131,11 +131,7 @@ func (v *XEventViewer) headers() []string {
 // sort arrow and the cursor by key, or the field took the action's old header
 // and its state with it.
 func (v *XEventViewer) columnKeys() []string {
-	out := make([]string, len(v.columns))
-	for i, c := range v.columns {
-		out[i] = c.Key()
-	}
-	return out
+	return slicex.Map(v.columns, func(c xevent.Column) string { return c.Key() })
 }
 
 // rebuildRows rebuilds shown from the whole store and hands the grid the new
@@ -174,20 +170,20 @@ func (v *XEventViewer) rebuild(anchor xeAnchor, sameRows bool) {
 		sameRows = false
 	}
 	if v.grouped() {
-		v.regroup()
+		v.regroup(anchor)
 		v.updateStatus()
 		return
 	}
-	v.invalidateDetailCache()
+	v.Details.Invalidate()
 	if sameRows {
-		v.grid.SetSourceKeepingSelectionKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
+		v.Grid.SetSourceKeepingSelectionKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
 	} else {
 		// Collapses onto the clamped old index; then onto anchor's event.
-		v.grid.SetSourcePreservingViewKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
+		v.Grid.SetSourcePreservingViewKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
 		if anchor.event != 0 {
 			if i := slices.IndexFunc(v.shown, func(e *xevent.Event) bool { return e.ID == anchor.event }); i >= 0 {
-				_, col := v.grid.SelectedCell()
-				v.grid.SetSelectedCell(i, col)
+				_, col := v.Grid.SelectedCell()
+				v.Grid.SetSelectedCell(i, col)
 			}
 		}
 	}
@@ -207,6 +203,9 @@ func (v *XEventViewer) applyBatch(b xeBatch) {
 	v.feed.rolledOver = v.feed.rolledOver || b.rolledOver
 	v.feed.discarded += b.discarded
 	v.feed.err = nil
+	if v.deadlocks {
+		v.databaseNames = b.databaseNames
+	}
 	if len(b.events) == 0 {
 		v.updateStatus()
 		return
@@ -217,7 +216,7 @@ func (v *XEventViewer) applyBatch(b xeBatch) {
 		v.updateStatus()
 		return
 	}
-	atEnd := len(v.shown) == 0 || v.grid.SelectedRow() == len(v.shown)-1
+	atEnd := len(v.shown) == 0 || v.Grid.SelectedRow() == len(v.shown)-1
 	before := len(v.shown)
 	for _, e := range added {
 		if v.filter.Match(e) {
@@ -225,7 +224,7 @@ func (v *XEventViewer) applyBatch(b xeBatch) {
 		}
 	}
 	if v.grouped() {
-		if v.grid.OverlayActive() {
+		if v.Grid.OverlayActive() {
 			v.feed.overlayHeld = true
 			v.updateStatus()
 			return
@@ -236,42 +235,46 @@ func (v *XEventViewer) applyBatch(b xeBatch) {
 		if grew {
 			v.columns = v.visibleColumns()
 		}
-		v.regroup()
+		v.regroup(v.selectionAnchor())
 		v.updateStatus()
 		return
 	}
 	v.trimShown()
 	switch {
-	case grew && v.grid.OverlayActive():
+	case grew && v.Grid.OverlayActive():
 		v.feed.overlayHeld = true
 	case grew:
 		// Same rows plus appended ones (trimShown already shifted the
 		// selection), so a multi-row selection stays on them.
 		v.columns = v.visibleColumns()
-		v.grid.SetSourceKeepingSelectionKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
+		v.Grid.SetSourceKeepingSelectionKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
 	case before < 200:
 		// Column widths are sized from the first rows; past those, a new row
 		// changes nothing.
-		v.grid.RefreshColumnWidths()
+		v.Grid.RefreshColumnWidths()
 	}
 	v.followTail(atEnd)
+	if v.deadlocks && before == 0 && len(v.shown) > 0 {
+		// The latest deadlock is the one being looked into.
+		v.Grid.SetSelectedRow(len(v.shown) - 1)
+	}
 	v.updateStatus()
 }
 
 // catchUpAfterOverlay does the grid rebuild applyBatch put off while the
 // grid's overlay was open, once it has closed.
 func (v *XEventViewer) catchUpAfterOverlay() {
-	if !v.feed.overlayHeld || v.grid.OverlayActive() {
+	if !v.feed.overlayHeld || v.Grid.OverlayActive() {
 		return
 	}
 	v.feed.overlayHeld = false
 	v.columns = v.visibleColumns()
 	if v.grouped() {
 		v.dropAged()
-		v.regroup()
+		v.regroup(v.selectionAnchor())
 	} else {
 		// Rows only appended while the overlay was up: same rows.
-		v.grid.SetSourceKeepingSelectionKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
+		v.Grid.SetSourceKeepingSelectionKeyed(v.headers(), v.columnKeys(), xeRowSource{v})
 	}
 	v.updateStatus()
 }
@@ -286,18 +289,18 @@ func (v *XEventViewer) followTail(atEnd bool) {
 	if !v.feed.autoScroll || !atEnd || len(v.shown) == 0 || !v.singleRowSelected() {
 		return
 	}
-	_, col := v.grid.SelectedCell()
-	v.grid.SetSelectedCell(len(v.shown)-1, col)
+	_, col := v.Grid.SelectedCell()
+	v.Grid.SetSelectedCell(len(v.shown)-1, col)
 }
 
 // singleRowSelected reports whether the grid's selection is just the cursor
 // row: no Shift-extended rows, no Ctrl+click marks elsewhere.
 func (v *XEventViewer) singleRowSelected() bool {
-	if v.grid.SelectedRowCount() != 1 {
+	if v.Grid.SelectedRowCount() != 1 {
 		return false
 	}
-	row, _ := v.grid.SelectedCell()
-	return v.grid.SelectedRows()[0] == row
+	row, _ := v.Grid.SelectedCell()
+	return v.Grid.SelectedRows()[0] == row
 }
 
 // trimShown drops from the front of shown the events the store has pushed
@@ -307,7 +310,7 @@ func (v *XEventViewer) singleRowSelected() bool {
 // event — and Copy copied events the user never selected.
 func (v *XEventViewer) trimShown() {
 	if k := v.dropAged(); k > 0 {
-		v.grid.DropLeadingRows(k)
+		v.Grid.DropLeadingRows(k)
 	}
 }
 
@@ -334,7 +337,7 @@ func (v *XEventViewer) dropAged() int {
 }
 
 // updateStatus writes the summary into the grid's status bar.
-func (v *XEventViewer) updateStatus() { v.grid.SetStatus(v.summary()) }
+func (v *XEventViewer) updateStatus() { v.Grid.SetStatus(v.summary()) }
 
 // summary is the status line: the feed's state, how many events are held and
 // shown, and every way the grid can be short of what the session collected —
@@ -370,10 +373,14 @@ func (v *XEventViewer) summary() string {
 	if v.feed.paused {
 		parts = append(parts, fmt.Sprintf("%d new since the pause", v.feed.pending))
 	}
+	noun := "event"
+	if v.deadlocks {
+		noun = "deadlock"
+	}
 	if v.filter != nil {
-		parts = append(parts, fmt.Sprintf("%d of %d events match the filter", len(v.shown), v.store.Len()))
+		parts = append(parts, fmt.Sprintf("%d of %d %ss match the filter", len(v.shown), v.store.Len(), noun))
 	} else {
-		parts = append(parts, fmt.Sprintf("%d event%s", v.store.Len(), pluralSuffix(v.store.Len())))
+		parts = append(parts, fmt.Sprintf("%d %s%s", v.store.Len(), noun, pluralSuffix(v.store.Len())))
 	}
 	if v.grouped() {
 		parts = append(parts, fmt.Sprintf("%d group%s", len(v.groups), pluralSuffix(len(v.groups))))
@@ -407,12 +414,12 @@ func (v *XEventViewer) summary() string {
 
 // selectedEvent is the event under the grid's cursor.
 func (v *XEventViewer) selectedEvent() (*xevent.Event, bool) {
-	return v.eventAt(v.grid.SelectedRow())
+	return v.eventAt(v.Grid.SelectedRow())
 }
 
 // selectedColumn is the column under the grid's cursor.
 func (v *XEventViewer) selectedColumn() (xevent.Column, bool) {
-	_, col := v.grid.SelectedCell()
+	_, col := v.Grid.SelectedCell()
 	if col < 0 || col >= len(v.columns) {
 		return xevent.Column{}, false
 	}
@@ -421,7 +428,7 @@ func (v *XEventViewer) selectedColumn() (xevent.Column, bool) {
 
 // showValue is the grid's Show Value, given the whole value rather than the
 // cell's cut of it: statement text in a SQL panel, a plan in the plan viewer,
-// XML in an XML panel, anything the cell cut short in a text panel. What
+// XML as a tree (openValueTree), anything the cell cut short in a text panel. What
 // fitted in its cell is left to the grid's own popup.
 func (v *XEventViewer) showValue(col int, _ string, _ string) bool {
 	e, ok := v.selectedEvent()
@@ -437,7 +444,7 @@ func (v *XEventViewer) showValue(col int, _ string, _ string) bool {
 	case c.Name == "showplan_xml":
 		return v.openPlan(e)
 	case val.IsXML:
-		return v.app.openValuePanel(c.Name, format.LangXML, val.Value)
+		return v.app.openValueTree(c.Name, format.LangXML, val.Value, controls.XMLValue)
 	case slices.Contains(xeSQLFields, c.Name):
 		return v.app.openValuePanel(c.Name, format.LangSQL, val.Display())
 	case xeCellText(val.Display()) != val.Display():
@@ -450,7 +457,7 @@ func (v *XEventViewer) showValue(col int, _ string, _ string) bool {
 // its SQL in a query window, its plan, its XML, the cell as a filter, and the
 // whole event as text.
 func (v *XEventViewer) cellMenuItems() []controls.MenuItem {
-	if g, ok := v.groupAt(v.grid.SelectedRow()); ok {
+	if g, ok := v.groupAt(v.Grid.SelectedRow()); ok {
 		return v.groupMenuItems(g)
 	}
 	e, ok := v.selectedEvent()
@@ -501,7 +508,7 @@ func (v *XEventViewer) cellMenuItems() []controls.MenuItem {
 // group rows in the selection are passed over.
 func (v *XEventViewer) selectedEvents() []*xevent.Event {
 	var out []*xevent.Event
-	for _, r := range v.grid.SelectedRows() {
+	for _, r := range v.Grid.SelectedRows() {
 		if e, ok := v.eventAt(r); ok {
 			out = append(out, e)
 		}

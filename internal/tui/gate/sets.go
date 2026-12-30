@@ -25,7 +25,9 @@ func DatabaseWriteRights() []Right {
 }
 
 // ObjectWriteRights are what permits a write aimed at one object in a schema
-// (rename, move, drop, new index, new statistics). Any one of them.
+// (rename, new index, new statistics, dropping a part of a table). Any one of
+// them. Dropping the object itself is ClassOneDropRights, moving it
+// ClassOneTransferRights.
 //
 // The set reaches the object itself. A grant made directly on one table shows at
 // no wider scope: such a principal reads 0 for every database- and schema-scope
@@ -73,20 +75,27 @@ func BrokerPriorityWriteRights() []Right {
 // ALTER on its schema, ALTER ANY SCHEMA and ALTER or CONTROL on the database
 // each altered it.
 //
-// Not what permits Delete (see QueueDropRights); never reuse one for both.
+// Not what permits Delete (see ClassOneDropRights); never reuse one for both.
 func QueueAlterRights() []Right { return ObjectWriteRights() }
 
-// QueueDropRights are what permits DROP QUEUE: QueueAlterRights minus the
-// object-scoped ALTER. ALTER ON OBJECT::<queue> alters the queue and is refused
-// the drop (Msg 15151), which needs CONTROL on the queue or ALTER on its schema.
+// ClassOneDropRights are what permits DROP on a class-1 object standing on its
+// own (table, view, procedure, function, sequence, synonym, queue):
+// ObjectWriteRights minus the object-scoped ALTER. ALTER ON OBJECT::<name> alters
+// and renames the object and is refused the drop (Msg 3701; a queue 15151), which
+// needs CONTROL on the object or ALTER on its schema. A DENY of ALTER on the
+// object refuses the rename (Msg 297) and not the drop; a DENY of CONTROL refuses
+// both. Probed on 13 and 17, a queue on 14 too (TestLiveObjectOpsGate).
 //
-// CONTROL on the queue is in the set and the object-scoped ALTER is not, the
+// What belongs to a table (column, key, constraint, index, statistic, trigger) is
+// not here: ALTER on the table drops it, so ObjectWriteRights fits.
+//
+// CONTROL on the object is in the set and the object-scoped ALTER is not, the
 // distinction ControlOnObject exists for: gosmo's object block matches CONTROL
 // alongside whatever it asks about, so the ALTER map reads 1 for a holder of
 // either, and AlterOnObject would offer the drop to every ALTER holder the
 // server refuses. The CONTROL map answers only for a CONTROL grant and the
-// queue's owner, both allowed.
-func QueueDropRights() []Right {
+// object's owner, both allowed.
+func ClassOneDropRights() []Right {
 	return []Right{
 		AlterDatabase, ControlDB, AlterAnySchema, AlterOnSchema,
 		ControlOnObject,
@@ -94,7 +103,8 @@ func QueueDropRights() []Right {
 }
 
 // ClassOneTransferRights are what permits Move to Schema on a class-1 object
-// (every sys.objects family the tree offers a transfer on, queues included), and
+// (every sys.objects family the tree offers a transfer on, queues included, but
+// a rule or a default: objectTransferRights), and
 // are neither of that family's other two sets: ALTER SCHEMA ... TRANSFER wants
 // CONTROL on the object, which no ALTER substitutes for.
 //
@@ -110,7 +120,7 @@ func QueueDropRights() []Right {
 // also reads, so asking for it would offer the move to principals the server
 // refuses; and the object's own CONTROL already covers its owner, since the
 // object block records an owned object under every name it probes. As with
-// QueueDropRights, a principal holding only CONTROL on the schema is not offered
+// ClassOneDropRights, a principal holding only CONTROL on the schema is not offered
 // a move the server would allow. See docs/decisions.md § Permission gating.
 func ClassOneTransferRights() []Right {
 	return []Right{ControlOnObject, ControlDB}
@@ -169,7 +179,7 @@ func DatabaseMailConfigRights() []Right {
 // DatabaseMailSendRights are what permits sp_send_dbmail (Send Test E-Mail).
 // DatabaseMailUserRole leads as the narrowest sufficient right (see
 // AgentWriteRights on order); a member sends through profiles granted to them,
-// the other two through any (W8).
+// the other two through any.
 func DatabaseMailSendRights() []Right {
 	return []Right{DatabaseMailUser, MsdbOwner, ControlServer}
 }
@@ -183,4 +193,25 @@ func DatabaseMailSendRights() []Right {
 // view is not probed and reads as withheld.
 func DatabaseMailLogReadRights() []Right {
 	return []Right{DatabaseMailUser, MsdbDataReader, MsdbOwner, ControlServer}
+}
+
+// PolicyWriteRights are what permits a Policy Management write: creating,
+// altering, renaming and deleting policies, conditions and categories, and the
+// history retention and log-on-success settings. Any one.
+//
+// Unlike every other msdb set, neither MsdbOwner nor ControlServer is here. Both
+// may execute the sp_syspolicy_* procedures, which then ask for the role or for
+// dbo itself and refuse them with Msg 15003; a sysadmin is dbo in msdb (probed
+// on 13, 14 and 17). Reading needs no right: the views are granted to public.
+func PolicyWriteRights() []Right {
+	return []Right{PolicyAdmin, Sysadmin}
+}
+
+// PolicyEnableRights are what permits turning Policy Management itself on or off
+// (the Enabled setting). The role alone is not enough: the procedure alters
+// msdb's syspolicy_event_queue as the caller, Msg 15151 (same probe). A member
+// of both the role and msdb db_owner got past that, but two memberships together
+// cannot be said here, so that login reads as withheld.
+func PolicyEnableRights() []Right {
+	return []Right{Sysadmin}
 }

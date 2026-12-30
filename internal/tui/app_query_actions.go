@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/radix29/gossms/internal/fileutil"
+	"github.com/radix29/gokit/fileutil"
+	"github.com/radix29/gokit/textenc"
 	"github.com/radix29/gossms/internal/format"
 	"github.com/radix29/gossms/internal/showplan"
 )
@@ -114,9 +115,11 @@ func (a *App) toggleOutputColumnMeta() {
 
 // openPlanPanel opens a new detached panel showing plan — the Execution Plan
 // tab's "[ Expand ]" action. Every call adds a new panel.
-func (a *App) openPlanPanel(title string, plan *showplan.Plan) {
-	a.panels.SetActiveIndex(a.panels.AddPanel(NewPlanPanel(a, title, plan)))
+func (a *App) openPlanPanel(title string, plan *showplan.Plan) *PlanPanel {
+	p := NewPlanPanel(a, title, plan)
+	a.panels.SetActiveIndex(a.panels.AddPanel(p))
 	a.focusPanels()
+	return p
 }
 
 // openPlanComparePanel opens a plan comparison in its own panel, the way
@@ -169,26 +172,66 @@ func (a *App) saveQuery(saveAs bool) {
 // saveQueryPanel saves qp — straight to qp.filePath when it has one and saveAs
 // is false, otherwise via a path prompt — calling then only once the write
 // succeeds, so requestClosePanel's panel closes only after the changes land.
+//
+// Writing over the panel's own file asks first, No focused, when another program
+// changed it since the panel read or wrote it, and when it holds bytes that could
+// not be decoded (fileLossy), which the save would replace with U+FFFD for good.
+// A path from the prompt has had the file dialog's own overwrite question, and is
+// refused when another panel shows that file.
 func (a *App) saveQueryPanel(qp *QueryPanel, saveAs bool, then func()) {
+	write := func(path string) {
+		// Only a wide character added since needs asking: what was read as
+		// Windows-1252 can be written as it.
+		a.confirmStep(!textenc.CanEncode(qp.editor.Text(), qp.fileEnc), "Save as Unicode",
+			qp.Title()+" now has characters Windows-1252 lacks. Save the file as UTF-8 instead?",
+			func() {
+				if a.writeQueryFile(qp, path) && then != nil {
+					then()
+				}
+			})
+	}
+	confirmLossy := func(path string) {
+		a.confirmStep(qp.fileLossy, "File Not Valid UTF-8",
+			qp.Title()+" has bytes that could not be read as UTF-8, shown as \uFFFD. Saving over it replaces them for good. Save anyway?",
+			func() { write(path) })
+	}
 	if !saveAs && qp.filePath != "" {
-		if a.writeQueryFile(qp, qp.filePath) && then != nil {
-			then()
-		}
+		a.confirmStep(qp.fileStamp.changedOnDisk(qp.filePath), "File Changed on Disk",
+			qp.Title()+" was changed by another program since it was opened or last saved here. Overwrite it?",
+			func() { confirmLossy(qp.filePath) })
 		return
 	}
 	initial := qp.filePath
 	if initial == "" {
 		// The panel's own extension, not always .sql: a JSON cell value
 		// offered as query.sql would turn SQL on the save (writeQueryFile).
-		initial = "query" + qp.lang.Ext()
+		initial = filepath.Join(a.scriptFolder(), "query"+qp.lang.Ext())
 	}
 	title := "Save Query"
 	if saveAs {
 		title = "Save Query As"
 	}
-	a.fileDialog().ShowSave(title, initial, func(path string) {
-		if a.writeQueryFile(qp, path) && then != nil {
-			then()
+	a.chooseSaveFile(title, initial, func(path string) {
+		if a.refuseSaveOverOpenFile(path, qp) {
+			return
+		}
+		if qp.filePath != "" && sameFileAs(path, fileStats{})(qp.filePath) {
+			confirmLossy(path)
+			return
+		}
+		write(path)
+	}, nil)
+}
+
+// confirmStep runs next, after a question with No focused when ask is set.
+func (a *App) confirmStep(ask bool, title, message string, next func()) {
+	if !ask {
+		next()
+		return
+	}
+	a.confirmDialog().ShowConfirmDefaultNo(title, message, func(ok bool) {
+		if ok {
+			next()
 		}
 	})
 }
@@ -201,12 +244,20 @@ func (a *App) saveQueryPanel(qp *QueryPanel, saveAs bool, then func()) {
 // zero value. WriteAtomic for the same reason config.Save uses it: a plain
 // os.WriteFile truncates first, so a full disk mid-write leaves the user with
 // neither their script nor the file it replaced.
+//
+// Text the file's encoding lacks characters for is written as UTF-8 with a mark,
+// which saveQueryPanel has asked about: a '?' in its place would lose it.
 func (a *App) writeQueryFile(qp *QueryPanel, path string) bool {
-	if err := fileutil.WriteAtomic(path, encodeTextFile(qp.editor.Text(), qp.fileEnc, qp.fileEOL), 0o644); err != nil {
+	text, enc := qp.editor.Text(), qp.fileEnc
+	if !textenc.CanEncode(text, enc) {
+		enc = textenc.UTF8BOM
+	}
+	if err := fileutil.WriteAtomic(path, encodeTextFile(text, enc, qp.fileEOL), 0o644); err != nil {
 		a.setStatus(fmt.Sprintf("Save failed: %v", err))
 		return false
 	}
-	qp.filePath = path
+	qp.filePath, qp.fileStamp = path, stampFile(path)
+	qp.fileEnc, qp.fileLossy = enc, false
 	// Saved under a known extension, the panel becomes that kind of file — a
 	// script saved as plan.xml highlights (and formats) as XML from now on. Any
 	// other extension leaves the language alone.
@@ -216,4 +267,39 @@ func (a *App) writeQueryFile(qp *QueryPanel, path string) bool {
 	qp.markSaved()
 	a.setStatus("Saved to " + path)
 	return true
+}
+
+// activeHasOpenTransaction enables Query > Commit and Rollback Transaction: the
+// active query panel is idle and its session has, or may have, a transaction.
+func (a *App) activeHasOpenTransaction() bool {
+	qp := a.activeQueryPanel()
+	return qp != nil && qp.connectingTo == "" && qp.hasOpenTransaction()
+}
+
+// commitActiveTransaction runs Query > Commit Transaction.
+func (a *App) commitActiveTransaction() {
+	a.withQueryPanel(func(qp *QueryPanel) { qp.settleTransactions(true) })
+}
+
+// rollbackActiveTransaction runs Query > Rollback Transaction, which asks first:
+// the work cannot be had back.
+func (a *App) rollbackActiveTransaction() {
+	a.withQueryPanel(func(qp *QueryPanel) {
+		if !qp.hasOpenTransaction() {
+			a.setStatus("No open transaction in " + qp.Title())
+			return
+		}
+		msg := fmt.Sprintf("Roll back the open transaction in %s? Its uncommitted changes are lost.", qp.Title())
+		switch {
+		case qp.tranUnknown:
+			msg = fmt.Sprintf("The transaction state of %s could not be read after its last run. Roll back any open transaction? Its uncommitted changes are lost.", qp.Title())
+		case qp.tranCount > 1:
+			msg = fmt.Sprintf("Roll back all %d nested transactions in %s? Their uncommitted changes are lost.", qp.tranCount, qp.Title())
+		}
+		a.confirmDialog().ShowConfirmDefaultNo("Rollback Transaction", msg, func(confirmed bool) {
+			if confirmed {
+				qp.settleTransactions(false)
+			}
+		})
+	})
 }

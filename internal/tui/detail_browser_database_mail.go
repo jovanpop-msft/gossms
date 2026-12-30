@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	dbconn "github.com/radix29/gossms/internal/db"
 )
@@ -16,10 +17,10 @@ import (
 // carries what folders would otherwise list; each section is a heading row with a
 // count, then one indented row per object.
 //
-// Each section needs different rights (W8) and degrades alone: status needs
+// Each section needs different rights and degrades alone: status needs
 // DatabaseMailUserRole or more, queues VIEW SERVER STATE, profiles and accounts
-// db_owner in msdb or CONTROL SERVER, and items are filtered by the server to the
-// caller's own for a role-only member. A refused section says what it needs
+// db_owner in msdb or CONTROL SERVER, and items are filtered by the server to
+// the caller's own for a role-only member. A refused section says what it needs
 // rather than failing the view.
 
 // databaseMailFailedItems is how many of the newest failed items the view
@@ -27,13 +28,13 @@ import (
 const databaseMailFailedItems = 20
 
 // Rights each refused section names. Configuration reads are plain msdb
-// permission, not sysadmin (W8).
+// permission, not sysadmin.
 const (
 	mailConfigNotVisible = "Not visible — db_owner in msdb or CONTROL SERVER is needed"
 	mailQueueNotVisible  = "Not visible — VIEW SERVER STATE is needed"
 	// mailQueueNoExecute is the queue read refused Msg 229 rather than 300:
 	// EXECUTE on sysmail_help_queue_sp, which DatabaseMailUserRole lacks. A
-	// db_owner past that still needs VIEW SERVER STATE (W8).
+	// db_owner past that still needs VIEW SERVER STATE.
 	mailQueueNoExecute  = "Not visible — CONTROL SERVER, or db_owner in msdb with VIEW SERVER STATE, is needed"
 	mailItemsNotVisible = "Not visible — DatabaseMailUserRole in msdb is needed"
 )
@@ -156,10 +157,7 @@ func mailQueueText(q *gosmo.MailQueue) string {
 // mailProfileText is a profile's accounts in failover order and its public
 // grant. Private grants are Profile Security's to show.
 func mailProfileText(p *gosmo.MailProfile) string {
-	names := make([]string, 0, len(p.Accounts))
-	for _, a := range p.Accounts {
-		names = append(names, a.AccountName)
-	}
+	names := slicex.Map(p.Accounts, func(a *gosmo.MailProfileAccount) string { return a.AccountName })
 	parts := []string{"no accounts"}
 	if len(names) > 0 {
 		parts = []string{strings.Join(names, ", ")}

@@ -9,8 +9,10 @@ import (
 // database-scoped and server-scoped tables. Any one right in a set suffices; an
 // action is withheld only when the server has denied them all.
 
-// objectOpRights is what permits Rename/Move/Delete on a node type; any one
-// right suffices, and the action is withheld only when all are denied.
+// objectOpRights is what permits Rename/Delete on a node type; any one right
+// suffices, and the action is withheld only when all are denied. Move to Schema
+// is objectTransferRights, and Delete of an object standing on its own
+// objectDropRightGroups.
 //
 // For a schema object SQL Server checks ALTER on its schema or on the object
 // itself (gate.AlterOnSchema and gate.AlterOnObject ask by name); the
@@ -23,9 +25,9 @@ func objectOpRights(t NodeType) []gate.Right {
 	}
 	// A queue is a schema object and would otherwise fall to
 	// gate.ObjectWriteRights(), right for its Properties page but wrong for its
-	// Delete by exactly one right; see gate.QueueDropRights.
+	// Delete by exactly one right; see gate.ClassOneDropRights.
 	if t == NodeBrokerQueue {
-		return gate.QueueDropRights()
+		return gate.ClassOneDropRights()
 	}
 	if rights, ok := serverScopedOpRights[t]; ok {
 		return rights
@@ -69,6 +71,16 @@ func objectDataRightGroups(n nodeData) [][]gate.Right {
 	return groups
 }
 
+// objectDropRightGroups is objectDataRightGroups for Delete, which for an object
+// standing on its own takes more than Rename does: see gate.ClassOneDropRights.
+func objectDropRightGroups(n nodeData) [][]gate.Right {
+	switch n.Type {
+	case NodeTable, NodeView, NodeStoredProcedure, NodeFunction, NodeSequence, NodeSynonym:
+		return [][]gate.Right{gate.ClassOneDropRights()}
+	}
+	return objectDataRightGroups(n)
+}
+
 // conjoinedOpRights is a second right set a family's Rename/Delete needs *as well
 // as* objectDataRights', for a statement SQL Server refuses unless it holds a
 // right from each.
@@ -99,7 +111,14 @@ var conjoinedOpRights = map[NodeType][]gate.Right{
 // (securableTransferRights). Every other family is a class-1 sys.objects row
 // whatever the node type calls it, sharing one entry from the object map:
 // gate.ClassOneTransferRights.
+//
+// A rule or a default needs nothing on itself: with ALTER on the target schema
+// held, a user with no other right moved one (13 and 17, TestLiveObjectOpsGate).
+// The target is picked in the dialog, so there is nothing to ask here.
 func objectTransferRights(n nodeData) []gate.Right {
+	if n.Type == NodeRule || n.Type == NodeDefault {
+		return nil
+	}
 	if rights, ok := securableTransferRights[n.Type]; ok {
 		return rights
 	}
@@ -284,11 +303,17 @@ var serverScopedOpRights = map[NodeType][]gate.Right{
 	// There is no ALTER ANY SERVER DDL TRIGGER; CONTROL SERVER is what SQL Server
 	// checks for a server-scoped DDL trigger.
 	NodeServerTrigger: {gate.ControlServer},
-	// Every Resource Governor statement needs CONTROL SERVER: ALTER SETTINGS and
-	// every narrower right were refused (W1, majors 13 and 17).
+	// Every Resource Governor statement needs CONTROL SERVER: ALTER SETTINGS
+	// and every narrower right were refused (majors 13 and 17).
 	NodeResourcePool:         {gate.ControlServer},
 	NodeWorkloadGroup:        {gate.ControlServer},
 	NodeExternalResourcePool: {gate.ControlServer},
+	// Not msdb db_owner nor CONTROL SERVER; see gate.PolicyWriteRights.
+	NodePolicy:          gate.PolicyWriteRights(),
+	NodePolicyCondition: gate.PolicyWriteRights(),
+	// The rest of the catalog checks its own permissions per object, which no
+	// gate.Right can ask about; see ssisItem.
+	NodeSSISCatalog: {gate.Sysadmin},
 	// The Agent objects live in msdb, and msdb role memberships permit them, the
 	// same set the Agent menus use.
 	NodeAgentJob:      gate.AgentWriteRights(),

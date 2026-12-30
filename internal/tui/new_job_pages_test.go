@@ -6,7 +6,7 @@ import (
 	"github.com/radix29/gosmo/gosmotest"
 )
 
-// TestNewJobOwnerDefaultsToTheConnectedLogin pins B14: the Owner row starts on
+// TestNewJobOwnerDefaultsToTheConnectedLogin: the Owner row starts on
 // the login the connection authenticated as, not on whatever sorts first —
 // ##MS_AgentSigningCertificate## on a 2017 instance, which an untouched OK
 // made the new job's owner.
@@ -29,7 +29,7 @@ func TestNewJobOwnerDefaultsToTheConnectedLogin(t *testing.T) {
 			i.Collation, i.Login = tc.collation, tc.login
 		})
 
-		f, _, _, _ := buildNewJobGeneralPage(sc, &njobPrefetch{loginNames: names})
+		f, _, _, _ := buildNewJobGeneralPage(sc, &njobPrefetch{loginNames: names}, "")
 		if got := selectRow(t, f, "Owner").Selected(); got != tc.want {
 			t.Errorf("%s: Owner defaults to %q, want %q", tc.name, names[got], names[tc.want])
 		}

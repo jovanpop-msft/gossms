@@ -118,10 +118,12 @@ func (p applyProgress) anyCommitted() bool {
 //
 // Which steps reached the server comes from gosmo's statement observer, so a
 // write on some other context is invisible to it. Under Script Changes nothing
-// executes and no step counts as committed.
+// executes and no step counts as committed. The server's warnings on the way are
+// noted for the success report (noteWarnings).
 func runApplySteps(ctx context.Context, fns []propApply) (applyProgress, error) {
 	var wrote atomic.Bool
 	ctx = gosmo.WithStatementObserver(ctx, func(gosmo.ScriptEntry) { wrote.Store(true) })
+	ctx = noteWarnings(ctx)
 	p := applyProgress{scripted: gosmo.Scripting(ctx)}
 	for i, fn := range fns {
 		if fn == nil {
@@ -291,7 +293,8 @@ func (d *PropDialog) validateDirty() bool {
 }
 
 // dirtyApplyFns returns the apply closures for every dirty page in page order,
-// except that a renaming page's apply moves to the end (propPage.renames).
+// except that the apply of a page that renames the object or gives it away moves
+// to the end (propPage.renames, propPage.givesAway).
 // pages[i] is the page fns[i] belongs to.
 func (d *PropDialog) dirtyApplyFns() (pages []int, fns []propApply) {
 	var lastPages []int
@@ -301,7 +304,7 @@ func (d *PropDialog) dirtyApplyFns() (pages []int, fns []propApply) {
 		if fn == nil {
 			continue
 		}
-		if page < len(d.pages) && d.pages[page].renames != nil {
+		if page < len(d.pages) && (d.pages[page].renames != nil || d.pages[page].givesAway) {
 			lastPages, last = append(lastPages, page), append(last, fn)
 			continue
 		}
@@ -326,6 +329,10 @@ func (d *PropDialog) runPipeline(runCtx context.Context, noChanges func(), onSuc
 		noChanges()
 		return
 	}
+	keepsListings := len(pages) > 0
+	for _, page := range pages {
+		keepsListings = keepsListings && page < len(d.pages) && d.pages[page].keepsListings
+	}
 	if d.planned != nil {
 		// One step for every dirty page: it either reached the server or it did not, and
 		// a step that did reports itself committed, which reloads the whole sheet.
@@ -340,6 +347,8 @@ func (d *PropDialog) runPipeline(runCtx context.Context, noChanges func(), onSuc
 		work:     "applying property changes",
 		panicked: d.applyPanicked,
 	}, runCtx, fns, func(runCtx context.Context, progress applyProgress, runErr error, notes string) {
+		d.keepsListings = keepsListings
+		defer func() { d.keepsListings = false }()
 		if runErr != nil {
 			d.applyFailed(runCtx, runErr, progress, pages)
 			return
@@ -368,13 +377,16 @@ type applyHost struct {
 // own context (for gosmo.Scripting and the created handoff), how far it got,
 // its error, and what its steps noted (noteApply) — a collector is attached for
 // both dialogs, so a note from a New dialog's step is not silently dropped. The
-// spinner is already cleared when onDone runs.
+// spinner is already cleared when onDone runs, and the rights the run changed
+// are forgotten (adoptRights), so a page onDone reloads asks for them anew.
 func (a *App) runApplyPipeline(h applyHost, runCtx context.Context, fns []propApply,
 	onDone func(runCtx context.Context, progress applyProgress, err error, notes string)) {
 	label := pipelineLabel(runCtx)
 	h.sheet.StartApplying(label)
 	h.sheet.SetMessage("", false)
 	notes := &applyNotes{}
+	rights := &rightsWritten{}
+	runCtx = gosmo.WithStatementObserver(runCtx, rights.observe)
 	runCtx = h.run.start(context.WithValue(runCtx, applyNotesKey{}, notes))
 	stop := h.run.stop
 
@@ -387,6 +399,11 @@ func (a *App) runApplyPipeline(h applyHost, runCtx context.Context, fns []propAp
 		progress, runErr := runApplySteps(runCtx, fns)
 		a.postAndWake(func() {
 			h.sheet.SetApplying(false)
+			if h.run.cancelled && !gosmo.Scripting(runCtx) {
+				// A cancelled Exec may have committed without notifying the observer.
+				rights.server = true
+			}
+			a.adoptRights(h.sc, rights)
 			onDone(runCtx, progress, runErr, notes.text())
 		})
 	})
@@ -598,28 +615,63 @@ func (d *PropDialog) applyNow(hideOnSuccess bool) {
 // saved is what follows a write that reached the server: the Details pane's
 // stale view goes, and the dialog's onSaved hook runs.
 func (d *PropDialog) saved() {
-	d.staleDetails()
-	if d.headerName != nil {
-		d.SetHeader(d.headerPrefix+*d.headerName, d.headerRight)
-	}
-	if d.onSaved != nil {
-		d.onSaved()
-	}
+	d.app.detailBrowser.batchInvalidations(d.app, func() {
+		d.staleDetails()
+		if d.headerName != nil {
+			d.SetHeader(d.headerPrefix+*d.headerName, d.headerRight)
+		}
+		if d.onSaved != nil {
+			d.onSaved()
+		}
+	})
 }
 
 // staleDetails drops the Details pane's cached view of what this dialog wrote:
 // the node it opened over, its parent folder (whose list may carry the edited
 // columns) and its cached children (the edited object, when opened from a row of
-// the folder's list). The one on screen refetches.
+// the folder's list). Database-scoped saves can also change users' and roles'
+// direct permissions and login mappings; server-scoped saves can change Login
+// and Server Role Details. The one on screen refetches.
 func (d *PropDialog) staleDetails() {
 	node := d.detailNode
-	if node == nil {
+	if node == nil && d.sc == nil {
 		return
 	}
-	related := tableChildDetailDependents(node.data, false)
-	d.app.detailBrowser.InvalidateWhere(d.app, func(n *explorerNode) bool {
-		return n == node || (node.Parent != nil && n == node.Parent) || n.Parent == node ||
-			related != nil && resolveConn(n) == resolveConn(node) && related(n.data)
+	var related func(nodeData) bool
+	var principal func(nodeData) bool
+	if node != nil {
+		related = tableChildDetailDependents(node.data, false)
+		principal = principalDetailDependents(node.data)
+	}
+	match := func(n *explorerNode) bool {
+		return d.sc != nil && resolveConn(n) == d.sc &&
+			(d.database != "" && (n.data.Type == NodeLoginUserMapping ||
+				n.data.DBName == d.database && (n.data.Type == NodeUserPermissions || n.data.Type == NodeRolePermissions)) ||
+				d.database == "" && (isLoginDetailType(n.data.Type) || isServerRoleDetailType(n.data.Type))) ||
+			node != nil && (n == node || (node.Parent != nil && n == node.Parent) || n.Parent == node ||
+				n == node.listingParent() ||
+				resolveConn(n) == resolveConn(node) &&
+					(schemaDetailDependsOn(n, node.data) || related != nil && related(n.data) ||
+						principal != nil && isLoginDetailType(n.data.Type) && principal(n.data)))
+	}
+	d.app.detailBrowser.batchInvalidations(d.app, func() {
+		if related != nil && node.data.Type != NodeTable {
+			d.app.staleObjectSummary(resolveConn(node), node.data)
+		}
+		if d.keepsListings {
+			owner := func(n *explorerNode) bool {
+				return listingProviderFor(n.data.Type) != nil ||
+					n.data.Type == NodeSchemaGroup && listingProviderFor(n.data.GroupOf) != nil
+			}
+			d.app.detailBrowser.invalidateProjection(d.app, func(n *explorerNode) bool {
+				return match(n) && owner(n)
+			})
+			d.app.detailBrowser.InvalidateWhere(d.app, func(n *explorerNode) bool {
+				return match(n) && !owner(n)
+			})
+			return
+		}
+		d.app.detailBrowser.InvalidateWhere(d.app, match)
 	})
 }
 

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
@@ -10,6 +11,7 @@ import (
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/tuikit/charts"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/tuikittest"
 )
 
 // stripCharts is a two-panel strip like the disk-usage one, without needing
@@ -95,25 +97,48 @@ func TestDetailChartStripDroppedWhenItWouldCrowdTheGrid(t *testing.T) {
 	}
 }
 
-// Two panels share the width when both fit and the strip drops the second
-// rather than halving itself into two unreadable slivers.
-func TestDetailChartPanelsDropWhatCannotFit(t *testing.T) {
-	strip := core.Rect{X: 0, Y: 0, W: 2*detailChartMinPanelW + detailChartGutter, H: 4 + detailChartSectionH}
-	body, got := detailChartPanels(strip, 2)
-	if len(got) != 2 {
-		t.Fatalf("panels at exactly two minimum widths = %d, want 2", len(got))
-	}
-	// The panels sit below the section bar, not over it.
-	if body.Y != strip.Y+detailChartSectionH || got[0].Y != body.Y {
-		t.Errorf("body %+v, first panel %+v: want both to start below the section bar", body, got[0])
-	}
-	strip.W--
-	_, got = detailChartPanels(strip, 2)
-	if len(got) != 1 {
-		t.Fatalf("panels one column short = %d, want 1", len(got))
-	}
-	if got[0].W < detailChartMinPanelW {
-		t.Errorf("the surviving panel is %d wide, want at least %d", got[0].W, detailChartMinPanelW)
+// A press anywhere on a panel — its title, bar or legend — pins that panel,
+// as tuikit lays the strip out: both panels when they fit, else the data
+// files across the whole width. The section heading and the gutter between
+// the panels pin nothing. No Draw first: the data can arrive before it.
+func TestDetailChartClickTargetsAreTheWholePanels(t *testing.T) {
+	const data, log = "DATA FILES SPACE USAGE", "TRANSACTION LOG SPACE USAGE"
+	for _, w := range []int{2*detailChartMinPanelW + 2, 2*detailChartMinPanelW + 1, 2 * detailChartMinPanelW, detailChartMinPanelW} {
+		t.Run(fmt.Sprint(w), func(t *testing.T) {
+			db := NewDetailBrowser("test")
+			db.SetBounds(3, 2, 100, 30)
+			db.setCharts(stripCharts())
+			db.SetBounds(3, 2, w+100-db.chartsRect().W, 30)
+			r := db.chartsRect()
+			if r.W != w {
+				t.Fatalf("setup: strip width %d, want %d", r.W, w)
+			}
+			pin := func(x, y int) string {
+				if p := db.pinChartTooltip(x, y); p != nil {
+					return p.Caption
+				}
+				return ""
+			}
+			title, legend := r.Y+detailChartSectionH, r.Bottom()-1
+			type press struct {
+				x, y int
+				name string
+			}
+			want := []press{{r.X, r.Y, ""}, {r.X - 1, title, ""}, {r.X, title, data}, {r.X, legend, data}}
+			if w > 2*detailChartMinPanelW {
+				// Equal halves, the second taking an odd column.
+				gutter := r.X + (r.W-1)/2
+				want = append(want, press{gutter - 1, legend, data}, press{gutter, title + 1, ""},
+					press{gutter + 1, title, log}, press{r.Right() - 1, legend, log})
+			} else {
+				want = append(want, press{r.Right() - 1, title, data})
+			}
+			for _, c := range want {
+				if got := pin(c.x, c.y); got != c.name {
+					t.Errorf("press (%d,%d) pinned %q, want %q", c.x, c.y, got, c.name)
+				}
+			}
+		})
 	}
 }
 
@@ -178,16 +203,16 @@ func TestDetailChartClickPinsTheSegmentValues(t *testing.T) {
 	if tip == nil {
 		t.Fatal("no tooltip pinned by a click on the data-files bar")
 	}
-	if tip.title != "DATA FILES SPACE USAGE" {
-		t.Errorf("tooltip title = %q, want the panel clicked", tip.title)
+	if tip.Caption != "DATA FILES SPACE USAGE" {
+		t.Errorf("tooltip title = %q, want the panel clicked", tip.Caption)
 	}
-	if len(tip.rows) != 4 {
-		t.Fatalf("tooltip rows = %d, want one per segment (4)", len(tip.rows))
+	if len(tip.Rows) != 4 {
+		t.Fatalf("tooltip rows = %d, want one per segment (4)", len(tip.Rows))
 	}
 	// Unallocated is 53.25 of 71.95 MB — the megabytes the bar cannot show
 	// and the share it can, so the box and the bar can be read against
 	// each other.
-	last := tip.rows[3]
+	last := tip.Rows[3]
 	if last.Label != "Unallocated" {
 		t.Errorf("last row = %q, want Unallocated", last.Label)
 	}
@@ -211,8 +236,8 @@ func TestDetailChartClickPinsThePanelClicked(t *testing.T) {
 	if db.tooltip == nil {
 		t.Fatal("no tooltip pinned by a click on the log bar")
 	}
-	if db.tooltip.title != "TRANSACTION LOG SPACE USAGE" {
-		t.Errorf("tooltip title = %q, want the log panel", db.tooltip.title)
+	if db.tooltip.Caption != "TRANSACTION LOG SPACE USAGE" {
+		t.Errorf("tooltip title = %q, want the log panel", db.tooltip.Caption)
 	}
 }
 
@@ -231,7 +256,7 @@ func TestDetailChartTooltipDismissal(t *testing.T) {
 	}
 
 	clickAt(db, x, y)
-	if !clickAt(db, db.rect.X+2, db.rect.Y+3) {
+	if !clickAt(db, db.frame.Bounds().X+2, db.frame.Bounds().Y+3) {
 		t.Error("a click on the grid with a box showing was not claimed to dismiss it")
 	}
 	if db.tooltip != nil {
@@ -289,7 +314,25 @@ func TestDetailChartTooltipSkipsEmptySegments(t *testing.T) {
 	}
 }
 
-// T3: the strip took events before the grid's overlay, so with the cell menu
+// DrawReadout right-aligns each value whole, so "786 MB  92.5%" over
+// "8 MB  0.9%" lined up the percentages and left the sizes ragged. Both
+// columns are padded: every size ends in the same column.
+func TestDetailChartTooltipAlignsSizes(t *testing.T) {
+	c := detailChart{Title: "DATA", Format: formatMB, Series: []charts.Series{
+		{Label: "Data", Values: []float64{12345}},
+		{Label: "Index", Values: []float64{8}},
+		{Label: "Unused", Values: []float64{786}},
+	}}
+	rows := c.tooltipRows()
+	want := []string{"12,345 MB  94.0%", "     8 MB   0.1%", "   786 MB   6.0%"}
+	for i, row := range rows {
+		if row.Value != want[i] {
+			t.Errorf("row %d value = %q, want %q", i, row.Value, want[i])
+		}
+	}
+}
+
+// The strip took events before the grid's overlay, so with the cell menu
 // open over the chart rows a click there pinned a readout instead of reaching
 // the menu. The open overlay gets first refusal.
 func TestDetailChartStripYieldsToAnOpenCellMenu(t *testing.T) {
@@ -313,7 +356,26 @@ func TestDetailChartStripYieldsToAnOpenCellMenu(t *testing.T) {
 	}
 }
 
-// T3: a grid drag released over the strip never reached the grid, leaving it
+// Clearing the rows closes an open cell menu through the grid's own
+// DismissOverlay, so the menu cannot act on rows that are gone.
+func TestDetailClearRowsDismissesAnOpenCellMenu(t *testing.T) {
+	db := NewDetailBrowser("test")
+	db.SetBounds(0, 0, 100, 30)
+	db.grid.SetData([]string{"Name"}, [][]string{{"a"}, {"b"}})
+	r := db.grid.Bounds()
+	db.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+2, tcell.Button2, tcell.ModNone))
+	db.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+2, tcell.ButtonNone, tcell.ModNone))
+	if !db.grid.OverlayActive() {
+		t.Fatal("setup: the right-click opened no cell menu")
+	}
+	rev := db.rowRevision
+	db.clearRows()
+	if db.grid.OverlayActive() || db.rowRevision != rev+1 {
+		t.Errorf("clearRows left overlay=%v revision=%d, want closed and %d", db.grid.OverlayActive(), db.rowRevision, rev+1)
+	}
+}
+
+// A grid drag released over the strip never reached the grid, leaving it
 // latched; and a held grid press drifting onto the strip pinned a readout.
 // The gesture belongs to the grid until the release, wherever it lands.
 func TestDetailGridDragEndingOverTheStripReleasesTheGrid(t *testing.T) {
@@ -376,6 +438,51 @@ func TestDetailChartStripPaintsEveryCell(t *testing.T) {
 			if _, st, _ := s.Get(x, y); st.GetBackground() == sentinel {
 				t.Fatalf("cell (%d,%d) of the chart strip was left unpainted", x, y)
 			}
+		}
+	}
+}
+
+// A click pins a readout that is actually drawn: the chart's title as its
+// caption and every segment's MB and share, placed against the click inside
+// the panel. A panel narrower than the box still draws it, labels shortened
+// and values whole, inside the panel.
+func TestDetailChartPinnedReadoutIsDrawn(t *testing.T) {
+	db := NewDetailBrowser("test")
+	db.SetBounds(4, 2, 100, 30)
+	db.setCharts(stripCharts())
+	x, y := chartPoint(db)
+	clickAt(db, x, y)
+	if db.tooltip == nil {
+		t.Fatal("no readout pinned")
+	}
+	s := tuikittest.NewScreen(110, 34)
+	db.drawBodyOverlay(s)
+	screen := strings.Join(s.Rows(), "\n")
+	for _, want := range []string{"DATA FILES SPACE USAGE", "Unallocated", "53 MB  74.0%"} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("drawn readout is missing %q", want)
+		}
+	}
+	w, h := charts.ReadoutSize(db.tooltip.Caption, db.tooltip.Rows)
+	frame := db.frame.Bounds()
+	for row, line := range s.Rows() {
+		if trimmed := strings.TrimSpace(line); trimmed != "" && (row < frame.Y || row >= frame.Bottom()) {
+			t.Fatalf("readout drew outside the panel on row %d: %q", row, line)
+		}
+	}
+
+	small := NewDetailBrowser("test")
+	small.SetBounds(0, 0, w-1, 30)
+	small.tooltip = db.tooltip
+	s = tuikittest.NewScreen(w+10, 34)
+	small.drawChartTooltip(s)
+	screen = strings.Join(s.Rows(), "\n")
+	if !strings.Contains(screen, "53 MB  74.0%") || strings.Contains(screen, "Unallocated") {
+		t.Errorf("a %d-wide panel drew no fitted %dx%d readout (value whole, label shortened):\n%s", w-1, w, h, screen)
+	}
+	for _, line := range s.Rows() {
+		if core.DisplayWidth(strings.TrimRight(line, " ")) > w-1 {
+			t.Fatalf("fitted readout drew past the %d-wide panel: %q", w-1, line)
 		}
 	}
 }

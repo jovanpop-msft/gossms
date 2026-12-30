@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/fileutil"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
-	"github.com/radix29/gossms/internal/fileutil"
 	"github.com/radix29/gossms/internal/scripting"
 )
 
@@ -67,7 +67,7 @@ var scriptDBVerbs = scriptVerbNames(scripting.Verbs(scripting.Database))
 
 // objectFamily is the Script As family of a sys.objects type: the
 // schema-scoped objects Object Explorer scripts. A constraint, an index or a
-// rule is not one (D6), and false.
+// rule is not one, and false.
 func objectFamily(typ string) (scripting.Family, bool) {
 	switch typ {
 	case "U":
@@ -299,13 +299,7 @@ func scriptError(err error, name string, objects bool) *output.Error {
 	e := readError(err)
 	switch {
 	case objects:
-		// gosmo reads sys.sql_expression_dependencies there only with VIEW
-		// DEFINITION on the database, and falls back to sys.sql_dependencies
-		// when refused, so the DROP hint below named the wrong operation.
-	case e.Code == output.CodePermissionDenied && strings.Contains(err.Error(), "sql_expression_dependencies"):
-		// A table's DROP reads what is schema-bound to it there, and that
-		// read, not the definition, is what was refused.
-		e.Hint = "Scripting a DROP of " + name + " reads what is schema-bound to it, which takes " + dependenciesSelect
+		// The hints below are about one object's own definition.
 	case e.Code == output.CodePermissionDenied:
 		e.Hint = "Scripting " + name + " reads its definition, which needs VIEW DEFINITION on it (or on its schema or " +
 			"the database); a SELECT or EXECUTE grant alone does not give it."

@@ -34,9 +34,9 @@ func TestFoldedComparisonsMatchToLower(t *testing.T) {
 	}
 }
 
-// TestFilterMatchDoesNotAllocate pins T56's XEvent half: a filter runs over
-// every value of every event in the store on each edit, and lowering each
-// value into a copy made that an allocation per value per event.
+// TestFilterMatchDoesNotAllocate: a filter runs over every value of every event
+// in the store on each edit, and lowering each value into a copy made that an
+// allocation per value per event.
 func TestFilterMatchDoesNotAllocate(t *testing.T) {
 	e := ev("sql_batch_completed", 1, "duration", "1500", "batch_text", "SELECT * FROM dbo.Orders WHERE Id = 7")
 	e.Actions = []Value{{Name: "database_name", Value: "AppDB"}}
@@ -55,7 +55,7 @@ func TestFilterMatchDoesNotAllocate(t *testing.T) {
 	}
 }
 
-// TestFilterLoneBang pins M1: a '!' that opens neither != nor !~ is a word
+// TestFilterLoneBang: a '!' that opens neither != nor !~ is a word
 // character. It made an empty word the tokenizer never advanced past, so
 // ParseFilter("hello!") never returned and the filter prompt hung the UI.
 func TestFilterLoneBang(t *testing.T) {
@@ -94,15 +94,46 @@ func TestFilterLoneBang(t *testing.T) {
 }
 
 // TestParseNumberMatchesParseFloat pins parseNumber's early refusal to text
-// ParseFloat would refuse anyway: every float spelling it accepts still parses.
+// ParseFloat would refuse anyway: every float spelling it accepts still parses,
+// NaN apart, which is text here.
 func TestParseNumberMatchesParseFloat(t *testing.T) {
 	for _, s := range []string{
 		"", " ", "0", "42", " 42 ", "-1.5", "+.5", ".5", "1e9", "0x1p-2", "1_000",
 		"Inf", "-INF", "+infinity", "NaN", "nan", "info", "name", "abc", "-", "+-1", "--1", "1abc", "K",
 	} {
-		_, want := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		if _, got := parseNumber(s); got != (want == nil) {
-			t.Errorf("parseNumber(%q) ok = %v, want %v", s, got, want == nil)
+		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		want := err == nil && f == f
+		if _, got := parseNumber(s); got != want {
+			t.Errorf("parseNumber(%q) ok = %v, want %v", s, got, want)
+		}
+	}
+}
+
+// "= nan" passed every number, as NaN is neither below nor above one; and
+// 64-bit values past 2^53 that round to one float (two query hashes) passed
+// each other's filter.
+func TestCompareNaNAndBigIntegers(t *testing.T) {
+	for _, c := range []struct {
+		a    string
+		op   Op
+		b    string
+		want bool
+	}{
+		{"5", OpEq, "nan", false}, {"5", OpNe, "nan", true}, {"NaN", OpEq, "nan", true},
+		{"9007199254740993", OpEq, "9007199254740992", false},
+		{"9007199254740993", OpGt, "9007199254740992", true},
+		{"-9007199254740993", OpLt, "-9007199254740992", true},
+		{"18446744073709551615", OpEq, "18446744073709551614", false},
+		{"18446744073709551615", OpEq, " 018446744073709551615", true},
+		{"9007199254740992", OpEq, "9007199254740992.0", true},
+		{"10000000000000000000", OpEq, "1e19", true},
+		{"inf", OpGt, "18446744073709551615", true},
+	} {
+		if got := compare(c.a, c.op, c.b); got != c.want {
+			t.Errorf("compare(%q, %v, %q) = %v, want %v", c.a, c.op, c.b, got, c.want)
+		}
+		if c.op == OpEq && (equalityKey(c.a) == equalityKey(c.b)) != c.want {
+			t.Errorf("equalityKey(%q) vs (%q) disagrees with the filter", c.a, c.b)
 		}
 	}
 }

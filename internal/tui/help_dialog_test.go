@@ -10,9 +10,9 @@ import (
 	"github.com/radix29/tuikit/tuikittest"
 )
 
-// TestHelpDialogLosesNoTail pins B20 against the real help text (the
-// mechanics are dialogs.TextDialog's, tested there): at every terminal width
-// the help is wrapped to the width it is drawn at, so no row is wider than the text area
+// TestHelpDialogLosesNoTail checks the real help text (the mechanics are
+// dialogs.TextDialog's, tested there): at every terminal width the help is
+// wrapped to the width it is drawn at, so no row is wider than the text area
 // (DrawTextClipped would cut it) and the wrapped rows still carry every word of
 // helpLines, in order.
 func TestHelpDialogLosesNoTail(t *testing.T) {
@@ -55,11 +55,11 @@ func TestHelpDialogWideTerminalNeedsNoWrap(t *testing.T) {
 	}
 }
 
-// TestHelpListsEveryMenuShortcut pins D2: F1 help is the keyboard reference,
-// so every Shortcut a menu item shows is in helpLines. A help key may abbreviate
-// a family with slashes — "Ctrl+C/X/V", "Ctrl+PgUp/PgDn" — and each later part
-// replaces the first's last key. Keys are matched whole, so "Ctrl+D" is not
-// satisfied by "Ctrl+Down".
+// TestHelpListsEveryMenuShortcut: F1 help is the keyboard reference,
+// so every Shortcut a menu item shows is in helpLines. A help key may
+// abbreviate a family with slashes — "Ctrl+C/X/V", "Ctrl+PgUp/PgDn" — and each
+// later part replaces the first's last key. Keys are matched whole, so "Ctrl+D"
+// is not satisfied by "Ctrl+Down".
 func TestHelpListsEveryMenuShortcut(t *testing.T) {
 	keys := map[string]bool{}
 	for _, l := range helpLines {
@@ -88,5 +88,26 @@ func TestHelpListsEveryMenuShortcut(t *testing.T) {
 	}
 	for _, m := range newTestApp().buildMenus() {
 		walk(m.Label, m.Items)
+	}
+}
+
+// TestHelpDescribesQueryPaneResize: the help said Ctrl+Up/Down resizes the
+// query panes from anywhere, and had the direction reversed. They resize only
+// while the results have focus, and Ctrl+Up makes the editor smaller
+// (TestQueryPanelCtrlUpDown* pin the keys themselves).
+func TestHelpDescribesQueryPaneResize(t *testing.T) {
+	start := slices.Index(helpLines, "Query Editor")
+	if start < 0 {
+		t.Fatal("no Query Editor section in helpLines")
+	}
+	section := helpLines[start:]
+	section = section[:slices.Index(section, "")]
+	help := strings.Join(strings.Fields(strings.Join(section, " ")), " ")
+	const want = "Ctrl+Up/Down With the results focused: shrink / grow the editor"
+	if !strings.Contains(help, want) {
+		t.Errorf("the Query Editor help does not say %q", want)
+	}
+	if strings.Contains(help, "Ctrl+Up Grow editor") {
+		t.Error("the help still says Ctrl+Up grows the editor")
 	}
 }

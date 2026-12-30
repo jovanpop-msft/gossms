@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"strings"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	gosmo "github.com/radix29/gosmo"
+	"github.com/radix29/gosmo/gosmotest"
 	"github.com/radix29/gossms/internal/db"
 )
 
@@ -56,6 +59,45 @@ func answerConfirm(t *testing.T, a *App, tickOption bool) {
 	a.confirmDialog().HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
 }
 
+// answerDelete answers Yes to a delete question. Those open on No, so Yes is one
+// Left away; on a question opening on Yes that Left lands elsewhere and the
+// caller's assertion fails, which pins the default at every use.
+func answerDelete(t *testing.T, a *App, tickOption bool) {
+	t.Helper()
+	a.confirmDialog().HandleKey(tcell.NewEventKey(tcell.KeyLeft, "", tcell.ModNone))
+	answerConfirm(t, a, tickOption)
+}
+
+// Enter pressed straight through a delete question must delete nothing, for one
+// object, for a selection and for an Agent object, which asks separately.
+func TestEnterOnAnOpeningDeleteQuestionDeletesNothing(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ask  func(a *App, sc *db.ServerConn)
+	}{
+		{"one", func(a *App, sc *db.ServerConn) {
+			a.deleteObject(opTestNode(sc, NodeTable, "sales", "Orders", ""))
+		}},
+		{"several", func(a *App, sc *db.ServerConn) {
+			a.confirmDeleteObjects(sc, []nodeData{
+				opTestNode(sc, NodeTable, "sales", "Orders", "").data,
+				opTestNode(sc, NodeTable, "sales", "Archive", "").data,
+			}, func() {})
+		}},
+		{"agent job", func(a *App, sc *db.ServerConn) { a.deleteAgentJob(sc, agentJobTestNode(sc)) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newTestApp()
+			sc, inst := opTestConn(t)
+			c.ask(a, sc)
+			answerConfirm(t, a, false) // Enter on the opening focus
+			if a.confirmDialog().Visible() || a.progressDialog().Visible() || len(inst.Statements()) != 0 {
+				t.Errorf("Enter started the delete: %q", inst.Statements())
+			}
+		})
+	}
+}
+
 func TestDeleteTableCascadeFollowsTheCheckbox(t *testing.T) {
 	for _, c := range []struct {
 		name       string
@@ -71,7 +113,7 @@ func TestDeleteTableCascadeFollowsTheCheckbox(t *testing.T) {
 			node := opTestNode(sc, NodeTable, "sales", "Orders", "")
 
 			a.deleteObject(node)
-			answerConfirm(t, a, c.tick)
+			answerDelete(t, a, c.tick)
 			waitAndDrain(t, a)
 
 			stmts := inst.StatementsIn("appdb")
@@ -97,12 +139,12 @@ func TestDeleteTableOptionStartsUntickedEachTime(t *testing.T) {
 
 	first := opTestNode(sc, NodeTable, "sales", "Orders", "")
 	a.deleteObject(first)
-	answerConfirm(t, a, true)
+	answerDelete(t, a, true)
 	waitAndDrain(t, a)
 
 	second := opTestNode(sc, NodeTable, "sales", "Archive", "")
 	a.deleteObject(second)
-	answerConfirm(t, a, false)
+	answerDelete(t, a, false)
 	waitAndDrain(t, a)
 
 	var archive []string
@@ -127,7 +169,7 @@ func TestDeleteColumnDropsFromItsOwnTable(t *testing.T) {
 	a.detailBrowser.cache[stats] = &detailResult{}
 
 	a.deleteObject(node)
-	answerConfirm(t, a, false)
+	answerDelete(t, a, false)
 	waitAndDrain(t, a)
 
 	stmts := inst.StatementsIn("appdb")
@@ -188,6 +230,220 @@ func TestMoveToSchemaListsAlternativesBeforeTransfer(t *testing.T) {
 	}
 }
 
+func waitSchemaPickerPending(t *testing.T, a *App) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for a.wake.Pending() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if a.wake.Pending() == 0 {
+		t.Fatal("schema lookup did not post its result")
+	}
+}
+
+func TestMoveToSchemaLookupAbandonedAfterNavigation(t *testing.T) {
+	for _, stage := range []string{"lookup", "picker", "confirmation"} {
+		for _, newerMenu := range []bool{false, true} {
+			t.Run(stage+"/"+map[bool]string{false: "selection", true: "context menu"}[newerMenu], func(t *testing.T) {
+				a := newTestApp()
+				sc, inst := newGConn(t, dbByNameResp("appdb", 5),
+					fakeResponse{match: "FROM   sys.schemas s", cols: 3, rows: [][]driver.Value{{"archive", int64(2), "dbo"}}})
+				node := opTestNode(sc, NodeView, "sales", "vOrders", "")
+				a.moveObjectToSchema(node)
+				waitSchemaPickerPending(t, a)
+				var chooseOld func()
+				if stage != "lookup" {
+					a.drainPending()
+					chooseOld = a.contextMenu.Items()[0].Action
+				}
+				if stage == "confirmation" {
+					chooseMenuItem(t, a, "archive")
+				}
+				other := opNode(NodeServer, "", "other server", "")
+				if newerMenu {
+					a.showContextMenu(other, 17, 8)
+				} else {
+					a.detailBrowser = NewDetailBrowser("Details")
+					a.explorer.handleSelect(other)
+				}
+				before, _ := menuState(a)
+				status := a.statusText
+				a.drainPending()
+				if stage == "picker" {
+					chooseOld()
+				}
+				if stage == "confirmation" {
+					answerConfirm(t, a, false)
+					if a.progressDialog().Running() {
+						waitAndDrain(t, a)
+					}
+				}
+				after, _ := menuState(a)
+				if strings.Join(after, "\n") != strings.Join(before, "\n") || a.statusText != status {
+					t.Fatalf("abandoned lookup replaced newer navigation: menu=%v, status=%q", after, a.statusText)
+				}
+				if a.confirmDialog().Visible() || len(inst.StatementsIn("appdb")) != 0 {
+					t.Fatal("abandoned lookup reached a write")
+				}
+			})
+		}
+	}
+}
+
+func TestMoveToSchemaNewerPickerWins(t *testing.T) {
+	a := newTestApp()
+	first, inst := newGConn(t, dbByNameResp("appdb", 5))
+	started := make(chan context.Context, 1)
+	release := make(chan struct{}, 1)
+	defer close(release)
+	inst.On("FROM   sys.schemas s", func(q gosmotest.Query) gosmotest.Result {
+		started <- q.Ctx
+		// Deliberately finish late even if the request was cancelled.
+		<-release
+		return gResponder(fakeResponse{cols: 3, rows: [][]driver.Value{{"old_archive", int64(2), "dbo"}}})(q)
+	})
+	a.moveObjectToSchema(opTestNode(first, NodeView, "sales", "oldView", ""))
+	var ctx context.Context
+	select {
+	case ctx = <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first lookup did not start")
+	}
+	second, _ := newGConn(t, dbByNameResp("appdb", 5),
+		fakeResponse{match: "FROM   sys.schemas s", cols: 3, rows: [][]driver.Value{{"new_archive", int64(2), "dbo"}}})
+	a.moveObjectToSchema(opTestNode(second, NodeView, "sales", "newView", ""))
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Error("newer picker did not cancel the old lookup")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		a.drainPending()
+		labels, _ := menuState(a)
+		if len(labels) == 1 && labels[0] == "new_archive" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Release the older request only after the new menu is installed.
+	release <- struct{}{}
+	waitSchemaPickerPending(t, a)
+	a.drainPending()
+	labels, _ := menuState(a)
+	if len(labels) != 1 || labels[0] != "new_archive" {
+		t.Fatalf("older lookup replaced newer schema picker: %v", labels)
+	}
+}
+
+func TestMoveToSchemaDoesNotReplaceNewerAppInteraction(t *testing.T) {
+	for _, interaction := range []string{"editor menu", "help", "dismissed help", "initiating release"} {
+		t.Run(interaction, func(t *testing.T) {
+			a := newLatchTestApp()
+			a.wake.SetScreen(nil)
+			sc, inst := newGConn(t, dbByNameResp("appdb", 5))
+			started := make(chan context.Context, 1)
+			release := make(chan struct{})
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			inst.On("FROM   sys.schemas s", func(q gosmotest.Query) gosmotest.Result {
+				started <- q.Ctx
+				<-release
+				return gResponder(fakeResponse{cols: 3, rows: [][]driver.Value{{"archive", int64(2), "dbo"}}})(q)
+			})
+			a.moveObjectToSchema(opTestNode(sc, NodeView, "sales", "vOrders", ""))
+			ctx := <-started
+			switch interaction {
+			case "editor menu":
+				p := focusedQueryPanel(t, a)
+				p.editor.OnRightClick(30, 8)
+			case "help", "dismissed help":
+				a.handleKey(tcell.NewEventKey(tcell.KeyF1, "", 0))
+				a.modals.Sync()
+				if interaction == "dismissed help" {
+					a.handleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0))
+					a.modals.Sync()
+				}
+				if ctx.Err() != context.Canceled {
+					t.Error("new interaction did not cancel the pending read")
+				}
+			case "initiating release":
+				a.handleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+			}
+			before, _ := menuState(a)
+			close(release)
+			released = true
+			waitAndDrain(t, a)
+			after, _ := menuState(a)
+			if interaction == "initiating release" {
+				if len(after) != 1 || after[0] != "archive" || !a.contextMenu.OverlayActive() {
+					t.Fatal("initiating mouse release canceled the uninterrupted picker")
+				}
+			} else if strings.Join(before, "\n") != strings.Join(after, "\n") {
+				t.Fatalf("late picker replaced newer interaction: %v", after)
+			}
+			if a.confirmDialog().Visible() || len(inst.StatementsIn("appdb")) != 0 {
+				t.Fatal("late picker reached a confirmation or transfer")
+			}
+		})
+	}
+}
+
+func TestMoveToSchemaRejectsStaleSource(t *testing.T) {
+	for _, stage := range []string{"lookup", "picker", "confirmation"} {
+		for _, change := range []string{"retired", "identity", "connection", "disconnect"} {
+			t.Run(stage+"/"+change, func(t *testing.T) {
+				a := newTestApp()
+				sc, inst := newGConn(t, dbByNameResp("appdb", 5),
+					fakeResponse{match: "FROM   sys.schemas s", cols: 3, rows: [][]driver.Value{{"archive", int64(2), "dbo"}}})
+				node := opTestNode(sc, NodeView, "sales", "vOrders", "")
+				a.moveObjectToSchema(node)
+				waitSchemaPickerPending(t, a)
+				if stage != "lookup" {
+					a.drainPending()
+				}
+				if stage == "confirmation" {
+					chooseMenuItem(t, a, "archive")
+				}
+				switch change {
+				case "retired":
+					a.explorer.tree.Retire(node.Parent)
+				case "identity":
+					node.data.Name = "aDifferentView"
+				case "connection":
+					node.data.conn = &db.ServerConn{}
+				case "disconnect":
+					sc.Close()
+				}
+				switch stage {
+				case "lookup":
+					a.drainPending()
+					if a.contextMenu.OverlayActive() {
+						t.Error("stale lookup opened the schema picker")
+					}
+				case "picker":
+					chooseMenuItem(t, a, "archive")
+					if a.confirmDialog().Visible() {
+						t.Error("stale picker opened confirmation")
+					}
+				case "confirmation":
+					answerConfirm(t, a, false)
+					if a.progressDialog().Running() {
+						waitAndDrain(t, a)
+					}
+				}
+				if statements := inst.StatementsIn("appdb"); len(statements) != 0 {
+					t.Errorf("stale source executed transfer: %q", statements)
+				}
+			})
+		}
+	}
+}
+
 func TestMoveToSchemaTransfersTheObject(t *testing.T) {
 	for _, tc := range []struct {
 		typ  NodeType
@@ -201,15 +457,21 @@ func TestMoveToSchemaTransfersTheObject(t *testing.T) {
 			related := map[*explorerNode]bool{}
 			for _, conn := range []*db.ServerConn{sc, {}} {
 				for _, database := range []string{"appdb", "otherdb"} {
-					n := &explorerNode{data: nodeData{Type: NodeKeys, DBName: database, Schema: "dbo", Name: "Child", conn: conn}}
-					a.detailBrowser.cache[n] = &detailResult{}
-					related[n] = tc.typ == NodeTable && conn == sc && database == "appdb"
+					for _, typ := range []NodeType{NodeKeys, NodeUserPermissions, NodeRolePermissions} {
+						n := &explorerNode{data: nodeData{Type: typ, DBName: database, Schema: "dbo", Name: "Child", conn: conn}}
+						if typ == NodeUserPermissions || typ == NodeRolePermissions {
+							n.data.Schema, n.data.Name = "", "readers"
+						}
+						a.detailBrowser.cache[n] = &detailResult{}
+						a.detailBrowser.childCache[n] = &detailResult{}
+						related[n] = (typ == NodeUserPermissions || typ == NodeRolePermissions || tc.typ == NodeTable) && conn == sc && database == "appdb"
+					}
 				}
 			}
 
 			a.confirmMoveToSchema(sc, node, objectOpFor(tc.typ), "archive")
 			answerConfirm(t, a, false)
-			waitAndDrain(t, a)
+			drainUntil(t, a, func() bool { return !a.progressDialog().Running() }, "schema transfer completion")
 
 			stmts := inst.StatementsIn("appdb")
 			if len(stmts) != 1 {
@@ -220,7 +482,10 @@ func TestMoveToSchemaTransfersTheObject(t *testing.T) {
 			}
 			for n, stale := range related {
 				if _, cached := a.detailBrowser.cache[n]; cached == stale {
-					t.Errorf("referencing Keys db=%s cached=%v, want %v", n.data.DBName, cached, !stale)
+					t.Errorf("related type=%v db=%s cached=%v, want %v", n.data.Type, n.data.DBName, cached, !stale)
+				}
+				if _, cached := a.detailBrowser.childCache[n]; cached == stale {
+					t.Errorf("related type=%v db=%s childCached=%v, want %v", n.data.Type, n.data.DBName, cached, !stale)
 				}
 			}
 		})
@@ -294,15 +559,22 @@ func TestRenameColumnRenamesInItsOwnTable(t *testing.T) {
 	node := opTestNode(sc, NodeColumn, "sales", "flagged", "Orders")
 	a.detailBrowser = NewDetailBrowser("Details")
 	related := map[*explorerNode]bool{}
-	for _, typ := range []NodeType{NodeKeys, NodeIndexes, NodeChecks} {
+	for _, typ := range []NodeType{NodeKeys, NodeIndexes, NodeChecks, NodeUserPermissions, NodeRolePermissions} {
 		for _, conn := range []*db.ServerConn{sc, {}} {
-			n := &explorerNode{data: nodeData{Type: typ, DBName: "appdb", Schema: "sales", Name: "Orders", conn: conn}}
-			a.detailBrowser.cache[n] = &detailResult{}
-			related[n] = conn == sc
+			for _, database := range []string{"appdb", "otherdb"} {
+				n := &explorerNode{data: nodeData{Type: typ, DBName: database, Schema: "sales", Name: "Orders", conn: conn}}
+				if typ == NodeUserPermissions || typ == NodeRolePermissions {
+					n.data.Schema, n.data.Name = "", "readers"
+				}
+				a.detailBrowser.cache[n] = &detailResult{}
+				a.detailBrowser.childCache[n] = &detailResult{}
+				related[n] = conn == sc && database == "appdb"
+			}
 		}
 	}
 	other := &explorerNode{data: nodeData{Type: NodeIndexes, DBName: "appdb", Schema: "sales", Name: "Other", conn: sc}}
 	a.detailBrowser.cache[other], related[other] = &detailResult{}, false
+	a.detailBrowser.childCache[other] = &detailResult{}
 
 	a.renameObject(node)
 	answerPrompt(t, a, "is_flagged")
@@ -310,7 +582,7 @@ func TestRenameColumnRenamesInItsOwnTable(t *testing.T) {
 		t.Fatal("the column rename went ahead without asking about dependent objects")
 	}
 	answerConfirm(t, a, false)
-	waitAndDrain(t, a)
+	drainUntil(t, a, func() bool { return !a.progressDialog().Running() }, "column rename completion")
 
 	stmts := inst.StatementsIn("appdb")
 	if len(stmts) != 1 {
@@ -329,6 +601,9 @@ func TestRenameColumnRenamesInItsOwnTable(t *testing.T) {
 		if _, cached := a.detailBrowser.cache[n]; cached == stale {
 			t.Errorf("related folder %v %s cached=%v, want %v", n.data.Type, n.data.Name, cached, !stale)
 		}
+		if _, cached := a.detailBrowser.childCache[n]; cached == stale {
+			t.Errorf("related folder %v %s child cached=%v, want %v", n.data.Type, n.data.Name, cached, !stale)
+		}
 	}
 }
 
@@ -343,7 +618,7 @@ func TestDeletingKeyStalesItsBackingIndexAndStatisticDetails(t *testing.T) {
 		related = append(related, n)
 	}
 	a.deleteObject(opTestNode(sc, NodeKey, "sales", "PK_Orders", "Orders"))
-	answerConfirm(t, a, false)
+	answerDelete(t, a, false)
 	drainUntil(t, a, func() bool { return !a.progressDialog().Visible() }, "the key delete")
 	if !strings.Contains(strings.Join(inst.StatementsIn("appdb"), "\n"), "ALTER TABLE [sales].[Orders] DROP CONSTRAINT [PK_Orders]") {
 		t.Fatalf("the key delete did not run: %q", inst.StatementsIn("appdb"))
@@ -424,10 +699,10 @@ func TestDecliningTheColumnRenameWarningWritesNothing(t *testing.T) {
 // Every database-scoped drop addresses its object by name in the statement
 // text and reads nothing off the *gosmo.Database, so every one of them goes
 // through dbOf and none should touch sys.databases. Two entries did not until
-// 2026-09-18 (review plan P2), spending a round trip each and failing with
-// "database not found" where the sibling would have emitted the DROP. The
-// assertion is a *read* count: assertNoStatementsIn sees writes only, and the
-// bug here was an extra read.
+// 2026-09-18, spending a round trip each and failing with "database not found"
+// where the sibling would have emitted the DROP. The assertion is a *read*
+// count: assertNoStatementsIn sees writes only, and the bug here was an extra
+// read.
 func TestDropsThroughDbOfReadNoCatalog(t *testing.T) {
 	for _, tc := range []struct {
 		nt NodeType
@@ -488,14 +763,14 @@ func TestSchemaScopedObjectOpsSendTheirOwnStatement(t *testing.T) {
 	var cases []opCase
 	for nt, kw := range map[NodeType]string{
 		NodeView: "VIEW", NodeStoredProcedure: "PROCEDURE", NodeFunction: "FUNCTION",
-		NodeTrigger: "TRIGGER", NodeSequence: "SEQUENCE", NodeSynonym: "SYNONYM",
+		NodeSequence: "SEQUENCE", NodeSynonym: "SYNONYM",
 		NodeRule: "RULE", NodeDefault: "DEFAULT", NodeBrokerQueue: "QUEUE",
 		NodeUserDefinedDataType: "TYPE", NodeUserDefinedTableType: "TYPE", NodeUserDefinedType: "TYPE",
 		NodeXMLSchemaCollection: "XML SCHEMA COLLECTION",
 	} {
 		cases = append(cases, opCase{nt: nt, op: "drop", want: "DROP " + kw + " [sales].[obj]"})
 	}
-	for _, nt := range []NodeType{NodeTable, NodeView, NodeStoredProcedure, NodeFunction, NodeTrigger,
+	for _, nt := range []NodeType{NodeTable, NodeView, NodeStoredProcedure, NodeFunction,
 		NodeSequence, NodeSynonym, NodeRule, NodeDefault} {
 		cases = append(cases, opCase{nt: nt, op: "rename", want: "sp_rename", objtype: "OBJECT"})
 	}
@@ -540,6 +815,49 @@ func TestSchemaScopedObjectOpsSendTheirOwnStatement(t *testing.T) {
 			}
 			if !strings.Contains(stmts[0], "@objtype = N'"+tc.objtype+"'") {
 				t.Errorf("statement = %q, want @objtype %s", stmts[0], tc.objtype)
+			}
+		})
+	}
+}
+
+// A trigger's drop and rename name the table or view its node was listed
+// under, so the server refuses one recreated on another object since. No
+// catalog read looks the parent up again.
+func TestTriggerDropAndRenameNameTheListedParent(t *testing.T) {
+	n := nodeData{Type: NodeTrigger, DBName: "appdb", Schema: "Sales", Name: "trg_guard", TableName: "Orders"}
+	op := objectOps[NodeTrigger]
+	for _, tc := range []struct {
+		name string
+		run  func(sc *db.ServerConn, n nodeData) error
+		want []string
+	}{
+		{"drop", func(sc *db.ServerConn, n nodeData) error { return op.drop(t.Context(), sc, n) },
+			[]string{"DISABLE TRIGGER [Sales].[trg_guard] ON [Sales].[Orders];\nDROP TRIGGER [Sales].[trg_guard]"}},
+		{"rename", func(sc *db.ServerConn, n nodeData) error { return op.rename(t.Context(), sc, n, "trg_new") },
+			[]string{"EXEC sp_rename @objname = N'[Sales].[trg_guard]', @newname = N'trg_new', @objtype = N'OBJECT'",
+				"object_id = OBJECT_ID(N'[Sales].[trg_new]') AND parent_id = OBJECT_ID(N'[Sales].[Orders]')"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc, inst := newGConn(t)
+			if err := tc.run(sc, n); err != nil {
+				t.Fatal(err)
+			}
+			stmts := inst.StatementsIn("appdb")
+			if len(stmts) != 1 {
+				t.Fatalf("statements = %q, want one", stmts)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stmts[0], want) {
+					t.Errorf("statement = %q, want it to contain %q", stmts[0], want)
+				}
+			}
+			if len(inst.Reads("sys.triggers")) != 0 {
+				t.Error("the parent was looked up")
+			}
+			unlisted := n
+			unlisted.TableName = ""
+			if err := tc.run(sc, unlisted); !errors.Is(err, gosmo.ErrInvalidRequest) {
+				t.Errorf("with no parent: %v, want ErrInvalidRequest", err)
 			}
 		})
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/radix29/gossms/internal/activity"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/charts"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/layout"
@@ -62,18 +63,22 @@ func TestActivityMonitorHeadingUsesPanelTitleStyle(t *testing.T) {
 	at := time.Date(2026, 12, 5, 12, 34, 56, 0, time.UTC)
 	native.act.sampleAt = at
 	fabric.fabric.sampleAt = at
-	for _, palette := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro} {
+	for _, palette := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro, theme.Classic, theme.Norton} {
 		theme.SetPalette(palette)
 		for _, am := range []*ActivityMonitor{native, fabric} {
 			for _, tab := range am.visibleTabs() {
 				am.setTab(tab)
 				for _, width := range []int{12, 130} {
-					am.SetBounds(3, 2, width, 30)
+					panels := layout.NewPanelManager()
+					panels.SetFramed(true)
+					panels.AddPanel(am)
+					panels.SetBounds(2, 1, width+2, 32)
 					var heading, secondRow string
 					for _, active := range []bool{false, true, false} {
+						panels.Focus(active)
 						am.SetActive(active)
 						c := core.NewBuffer(width+6, 34)
-						am.Draw(c)
+						panels.Draw(c)
 						want := core.NewBuffer(width+6, 34)
 						layout.DrawTitleBar(want, am.rect, "", active, "")
 						for x := am.rect.X; x < am.rect.Right(); x++ {
@@ -85,6 +90,35 @@ func TestActivityMonitorHeadingUsesPanelTitleStyle(t *testing.T) {
 							if gotStyle != wantStyle {
 								t.Fatalf("%s width %d active %v: title style at %d = %v, want %v",
 									amTabLabels[tab], width, active, x, gotStyle, wantStyle)
+							}
+						}
+						// Tabs follow focus in the title styles even where the title row
+						// is a static info bar (Classic).
+						tabStyle := theme.StyleTitleInactive()
+						if active {
+							tabStyle = theme.StyleTitleActive()
+						}
+						if palette.TabGroupAsTabBar {
+							tabStyle = theme.StyleTabBarActive()
+						}
+						bar := am.group.BarView()
+						for i, segments := range bar.Segments() {
+							if i == bar.Active {
+								_, got, _ := c.Get(segments[0].X, bar.Bounds().Y)
+								if got != tabStyle {
+									t.Fatalf("%s width %d active %v: selected monitor tab differs from its title",
+										amTabLabels[tab], width, active)
+								}
+							}
+							if width == 130 {
+								// The outer tab without focus is the last-active tab.
+								outerStyle := theme.StyleTabLastActive()
+								if active {
+									outerStyle = theme.StyleTitleActive()
+								}
+								if _, outer, _ := c.Get(4, 1); outer != outerStyle {
+									t.Fatal("outer monitor tab differs from its panel header")
+								}
 							}
 						}
 						if heading == "" {
@@ -141,7 +175,7 @@ func TestActivityMonitorRefreshIconAndSpacerAreSharedAcrossEngines(t *testing.T)
 }
 
 func TestActivityMonitorNativeHeadingPrecedesTabsWithoutFabricControls(t *testing.T) {
-	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabSessions, amTabBlock, amTabInstance} {
+	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabWaits, amTabSessions, amTabBlock, amTabInstance} {
 		t.Run(amTabLabels[tab], func(t *testing.T) {
 			am := newTestActivityMonitor(130, 40)
 			am.tab = tab
@@ -226,7 +260,7 @@ func TestActivityMonitorDrawsTabsAndDashboard(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
 	rows := amRender(am, 100, 30)
 
-	for _, want := range []string{"History", "Sample", "TempDB", "Sessions", "Block"} {
+	for _, want := range []string{"History", "Sample", "TempDB", "Waits", "Sessions", "Block"} {
 		if !strings.Contains(rows[am.tabRect.Y], want) {
 			t.Errorf("tab row = %q, missing the %s tab", rows[am.tabRect.Y], want)
 		}
@@ -258,6 +292,39 @@ func TestActivityMonitorToolbarFollowsTheActiveTab(t *testing.T) {
 	}
 	if strings.Contains(rows[am.toolRect.Y], "Pause") || strings.Contains(rows[am.toolRect.Y], "Refresh rate:") {
 		t.Errorf("Sessions toolbar = %q, want no auto-refresh controls", rows[am.toolRect.Y])
+	}
+}
+
+func TestActivityMonitorCollectorErrorHasFixedNote(t *testing.T) {
+	for _, width := range []int{32, 80} {
+		for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabWaits} {
+			t.Run(fmt.Sprintf("%s/width=%d", amTabLabels[tab], width), func(t *testing.T) {
+				a, _ := newStatusTestApp(t, width, 24)
+				am := NewActivityMonitor(a, &db.ServerConn{Opts: config.Connection{Server: "SQLDEMO01"}})
+				t.Cleanup(am.Close)
+				a.jumpToPanel(a.panels.AddPanel(am))
+				am.tab = tab
+				am.SetBounds(0, 0, width, 24)
+				message := "Permission denied: " + strings.Repeat("collector details ", 30) + "ERROR_DETAIL_END"
+				am.feedError(am.feed(), errors.New(message))
+				rows := amRender(am, width, 24)
+				if !strings.Contains(rows[am.rect.Y+1], "Permission denied:") {
+					t.Fatal("a long collector failure disappeared beside the controls")
+				}
+				am.panned(am.viewport().ScrollBy(0, 5))
+				if amRender(am, width, 24)[am.rect.Y+1] != rows[am.rect.Y+1] {
+					t.Fatal("scrolling the charts moved the collector error")
+				}
+				if amRune(am, 'e') || amRune(am, 'E') {
+					t.Fatal("collector status must not introduce a keyboard shortcut")
+				}
+				am.feed().status = ""
+				am.buildTools()
+				if strings.TrimSpace(amRender(am, width, 24)[am.rect.Y+1]) != "" {
+					t.Fatal("recovery retained an old collector error")
+				}
+			})
+		}
 	}
 }
 
@@ -300,7 +367,7 @@ func TestActivityMonitorSharedRefreshTargetsOnlyTheActiveFeed(t *testing.T) {
 		f.runner, f.started, f.collecting, f.paused = runners[i], true, true, true
 		f.setSampleTime(time.Now())
 	}
-	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabInstance} {
+	for _, tab := range []amTab{amTabHistory, amTabSample, amTabTempDB, amTabWaits, amTabInstance} {
 		am.tab = tab
 		am.SetBounds(3, 2, 100, 30)
 		before := []int{runners[0].triggers, runners[1].triggers, runners[2].triggers}
@@ -366,7 +433,7 @@ func TestActivityMonitorInitialRefreshIndicator(t *testing.T) {
 		if row := amRender(am, 130, 30)[0]; strings.Contains(row, "Refreshing") != tc.want {
 			t.Fatalf("collecting=%v status=%q at=%v: header %q", tc.collecting, tc.status, tc.at, row)
 		}
-		if amRowsContain(am.canvas.Rows(), "Refreshing") {
+		if amRowsContain(am.canvas().Buffer().Rows(), "Refreshing") {
 			t.Fatal("the header's loading animation leaked into chart time axes")
 		}
 	}
@@ -396,7 +463,7 @@ func TestActivityMonitorToolbarShowsOnlyCollectorMessages(t *testing.T) {
 	defer native.Close()
 	fabric := newFabricActivityMonitor(t)
 	for _, am := range []*ActivityMonitor{native, fabric} {
-		tabs := []amTab{amTabHistory, amTabSample, amTabTempDB, amTabInstance}
+		tabs := []amTab{amTabHistory, amTabSample, amTabTempDB, amTabWaits, amTabInstance}
 		if am == fabric {
 			tabs = []amTab{amTabFabricPools, amTabFabricWarehouse}
 		}
@@ -440,7 +507,7 @@ func TestActivityMonitorToolbarStateDoesNotOverlapControls(t *testing.T) {
 				t.Errorf("at width %d the toolbar row %q lost %q", w, row, label)
 			}
 		}
-		if controls := string([]rune(row)[:am.toolsEnd]); strings.Contains(controls, am.act.status) {
+		if controls := string([]rune(row)[:am.tools.TextEnd()]); strings.Contains(controls, am.act.status) {
 			t.Errorf("at width %d the state text was drawn among the controls: %q", w, controls)
 		}
 	}
@@ -477,11 +544,11 @@ func TestActivityMonitorScrollingReportsWhatItDid(t *testing.T) {
 	if !amKey(am, tcell.KeyRight) {
 		t.Error("scrolling right inside a canvas wider than the viewport did nothing")
 	}
-	x := am.vp[amTabHistory].X
+	x := am.canvases[amTabHistory].Viewport().X
 	if !amKey(am, tcell.KeyEnd) {
 		t.Error("End didn't move the viewport to the bottom")
 	}
-	if vp := am.vp[amTabHistory]; vp.X != x || vp.Y != am.viewport().MaxY() {
+	if vp := am.canvases[amTabHistory].Viewport(); vp.X != x || vp.Y != am.viewport().MaxY() {
 		t.Errorf("End went to %d,%d, want the bottom row with the column kept (%d,%d)",
 			vp.X, vp.Y, x, am.viewport().MaxY())
 	}
@@ -505,17 +572,17 @@ func TestActivityMonitorScrollingReportsWhatItDid(t *testing.T) {
 func TestActivityMonitorScrollIsPerTab(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
 	amKey(am, tcell.KeyPgDn)
-	historyY := am.vp[amTabHistory].Y
+	historyY := am.canvases[amTabHistory].Viewport().Y
 	if historyY == 0 {
 		t.Fatal("PgDn on the History tab didn't scroll")
 	}
 
 	am.setTab(amTabSample)
-	if am.vp[amTabSample].Y != 0 {
+	if am.canvases[amTabSample].Viewport().Y != 0 {
 		t.Error("switching tabs carried the History scroll position over")
 	}
 	am.setTab(amTabHistory)
-	if am.vp[amTabHistory].Y != historyY {
+	if am.canvases[amTabHistory].Viewport().Y != historyY {
 		t.Error("returning to History lost its scroll position")
 	}
 }
@@ -553,6 +620,253 @@ func TestActivityMonitorTabClickAndKeyboardSwitching(t *testing.T) {
 	}
 }
 
+func TestActivityMonitorHostsPersistentPageControls(t *testing.T) {
+	for _, engine := range []string{"native", "azure", "fabric"} {
+		t.Run(engine, func(t *testing.T) {
+			sc := &db.ServerConn{Opts: config.Connection{Server: "OFFLINE-MONITOR"}}
+			switch engine {
+			case "azure":
+				sc, _ = newGConnOnAzure(t, 5)
+			case "fabric":
+				sc = fabricConn(t)
+			}
+			am := NewActivityMonitor(newTestApp(), sc)
+			defer am.Close()
+			am.blk.conn, am.sess.conn = sc, sc
+			am.SetBounds(0, 0, 110, 30)
+			am.SetActive(true)
+			group := am.tabBar()
+			if group.ActiveContent() == nil {
+				t.Fatal("Activity Monitor still uses chrome without a hosted content control")
+			}
+			first, initialTab := group.ActiveContent(), am.tab
+			for _, tab := range am.visibleTabs() {
+				am.setTab(tab)
+				if got := am.tabBar(); got != group || got.ActiveContent() == nil ||
+					got.ActiveIndex() != slices.Index(am.visibleTabs(), tab) {
+					t.Fatal("tab switch replaced the group or left selection outside the page container")
+				}
+				if group.ActiveContent().Bounds() != group.Rects().Content {
+					t.Fatal("the active page was not laid out by TabGroup")
+				}
+				if pt := am.procTab(); pt != nil {
+					if any(group.ActiveContent()) != any(pt) || !pt.grid.Focused() {
+						t.Fatal("the actual procedure page or its content focus was not hosted")
+					}
+					pt.grid.SetData([]string{"Session"}, [][]string{{"retained session"}})
+					pt.grid.SetColumnWidth(0, 27)
+				}
+			}
+			am.setTab(initialTab)
+			if group.ActiveContent() != first {
+				t.Fatal("returning replaced the original canvas")
+			}
+			for _, pt := range []*amProcTab{am.blk, am.sess} {
+				if pt.grid != nil && (pt.grid.Focused() || pt.grid.ColumnWidthOverrides()[0] != 27) {
+					t.Fatal("tab switching lost grid widths or kept a hidden grid focused")
+				}
+			}
+		})
+	}
+}
+
+func TestActivityMonitorStripPressKeepsWholePageNavigation(t *testing.T) {
+	am := newTestActivityMonitor(110, 30)
+	defer am.Close()
+	am.SetActive(true)
+	am.blk.conn, am.sess.conn = am.conn, am.conn
+	am.setTab(amTabSessions)
+	group := am.tabBar()
+	for _, tab := range []amTab{amTabSessions, amTabBlock} {
+		bar := group.BarView()
+		index := slices.Index(am.tabs, tab)
+		x, y := bar.Segments()[index][0].X+1, bar.Bounds().Y
+		am.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
+		if am.tab != tab || !group.ContentFocused() || !am.procTab().grid.Focused() {
+			t.Fatal("a strip press introduced an extra focus stop in Activity Monitor")
+		}
+		am.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+	}
+	am.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if am.tab != amTabHistory || !group.ContentFocused() {
+		t.Fatal("Tab after a strip press did not cycle whole pages")
+	}
+}
+
+func TestActivityMonitorRetiresCapturedGridOnSwitchAndRefresh(t *testing.T) {
+	for _, change := range []string{"switch", "refresh", "resize"} {
+		t.Run(change, func(t *testing.T) {
+			am := hostedProcMonitor(t, amTabSessions)
+			defer am.Close()
+			pt := am.sess
+			rows := make([][]string, 40)
+			for i := range rows {
+				rows[i] = []string{fmt.Sprint(i)}
+			}
+			pt.grid.SetData([]string{"Session"}, rows)
+			r := pt.grid.Bounds()
+			am.HandleMouse(tcell.NewEventMouse(r.X+5, r.Y+2, tcell.Button1, 0))
+			switch change {
+			case "switch":
+				am.setTab(amTabBlock)
+				pt = am.blk
+				pt.grid.SetData([]string{"Session"}, rows)
+			case "refresh":
+				pt.grid.SetData([]string{"Session"}, rows)
+			case "resize":
+				am.SetBounds(1, 1, 95, 25)
+			}
+			before := pt.grid.SelectedRow()
+			r = pt.grid.Bounds()
+			am.HandleMouse(tcell.NewEventMouse(r.X+5, r.Y+7, tcell.Button1, 0))
+			am.HandleMouse(tcell.NewEventMouse(r.X+5, r.Y+7, tcell.WheelDown, 0))
+			if pt.grid.SelectedRow() != before {
+				t.Fatal("a cancelled gesture selected rows in replacement content")
+			}
+			am.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+			amClick(am, r.X+5, r.Y+4)
+			if pt.grid.SelectedRow() == before {
+				t.Fatal("the next fresh click was lost after gesture cancellation")
+			}
+		})
+	}
+}
+
+func TestActivityMonitorRetiresCapturedCanvasOnSwitch(t *testing.T) {
+	am := newTestActivityMonitor(100, 25)
+	defer am.Close()
+	old := am.tabBar().ActiveContent()
+	am.HandleMouse(tcell.NewEventMouse(am.viewport().View.Right(), am.viewport().View.Bottom()-2, tcell.Button1, 0))
+	before := am.canvases[amTabHistory].Viewport().Y
+	if before == 0 {
+		t.Fatal("fixture did not start a canvas scrollbar drag")
+	}
+	am.setTab(amTabSample)
+	am.HandleMouse(tcell.NewEventMouse(am.viewport().View.Right(), am.viewport().View.Bottom()-2, tcell.Button1, 0))
+	if am.canvases[amTabHistory].Viewport().Y != before || am.canvases[amTabSample].Viewport().Y != 0 {
+		t.Fatal("the held scrollbar gesture transferred to another canvas")
+	}
+	am.HandleMouse(tcell.NewEventMouse(-1, -1, tcell.ButtonNone, 0))
+	am.setTab(amTabHistory)
+	if am.tabBar().ActiveContent() != old || am.canvases[amTabHistory].Viewport().Y != before {
+		t.Fatal("returning did not preserve the original canvas and its viewport")
+	}
+	amClick(am, am.viewport().View.Right(), am.viewport().View.Y)
+	if am.canvases[amTabHistory].Viewport().Y >= before {
+		t.Fatal("cancellation left the original canvas's scrollbar latched")
+	}
+}
+
+func TestActivityMonitorAppHostsMixedPagesAndOverlays(t *testing.T) {
+	a, screen := newStatusTestApp(t, 150, 36)
+	a.setScreen(&reviewResizeScreen{screen})
+	a.cfg.MaxCellLength = config.DefaultMaxCellLength
+	sc := &db.ServerConn{Opts: config.Connection{Server: "OFFLINE-MONITOR"}}
+	am := NewActivityMonitor(a, sc)
+	t.Cleanup(am.Close)
+	// Keep activation offline; the populated grids below need no procedure read.
+	am.blk.conn, am.sess.conn = sc, sc
+	amWithSamples(am, 20)
+	a.panels.SetActiveIndex(a.panels.AddPanel(am))
+	a.focusPanels()
+	a.modals.Sync()
+	a.layoutAll()
+	group := am.group
+	for index, tab := range am.visibleTabs() {
+		if index > 0 {
+			a.handleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+		}
+		want := "SQL SERVER ACTIVITY"
+		if tab == amTabTempDB {
+			want = "TEMPDB SPACE"
+		}
+		if tab == amTabWaits {
+			want = "WAIT TIME"
+		}
+		if pt := am.procTab(); pt != nil {
+			want = "hosted " + amTabLabels[tab] + " row"
+			pt.grid.SetData([]string{"Session"}, [][]string{{want}})
+		}
+		a.draw()
+		if am.tab != tab || group != am.group || !strings.Contains(screen.Snapshot(), want) ||
+			!strings.Contains(screen.Row(group.Rects().Tabs.Y), amTabLabels[tab]) {
+			t.Fatalf("App did not render hosted %s:\n%s", amTabLabels[tab], screen.Snapshot())
+		}
+		t.Logf("%s offline App capture:\n%s", amTabLabels[tab], screen.Snapshot())
+	}
+	grid := am.blk.grid
+	grid.ShowText("Hosted monitor value", "Activity Monitor App popup")
+	a.draw()
+	if !a.panels.OverlayActive() || !strings.Contains(screen.Snapshot(), "Activity Monitor App popup") {
+		t.Fatal("the hosted grid's overlay did not paint after workspace frames")
+	}
+	a.handleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if am.tab != amTabBlock {
+		t.Fatal("App tab navigation escaped the hosted grid's overlay")
+	}
+	a.handleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0))
+	a.handleKey(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if am.OverlayActive() || am.tab != amTabHistory || grid.Focused() {
+		t.Fatal("dismissing the overlay did not restore page navigation and focus")
+	}
+}
+
+func TestActivityMonitorAppClipboardFollowsHostedPage(t *testing.T) {
+	for _, tc := range procTabs {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newStatusTestApp(t, 150, 36)
+			sc := &db.ServerConn{Opts: config.Connection{Server: "OFFLINE-MONITOR"}}
+			am := NewActivityMonitor(a, sc)
+			t.Cleanup(am.Close)
+			am.blk.conn, am.sess.conn = sc, sc
+			a.panels.SetActiveIndex(a.panels.AddPanel(am))
+			a.focusPanels()
+			a.modals.Sync()
+			a.layoutAll()
+			if a.activeClipboardTarget() != nil {
+				t.Fatal("a canvas page exposed a clipboard target")
+			}
+			am.setTab(tc.tab)
+			grid := am.procTab().grid
+			grid.SetData([]string{"Session"}, [][]string{{"hosted cell"}})
+			if !grid.Focused() || a.activeClipboardTarget() != grid {
+				t.Fatal("the focused hosted grid did not become the App clipboard target")
+			}
+			copied := make(chan string, 1)
+			a.clip().NativeWrite = func(text string) bool {
+				copied <- text
+				return true
+			}
+			copyText := func(want string) {
+				t.Helper()
+				a.handleKey(tcell.NewEventKey(tcell.KeyCtrlC, "", 0))
+				select {
+				case got := <-copied:
+					if got != want {
+						t.Fatalf("Ctrl+C copied %q, want %q", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("Ctrl+C did not reach the clipboard")
+				}
+			}
+			copyText("hosted cell")
+			grid.ShowText("Hosted value", "hosted viewer text")
+			grid.SelectAll()
+			copyText("hosted viewer text")
+			am.setTab(amTabHistory)
+			if !grid.OverlayActive() || am.OverlayActive() || a.activeClipboardTarget() != nil {
+				t.Fatal("an inactive page's retained viewer claimed the clipboard")
+			}
+			am.setTab(tc.tab)
+			grid.DismissOverlay()
+			am.SetActive(false)
+			if a.activeClipboardTarget() != nil {
+				t.Fatal("an unfocused monitor exposed a clipboard target")
+			}
+		})
+	}
+}
+
 // tcell resends Button1 on motion while held: a twitching click must not re-run
 // its control, and a toolbar gesture must not switch tabs.
 func TestActivityMonitorHeldClickFiresOnce(t *testing.T) {
@@ -573,7 +887,7 @@ func TestActivityMonitorHeldClickFiresOnce(t *testing.T) {
 	}
 
 	am.HandleMouse(tcell.NewEventMouse(4, am.tabRect.Y, tcell.ButtonNone, tcell.ModNone))
-	if _, held := am.dragZone.Owner(); held {
+	if am.group.MouseCaptured() {
 		t.Error("the release didn't end the gesture")
 	}
 }
@@ -622,16 +936,18 @@ func TestActivityMonitorChromeDragDoesNotActivateControls(t *testing.T) {
 
 func TestActivityMonitorWheelScrolls(t *testing.T) {
 	am := newTestActivityMonitor(100, 30)
-	mx, my := am.viewRect.X+2, am.viewRect.Y+2
+	mx, my := am.viewport().View.X+2, am.viewport().View.Y+2
 
 	if !am.HandleMouse(tcell.NewEventMouse(mx, my, tcell.WheelDown, tcell.ModNone)) {
 		t.Fatal("the wheel didn't scroll the dashboard")
 	}
-	if am.vp[amTabHistory].Y == 0 {
+	if am.canvases[amTabHistory].Viewport().Y == 0 {
 		t.Error("the wheel claimed the event without scrolling")
 	}
-	if am.HandleMouse(tcell.NewEventMouse(mx, am.tabRect.Y, tcell.WheelDown, tcell.ModNone)) {
-		t.Error("a wheel event over the tab row was treated as dashboard scrolling")
+	before := am.canvases[amTabHistory].Viewport().Y
+	if !am.HandleMouse(tcell.NewEventMouse(mx, am.tabRect.Y, tcell.WheelDown, tcell.ModNone)) ||
+		am.canvases[amTabHistory].Viewport().Y != before {
+		t.Error("the tab container must consume a strip wheel without scrolling its canvas")
 	}
 }
 
@@ -674,7 +990,7 @@ func TestActivityMonitorTinyBounds(t *testing.T) {
 }
 
 // amClick sends a press and release at one spot; a press without release leaves
-// dragZone armed.
+// the tab container's gesture armed.
 func amClick(am *ActivityMonitor, x, y int) bool {
 	claimed := am.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone))
 	am.HandleMouse(tcell.NewEventMouse(x, y, tcell.ButtonNone, tcell.ModNone))
@@ -702,9 +1018,9 @@ func TestActivityMonitorChartClickPinsATooltip(t *testing.T) {
 	amWithSamples(am, 30)
 	amRender(am, 150, 40) // the hit map comes from a draw
 
-	hit := am.hits[0]
-	x := am.viewRect.X + hit.Plot.Right() - 1 - am.vp[am.tab].X
-	y := am.viewRect.Y + hit.Plot.Y - am.vp[am.tab].Y
+	hit := am.canvas().PlotHits()[0]
+	x := am.viewport().View.X + hit.Plot.Right() - 1 - am.canvases[am.tab].Viewport().X
+	y := am.viewport().View.Y + hit.Plot.Y - am.canvases[am.tab].Viewport().Y
 	if !amClick(am, x, y) {
 		t.Fatal("a click on the plot area wasn't claimed")
 	}
@@ -734,8 +1050,8 @@ func TestActivityMonitorScrollDismissesTheTooltip(t *testing.T) {
 	amWithSamples(am, 30)
 	amRender(am, 150, 40)
 
-	hit := am.hits[0]
-	amClick(am, am.viewRect.X+hit.Plot.Right()-1-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
+	hit := am.canvas().PlotHits()[0]
+	amClick(am, am.viewport().View.X+hit.Plot.Right()-1-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
@@ -754,22 +1070,63 @@ func TestActivityMonitorScrollbarDragDismissesTheTooltip(t *testing.T) {
 	amWithSamples(am, 30)
 	amRender(am, 150, 40)
 
-	hit := am.hits[0]
-	amClick(am, am.viewRect.X+hit.Plot.Right()-1-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
+	hit := am.canvas().PlotHits()[0]
+	amClick(am, am.viewport().View.X+hit.Plot.Right()-1-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
 
 	// Press at the bottom of the vertical bar so the offset changes noticeably.
-	bar := am.viewRect.Right()
-	am.HandleMouse(tcell.NewEventMouse(bar, am.viewRect.Bottom()-1, tcell.Button1, tcell.ModNone))
-	am.HandleMouse(tcell.NewEventMouse(bar, am.viewRect.Bottom()-1, tcell.ButtonNone, tcell.ModNone))
+	bar := am.viewport().View.Right()
+	am.HandleMouse(tcell.NewEventMouse(bar, am.viewport().View.Bottom()-1, tcell.Button1, tcell.ModNone))
+	am.HandleMouse(tcell.NewEventMouse(bar, am.viewport().View.Bottom()-1, tcell.ButtonNone, tcell.ModNone))
 
-	if am.vp[am.tab].Y == 0 {
+	if am.canvases[am.tab].Viewport().Y == 0 {
 		t.Fatal("the scrollbar drag didn't scroll")
 	}
 	if am.tooltip != nil {
 		t.Error("the tooltip survived a scrollbar drag; it now points at another column")
+	}
+}
+
+// A click in a monitor narrower or shorter than the readout still shows it,
+// fitted: Pin.Draw alone drew nothing, and the next click only dismissed the
+// box nobody saw. One that fits is placed as Pin.Draw places it.
+func TestActivityMonitorReadoutFitsASmallPanel(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		w, h int
+	}{{"roomy", 150, 40}, {"narrow", 24, 40}, {"short", 60, 10}} {
+		t.Run(c.name, func(t *testing.T) {
+			am := newTestActivityMonitor(c.w, c.h)
+			amWithSamples(am, 30)
+			amRender(am, c.w, c.h)
+			hit, vp := am.canvas().PlotHits()[0], am.viewport()
+			vp.X = max(0, hit.Plot.Right()-vp.View.W)
+			vp.Y = max(0, hit.TimeRow.Y-vp.View.H+1)
+			x, y := vp.ToScreen(hit.Plot.Right()-1, hit.Plot.Bottom()-1)
+			if am.tooltip = am.pinTooltip(x, y); am.tooltip == nil {
+				t.Fatal("setup: the click pinned nothing")
+			}
+			w, h := charts.ReadoutSize(am.tooltip.Time, am.tooltip.Rows)
+			fits := w <= vp.View.W && h <= vp.View.H
+			if fits != (c.name == "roomy") {
+				t.Fatalf("setup: a %dx%d box in a %dx%d view", w, h, vp.View.W, vp.View.H)
+			}
+			canvas := am.canvas().Render()
+			got, plain := core.NewBuffer(c.w, c.h), core.NewBuffer(c.w, c.h)
+			am.drawTooltip(got, canvas)
+			am.tooltip.Draw(plain, canvas, vp)
+			if fits {
+				if !slices.Equal(got.Rows(), plain.Rows()) {
+					t.Error("a readout that fits was not placed as Pin.Draw places it")
+				}
+				return
+			}
+			if value := am.tooltip.Rows[0].Value; !strings.Contains(strings.Join(got.Rows(), "\n"), value+" │") {
+				t.Errorf("the fitted readout does not show %q:\n%s", value, strings.Join(got.Rows(), "\n"))
+			}
+		})
 	}
 }
 
@@ -784,9 +1141,9 @@ func TestActivityMonitorTooltipTracksItsSampleAcrossASample(t *testing.T) {
 
 	// The rightmost column is newest; the next sample takes it and the box must
 	// move.
-	hit := am.hits[0]
-	x := am.viewRect.X + hit.Plot.Right() - 1 - am.vp[am.tab].X
-	amClick(am, x, am.viewRect.Y+hit.Plot.Y)
+	hit := am.canvas().PlotHits()[0]
+	x := am.viewport().View.X + hit.Plot.Right() - 1 - am.canvases[am.tab].Viewport().X
+	amClick(am, x, am.viewport().View.Y+hit.Plot.Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
@@ -827,7 +1184,7 @@ func TestActivityMonitorTooltipClosesWhenItsSampleLeavesThePlot(t *testing.T) {
 	// Pinned on the oldest drawn bucket, which only leaves once the plot is
 	// full.
 	base := time.Date(2026, 8, 6, 16, 0, 0, 0, time.UTC)
-	n := am.hits[0].Plot.W
+	n := am.canvas().PlotHits()[0].Plot.W
 	for i := range n {
 		am.store.Append(activity.Sample{
 			At:         base.Add(time.Duration(i) * 2 * time.Second),
@@ -837,8 +1194,8 @@ func TestActivityMonitorTooltipClosesWhenItsSampleLeavesThePlot(t *testing.T) {
 	am.rebuild()
 	amRender(am, 150, 40)
 
-	hit := am.hits[0]
-	amClick(am, am.viewRect.X+hit.Plot.X-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
+	hit := am.canvas().PlotHits()[0]
+	amClick(am, am.viewport().View.X+hit.Plot.X-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
@@ -863,8 +1220,8 @@ func TestActivityMonitorATempDBTickLeavesAHistoryTooltipAlone(t *testing.T) {
 	amWithSamples(am, 30)
 	amRender(am, 150, 40)
 
-	hit := am.hits[0]
-	amClick(am, am.viewRect.X+hit.Plot.Right()-1-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
+	hit := am.canvas().PlotHits()[0]
+	amClick(am, am.viewport().View.X+hit.Plot.Right()-1-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
@@ -890,11 +1247,11 @@ func TestActivityMonitorAnActivityTickLeavesATempDBTooltipAlone(t *testing.T) {
 	am.setTab(amTabTempDB)
 	amRender(am, 150, 40)
 
-	if len(am.hits) == 0 {
+	if len(am.canvas().PlotHits()) == 0 {
 		t.Fatal("the TempDB tab recorded no chart hits to click")
 	}
-	hit := am.hits[0]
-	amClick(am, am.viewRect.X+hit.Plot.Right()-1-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y-am.vp[am.tab].Y)
+	hit := am.canvas().PlotHits()[0]
+	amClick(am, am.viewport().View.X+hit.Plot.Right()-1-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y-am.canvases[am.tab].Viewport().Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
@@ -921,9 +1278,9 @@ func TestActivityMonitorTooltipNamesTheClickedSample(t *testing.T) {
 	amWithSamples(am, 30)
 	amRender(am, 150, 40)
 
-	hit := am.hits[0]
-	newest := am.pinTooltip(am.viewRect.X+hit.Plot.Right()-1-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
-	older := am.pinTooltip(am.viewRect.X+hit.Plot.Right()-6-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
+	hit := am.canvas().PlotHits()[0]
+	newest := am.pinTooltip(am.viewport().View.X+hit.Plot.Right()-1-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
+	older := am.pinTooltip(am.viewport().View.X+hit.Plot.Right()-6-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
 	if newest == nil || older == nil {
 		t.Fatal("a column inside the plot produced no tooltip")
 	}
@@ -939,12 +1296,12 @@ func TestActivityMonitorTooltipCallsOutItsTimeOnTheAxis(t *testing.T) {
 	amWithSamples(am, 200) // enough to fill the plot out to its left edge
 	amRender(am, 150, 40)
 
-	hit := am.hits[0]
+	hit := am.canvas().PlotHits()[0]
 	if hit.TimeRow.H == 0 {
 		t.Fatal("the chart recorded no time-axis row to call out on")
 	}
 	// Near the plot's left, where the box sits clear of the callout.
-	amClick(am, am.viewRect.X+hit.Plot.X+5-am.vp[am.tab].X, am.viewRect.Y+hit.Plot.Y)
+	amClick(am, am.viewport().View.X+hit.Plot.X+5-am.canvases[am.tab].Viewport().X, am.viewport().View.Y+hit.Plot.Y)
 	if am.tooltip == nil {
 		t.Fatal("no tooltip to test with")
 	}
@@ -977,13 +1334,13 @@ func TestActivityMonitorMemoryCompositionClickPinsATooltip(t *testing.T) {
 	am.setTab(amTabSample)
 	amRender(am, 150, 40)
 
-	if len(am.hits) != 1 {
-		t.Fatalf("the Sample tab reported %d chart hits, want the composition bar", len(am.hits))
+	if len(am.canvas().PlotHits()) != 1 {
+		t.Fatalf("the Sample tab reported %d chart hits, want the composition bar", len(am.canvas().PlotHits()))
 	}
-	hit := am.hits[0]
-	y := am.viewRect.Y + hit.Plot.Y - am.vp[amTabSample].Y
+	hit := am.canvas().PlotHits()[0]
+	y := am.viewport().View.Y + hit.Plot.Y - am.canvases[amTabSample].Viewport().Y
 	for _, dx := range []int{0, hit.Plot.W / 2, hit.Plot.W - 1} {
-		tip := am.pinTooltip(am.viewRect.X+hit.Plot.X+dx-am.vp[amTabSample].X, y)
+		tip := am.pinTooltip(am.viewport().View.X+hit.Plot.X+dx-am.canvases[amTabSample].Viewport().X, y)
 		if tip == nil {
 			t.Fatalf("column %d of the composition bar produced no tooltip", dx)
 		}
@@ -1056,6 +1413,62 @@ func TestTempDBFileBarsMarkTheLog(t *testing.T) {
 	}
 }
 
+func TestActivityMonitorTempDBManyFilesKeepTheLastSessionReachable(t *testing.T) {
+	am := newTestActivityMonitor(160, 45)
+	am.app.panels.AddPanel(am)
+	am.SetBounds(0, 0, 160, 45)
+	amWithTempDBSamples(am, 1)
+	sample, _ := am.tdStore.Latest()
+	sample.At = sample.At.Add(30 * time.Second)
+	sample.Files = make([]activity.TempDBFile, maxFileBars+1)
+	for i := range sample.Files {
+		sample.Files[i] = activity.TempDBFile{Name: fmt.Sprintf("file-%02d", i), Type: "ROWS", SizeMB: 64}
+	}
+	sample.Sessions = make([]activity.TempDBSession, maxSessionRows)
+	for i := range sample.Sessions {
+		sample.Sessions[i] = activity.TempDBSession{SessionID: 70 + i, Program: fmt.Sprintf("p21-row-%02d", i), UserMB: 1, TotalMB: 1}
+	}
+	am.applyTempDBSample(sample)
+	am.setTab(amTabTempDB)
+	amRender(am, 160, 45)
+	if !amRowsContain(am.canvas().Buffer().Rows(), "Showing 12 of 13 files.") {
+		t.Fatal("the bounded file projection silently omitted files")
+	}
+	amKey(am, tcell.KeyEnd)
+	if !amRowsContain(amRender(am, 160, 45), "p21-row-09") {
+		t.Fatal("expanded file content pushed the last session outside the scrollable canvas")
+	}
+	sample.At = sample.At.Add(30 * time.Second)
+	sample.Files = sample.Files[:2]
+	sample.Sessions = nil
+	am.applyTempDBSample(sample)
+	rows := amRender(am, 160, 45)
+	if amRowsContain(rows, "p21-row-") || !amRowsContain(rows, "No session is holding tempdb space.") {
+		t.Fatal("shrinking file content retained stale rows or lost the empty-session readout")
+	}
+}
+
+func TestTempDBFileAdviceReportsTheCapWithoutLosingConfigurationWarnings(t *testing.T) {
+	sample := activity.TempDBSample{Cores: 8}
+	for i := range maxFileBars + 1 {
+		sample.Files = append(sample.Files, activity.TempDBFile{Name: fmt.Sprint(i), Type: "LOG", SizeMB: 64})
+	}
+	if got := tempdbFileAdvice(sample); got != "Showing 12 of 13 files." {
+		t.Fatalf("omitted files without data-file advice = %q", got)
+	}
+	sample.Files[0].Type = "ROWS"
+	if got := tempdbFileAdvice(sample); !strings.Contains(got, "Showing 12 of 13") ||
+		!strings.Contains(got, "1 data files for 8 cores") {
+		t.Fatalf("cap hid the existing file-count warning: %q", got)
+	}
+	sample.Cores = 1
+	sample.Files[1].Type, sample.Files[1].SizeMB = "ROWS", 128
+	if got := tempdbFileAdvice(sample); !strings.Contains(got, "Showing 12 of 13") ||
+		!strings.Contains(got, "not all the same size") {
+		t.Fatalf("cap hid the existing size warning: %q", got)
+	}
+}
+
 // The TempDB tab's rate and Pause move only its own collector.
 func TestActivityMonitorTempDBHasItsOwnRateAndPause(t *testing.T) {
 	am := newTestActivityMonitor(160, 45)
@@ -1089,18 +1502,18 @@ func TestActivityMonitorTempDBScrollsAndPinsATooltip(t *testing.T) {
 	am.setTab(amTabTempDB)
 	amRender(am, 160, 45)
 
-	if !amKey(am, tcell.KeyDown) || am.vp[amTabTempDB].Y == 0 {
+	if !amKey(am, tcell.KeyDown) || am.canvases[amTabTempDB].Viewport().Y == 0 {
 		t.Fatal("the TempDB tab did not scroll")
 	}
 	am.panned(am.viewport().ScrollTo(0, 0))
 	amRender(am, 160, 45)
 
-	if len(am.hits) == 0 {
+	if len(am.canvas().PlotHits()) == 0 {
 		t.Fatal("the TempDB tab reported no chart hits")
 	}
-	hit := am.hits[0]
-	mx := hit.Plot.Right() - 1 + am.viewRect.X
-	my := hit.Plot.Y + 1 + am.viewRect.Y
+	hit := am.canvas().PlotHits()[0]
+	mx := hit.Plot.Right() - 1 + am.viewport().View.X
+	my := hit.Plot.Y + 1 + am.viewport().View.Y
 	amClick(am, mx, my)
 	if am.tooltip == nil {
 		t.Fatal("clicking a TempDB chart pinned no tooltip")
@@ -1136,7 +1549,7 @@ func TestActivityMonitorCollectorStoppedClearsCollecting(t *testing.T) {
 	if am.act.status != collectionStoppedStatus {
 		t.Errorf("status = %q, want %q for a Run that returned without reporting why", am.act.status, collectionStoppedStatus)
 	}
-	if got := am.collectionText(); got != collectionStoppedStatus {
+	if got := am.tools.FittedText(am.toolRect, am.collectionStatus(), am.tab.fabricTab()); got != collectionStoppedStatus {
 		t.Errorf("collector message = %q, want %q", got, collectionStoppedStatus)
 	}
 }
@@ -1207,7 +1620,7 @@ func amToolLabelled(am *ActivityMonitor, label string) *controls.ToolCell {
 // the nil embedded Source, which is the point: none must be attempted.
 type deadSource struct{ activity.Source }
 
-func (deadSource) HasViewServerState(context.Context) (bool, error) {
+func (deadSource) CanReadServerActivity(context.Context) (bool, error) {
 	return false, errors.New("tui_test: no connection")
 }
 
@@ -1299,6 +1712,46 @@ func TestTheActivityMonitorOverflowMenuRunsTheHiddenControl(t *testing.T) {
 
 	if !am.feed().paused {
 		t.Error("choosing Pause from the More menu did not pause the feed")
+	}
+}
+
+func TestActivityChoicesRefreshSilentlyAndRetireOnFeedRoundTrip(t *testing.T) {
+	am := newTestActivityMonitor(240, 30)
+	defer am.Close()
+	am.SetActive(true)
+	amRender(am, 240, 30)
+	before := am.tools.Cells[0].Action
+	am.act.rateIdx = 2
+	amRender(am, 240, 30)
+	if !am.tools.Cells[2].Selected || am.tools.Cells[0].Selected || am.act.rateIdx != 2 {
+		t.Fatal("accepted rate did not refresh silently")
+	}
+	before()
+	if am.act.rateIdx != 0 {
+		t.Fatal("an ordinary draw retired a same-source action")
+	}
+	am.setRate(2)
+	old := am.tools.Cells[0].Action
+	am.setTab(amTabTempDB)
+	am.setTab(amTabHistory)
+	old()
+	if am.act.rateIdx != 2 {
+		t.Fatal("an action survived leaving and returning to its feed")
+	}
+	amRender(am, 240, 30)
+	am.SetActive(false)
+	am.SetActive(true)
+	old = am.tools.Cells[0].Action
+	old()
+	if am.act.rateIdx != 2 {
+		t.Fatal("an action survived losing ownership")
+	}
+	amRender(am, 240, 30)
+	cell := am.tools.Cells[0].Rect
+	am.HandleMouse(tcell.NewEventMouse(cell.X+1, cell.Y, tcell.Button1, 0))
+	am.HandleMouse(tcell.NewEventMouse(cell.X+1, cell.Y, tcell.ButtonNone, 0))
+	if am.act.rateIdx != 0 {
+		t.Fatal("fresh rate click failed after source and owner replacement")
 	}
 }
 

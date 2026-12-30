@@ -85,6 +85,10 @@ func TestScanBindings(t *testing.T) {
 		name, sql string
 		want      []string
 	}{{
+		name: "function result table",
+		sql:  "CREATE FUNCTION f(@a int) RETURNS @r TABLE (Id int NOT NULL) AS BEGIN RETURN END",
+		want: []string{"@r: Id int not null"},
+	}, {
 		name: "create temp table",
 		sql:  "CREATE TABLE #t (Id int NOT NULL, Name nvarchar(50), Note varchar(MAX))",
 		want: []string{"#t: Id int not null, Name nvarchar(50), Note varchar(MAX)"},
@@ -174,7 +178,7 @@ func carriedSpecs(script string) []string {
 	return specsOf(carried)
 }
 
-// A temp table outlives GO; a table variable does not (N1a).
+// A temp table outlives GO; a table variable does not.
 func TestCarryTempBindings(t *testing.T) {
 	cases := []struct {
 		name, sql string
@@ -265,5 +269,28 @@ func TestCarryTempBindingsLeavesItsInputAlone(t *testing.T) {
 	}
 	if got := fmt.Sprint(specsOf(out)); got != "[#b:  #c: x int]" {
 		t.Errorf("out = %v", got)
+	}
+}
+
+// Only a SELECT's INTO declares a temp table: after a CTE list the statement
+// starts at the WITH whatever its verb, and an INSERT's or an OUTPUT's target
+// must not replace the real declaration.
+func TestScanBindingsCTEStatementInto(t *testing.T) {
+	const cte = "WITH c AS (SELECT 1 x) "
+	cases := []struct {
+		sql  string
+		want int
+	}{
+		{cte + "SELECT x INTO #t FROM c", 1},
+		{cte + "INSERT INTO #t SELECT x FROM c", 0},
+		{cte + "INSERT TOP (1) INTO #t SELECT x FROM c", 0},
+		{cte + "UPDATE c SET x = 2 OUTPUT inserted.x INTO #t", 0},
+		{cte + "DELETE c OUTPUT deleted.x INTO #t", 0},
+		{cte + "MERGE INTO #t USING c ON 1 = 1 WHEN MATCHED THEN DELETE", 0},
+	}
+	for _, c := range cases {
+		if got := bindingSpecs(t, c.sql); len(got) != c.want {
+			t.Errorf("%q: bindings = %v, want %d", c.sql, got, c.want)
+		}
 	}
 }

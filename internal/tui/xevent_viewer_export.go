@@ -2,16 +2,18 @@ package tui
 
 import (
 	"bytes"
-	"encoding/csv"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
 
+	"github.com/radix29/gokit/export"
+	"github.com/radix29/gokit/fileutil"
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gosmo/tsql"
-	"github.com/radix29/gossms/internal/fileutil"
+	"github.com/radix29/gossms/internal/sqltext"
 	"github.com/radix29/gossms/internal/xevent"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
@@ -61,6 +63,9 @@ func (v *XEventViewer) exportBaseName() string {
 	if v.files != "" {
 		name = "merged"
 	}
+	if v.deadlocks {
+		name = "deadlocks"
+	}
 	return core.SafeFileName(strings.NewReplacer(" ", "_", "*", "", "?", "").Replace(name))
 }
 
@@ -71,7 +76,7 @@ func (v *XEventViewer) exportToFile(f xeExportFormat) {
 		return
 	}
 	ext := map[xeExportFormat]string{xeExportCSV: ".csv", xeExportTSV: ".txt", xeExportInserts: ".sql"}[f]
-	v.app.fileDialog().ShowSave("Export Events", v.exportBaseName()+"-events"+ext, func(path string) {
+	v.app.chooseSaveFile("Export Events", v.exportBaseName()+"-events"+ext, func(path string) {
 		// Rendered here, on the UI goroutine: shown grows under a live feed.
 		data, err := v.exportBytes(f)
 		if err != nil {
@@ -90,7 +95,7 @@ func (v *XEventViewer) exportToFile(f xeExportFormat) {
 			})
 		})
 		v.app.setStatus(fmt.Sprintf("Exporting %d events to %s...", n, path))
-	})
+	}, nil)
 }
 
 // exportToQueryWindow opens the INSERT script in a new query window on the
@@ -138,28 +143,38 @@ func (v *XEventViewer) exportText() string {
 	return b.String()
 }
 
-// exportCSV renders the shown events as RFC 4180 CSV: values whole, line
-// breaks kept inside their quotes.
+// exportCSV renders the shown events as CSV the way the results grid's
+// Export does (export.RecordWriter): values whole, line breaks kept inside
+// their quotes, a field the event lacks empty and an empty value "", and
+// spreadsheet formulas neutralized unless Options turns that off — the
+// columns the INSERT script types as numbers exempt, so -5 stays a number.
 func (v *XEventViewer) exportCSV() ([]byte, error) {
 	var buf bytes.Buffer
-	w := csv.NewWriter(&buf)
-	if err := w.Write(v.headers()); err != nil {
+	w := export.NewRecordWriter(&buf, export.CSV)
+	w.NeutralizeFormulas = !v.app.cfg.ExportKeepFormulas
+	if err := w.BeginSet(v.headers()); err != nil {
 		return nil, err
 	}
+	types := slicex.Map(v.columns, func(c xevent.Column) string { return v.xeSQLType(c) })
+	w.SetColumnKinds(sqltext.ExportKinds(types))
 	row := make([]string, len(v.columns))
+	isNull := make([]bool, len(v.columns))
 	for _, e := range v.shown {
 		for i, c := range v.columns {
-			row[i] = ""
-			if val, ok := e.Value(c); ok {
+			val, ok := e.Value(c)
+			row[i], isNull[i] = "", !ok
+			if ok {
 				row[i] = val.Display()
 			}
 		}
-		if err := w.Write(row); err != nil {
+		if err := w.WriteRecord(row, isNull); err != nil {
 			return nil, err
 		}
 	}
-	w.Flush()
-	return buf.Bytes(), w.Error()
+	if err := w.Flush(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // xeSQLType is the column type the INSERT script declares for column c of
@@ -257,10 +272,7 @@ func isSQLNumber(s string) bool {
 func (v *XEventViewer) insertScript() string {
 	table := "[dbo]." + gosmo.QuoteName("xevents_"+v.exportBaseName())
 	headers := v.headers()
-	types := make([]string, len(v.columns))
-	for i, c := range v.columns {
-		types[i] = v.xeSQLType(c)
-	}
+	types := slicex.Map(v.columns, func(c xevent.Column) string { return v.xeSQLType(c) })
 	var b strings.Builder
 	source := "event session " + v.session
 	if v.files != "" {

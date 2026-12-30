@@ -32,6 +32,11 @@ var labelArg = map[string]int{
 	// Application-level wrappers that pass a label straight through.
 	"dbOptSelectRow": 2,
 	"dbOptBoolRow":   2,
+	// The config-page closures (newConfigEditor, newScopedConfigIntEditor,
+	// newScopedConfigBoolEditor): the label is their second argument. Server
+	// Properties' cfgBool is absent on purpose — it draws a Check row.
+	"cfgInt":     1,
+	"scopedBool": 1,
 }
 
 // TestNoPropertySheetLabelIsTruncated is a ratchet, not a style check.
@@ -117,7 +122,7 @@ func calleeName(fun ast.Expr) string {
 // TestNoPropertySheetPageTitleIsTruncated is LabelWidth's ratchet for the page
 // list. A title wider than propsheet.PageTitleWidth is clipped the same way,
 // with no ellipsis: "External Resource Pools" rendered as "External Resource
-// Pool" (B9, 2026-10-01).
+// Pool".
 //
 // Titles reach the sheet two ways, both checked: a propPage's title field, and
 // a create dialog's pages slice of string literals.

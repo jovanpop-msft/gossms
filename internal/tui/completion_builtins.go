@@ -60,6 +60,13 @@ var builtinDefinitions = func() []completionBuiltin {
 		{name: "QUANTILE", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
 		{name: "APPROX_MEDIAN", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
 		{name: "APPROX_QUANTILE", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "CORR", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "COVAR", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "COVARP", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "KURTOSIS", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "SKEWNESS", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "MIN_BY", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
+		{name: "MAX_BY", kind: builtinFabricAggregate | builtinWindow | builtinPartitionOnly | builtinWarehouseOnly},
 		{name: "PERCENTILE_CONT", kind: builtinFabricAggregate | builtinWindow | builtinOrdered | builtinPartitionOnly},
 		{name: "PERCENTILE_DISC", kind: builtinFabricAggregate | builtinWindow | builtinOrdered | builtinPartitionOnly},
 		{name: "VAR", kind: builtinAggregate | builtinWindow},
@@ -216,6 +223,9 @@ var builtinDefinitions = func() []completionBuiltin {
 		{name: "WINDOW", since: gosmo.SQLServer2022},
 		{name: "JSON", kind: builtinDataType | builtinSQLOnly, since: gosmo.SQLServer2025},
 		{name: "VECTOR", kind: builtinDataType | builtinNoWarehouse, since: gosmo.SQLServer2025},
+		// Masks gated like types: a datetime() mask is SQL Server 2022's.
+		{name: `'datetime("Y")'`, kind: builtinDataType | builtinNoWarehouse, since: gosmo.SQLServer2022},
+		{name: `'datetime("h")'`, kind: builtinDataType | builtinNoWarehouse, since: gosmo.SQLServer2022},
 	}
 	for _, name := range strings.Fields(
 		"ACOS ASIN ATAN ATN2 COS COT DEGREES EXP LOG LOG10 RADIANS RAND SIGN SIN SQUARE TAN " +

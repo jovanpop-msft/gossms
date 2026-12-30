@@ -9,6 +9,8 @@ import (
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/widgets"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // new_index_pages.go builds New Index's pages. Which exist is nidxPagesFor's
@@ -155,11 +157,7 @@ func nidxEligibleColumns(cols []*gosmo.Column, typ gosmo.IndexType) []string {
 // nidxColumnNames is every column of the table, for pickers that don't care
 // about type (the partitioning column).
 func nidxColumnNames(cols []*gosmo.Column) []string {
-	out := make([]string, len(cols))
-	for i, c := range cols {
-		out[i] = c.Name
-	}
-	return out
+	return slicex.Map(cols, func(c *gosmo.Column) string { return c.Name })
 }
 
 // nidxInt reads an Int row, an unparsable value as unset: the row already
@@ -289,22 +287,16 @@ func (d *NewIndexDialog) keyColumnRows(pf *nidxPrefetch, ordered bool) []propshe
 		}
 	}
 	reload := propsheet.BindGridDetail(grid, headers, rowsFor, commit, sync)
+	onDetailEdit([]propsheet.Row{sortRow}, func() {
+		commit()
+		redrawGrid(grid, headers, rowsFor())
+	})
 	d.rows.commitKeyColumn = commit
 
-	// move slides the selected column one place and keeps the selection on it: the
-	// column being moved, not the starting position, is what the user still works
-	// with.
-	move := func(delta int) {
-		commit()
-		to := current + delta
-		if current < 0 || current >= len(d.keyColumns) || to < 0 || to >= len(d.keyColumns) {
-			return
-		}
-		d.keyColumns[current], d.keyColumns[to] = d.keyColumns[to], d.keyColumns[current]
-		reload()
-		grid.SetSelectedCell(to, 0)
-		sync()
-	}
+	move := propsheet.BindGridMove(grid, headers, rowsFor, commit, sync, func(from, to int) bool {
+		d.keyColumns[from], d.keyColumns[to] = d.keyColumns[to], d.keyColumns[from]
+		return true
+	})
 
 	addBtn := widgets.NewButton("Add", func() {
 		commit()
@@ -478,6 +470,7 @@ func (d *NewIndexDialog) spatialForm() *propsheet.Form {
 	rows = append(rows, propsheet.Section("Bounding box (geometry only)"))
 	for i, label := range nidxBoundingBoxLabels {
 		d.rows.boundingBox[i] = propsheet.Text(label, nidxBoundingBoxDefaults[i], 20)
+		d.rows.boundingBox[i].SetInputKind(widgets.InputDecimal) // right-aligned as Int rows are
 		rows = append(rows, d.rows.boundingBox[i])
 	}
 

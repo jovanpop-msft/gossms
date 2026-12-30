@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dbconn "github.com/radix29/gossms/internal/db"
@@ -41,6 +44,190 @@ func readContexts(inst *gFake, want string) []context.Context {
 		}
 	}
 	return out
+}
+
+func TestImmediateDatabaseFolderDetailsSupersedeDatabaseDetails(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("database completion queued=%v", queued), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				databaseGate, folderGate := make(chan struct{}), make(chan struct{})
+				releaseDatabase := sync.OnceFunc(func() { close(databaseGate) })
+				releaseFolder := sync.OnceFunc(func() { close(folderGate) })
+				defer releaseDatabase()
+				defer releaseFolder()
+				const usageQuery = "a.unused_mb"
+				list := tablesListResp(tableRow(1, "dbo", "Orders"))
+				list.block = folderGate
+				responses := append(capabilityResponses(true, nil, nil, nil, nil),
+					treeFamilyDatabaseRow(),
+					fakeResponse{match: usageQuery, cols: 7, rows: [][]driver.Value{{
+						100.0, 20.0, 30.0, 5.0, 40.0, 20.0, 10.0,
+					}}, block: databaseGate},
+					tablesPresenceResp(false, false, false, false), list,
+					fakeResponse{match: "SUM(p.rows)", cols: 2, rows: [][]driver.Value{{int64(1), int64(123)}}},
+					fakeResponse{match: "AS reserved_kb", cols: 7, rows: [][]driver.Value{{
+						int64(1), int64(6144), int64(1024), int64(2048), int64(0), int64(3072), "PRIMARY",
+					}}})
+				sc, inst := newGConn(t, responses...)
+				sc.DatabaseCapabilities(t.Context(), "appdb")
+				a := newTestApp()
+				addTestConnOf(a, sc)
+				root := a.explorer.Selected()
+				root.Expanded = true
+				node := &explorerNode{label: "appdb", data: nodeData{Type: NodeDatabase, DBName: "appdb", conn: sc}}
+				a.explorer.SetChildren(root, []*explorerNode{node})
+				a.detailBrowser = a.newDetailBrowser()
+				browser := a.detailBrowser
+				a.explorer.view.SelectID(node.ID())
+				synctest.Wait()
+				oldContext, ok := inst.ReadContext(usageQuery)
+				if !ok || browser.run.Idle() {
+					t.Fatal("database Details did not reach its blocked disk usage read")
+				}
+				a.explorer.ExpandNode(node)
+				synctest.Wait()
+				a.drainPending()
+				if !node.Loaded || len(node.Children) == 0 || !node.load.Idle() {
+					t.Fatal("static folders did not finish independently of database Details")
+				}
+				tables := node.Children[0]
+				if queued {
+					releaseDatabase()
+					synctest.Wait()
+					if a.wake.Pending() == 0 {
+						t.Fatal("old database completion was not queued before selection changed")
+					}
+				}
+
+				a.explorer.view.SelectID(tables.ID())
+				synctest.Wait()
+				if oldContext.Err() == nil || browser.run.pending[node] != 0 {
+					t.Fatal("selecting the immediate folder did not cancel and evict database Details")
+				}
+				if len(inst.Reads(list.match)) != 1 {
+					t.Fatal("new folder Details did not start while the database result was pending")
+				}
+				releaseDatabase()
+				synctest.Wait()
+				if a.wake.Pending() == 0 {
+					t.Fatal("obsolete database completion was not actually queued")
+				}
+				a.drainPending()
+				if browser.currentNode != tables || browser.run.Idle() || browser.cache[node] != nil ||
+					len(browser.base.rows) != 0 || len(browser.charts) != 0 || browser.grid.Status() != "Loading..." {
+					t.Fatal("obsolete database completion overwrote or ended the newer folder Details")
+				}
+
+				releaseFolder()
+				synctest.Wait()
+				a.drainPending()
+				result := browser.cache[tables]
+				if !browser.run.Idle() || browser.currentNode != tables || result == nil || result.err != nil ||
+					len(browser.charts) != 0 || browser.cache[node] != nil {
+					t.Fatal("new folder Details did not finish independently of the obsolete database request")
+				}
+				found := false
+				for _, row := range browser.base.rows {
+					if row[0] == "dbo.Orders" && row[1] == "123" {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("new folder's actual table and backfill are missing: %v", browser.base.rows)
+				}
+				before := len(inst.Reads(usageQuery))
+				a.explorer.view.SelectID(node.ID())
+				synctest.Wait()
+				a.drainPending()
+				if len(inst.Reads(usageQuery)) != before+1 || !browser.run.Idle() || len(browser.charts) != 2 {
+					t.Fatal("reselecting the database reused an obsolete result instead of a fresh complete Details load")
+				}
+			})
+		})
+	}
+}
+
+func TestImmediateDatabaseAccessDenialRetiresFolderDetails(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("folder completion queued=%v", queued), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				accessGate, folderGate := make(chan struct{}), make(chan struct{})
+				databaseGate := make(chan struct{})
+				releaseAccess := sync.OnceFunc(func() { close(accessGate) })
+				releaseFolder := sync.OnceFunc(func() { close(folderGate) })
+				releaseDatabase := sync.OnceFunc(func() { close(databaseGate) })
+				defer releaseAccess()
+				defer releaseFolder()
+				defer releaseDatabase()
+				const oldFailure = "obsolete folder access refusal"
+				list := tablesListResp()
+				list.block, list.err = folderGate, fmt.Errorf("%s", oldFailure)
+				responses := capabilityResponses(false, nil, nil, nil, nil)
+				responses[0].block = accessGate
+				responses = append(responses, treeFamilyDatabaseRow(), list,
+					fakeResponse{match: "a.unused_mb", err: fmt.Errorf("database access refused"), block: databaseGate})
+				sc, inst := newGConn(t, responses...)
+				a := newTestApp()
+				addTestConnOf(a, sc)
+				root := a.explorer.Selected()
+				root.Expanded = true
+				node := &explorerNode{label: "appdb", data: nodeData{Type: NodeDatabase, DBName: "appdb", conn: sc}}
+				a.explorer.SetChildren(root, []*explorerNode{node})
+				a.detailBrowser = a.newDetailBrowser()
+				browser := a.detailBrowser
+				a.explorer.ExpandNode(node)
+				synctest.Wait()
+				if !node.Loaded || len(node.Children) == 0 || sc.HasDatabaseCapabilities("appdb") {
+					t.Fatal("database folders were not available during the access probe")
+				}
+				tables := node.Children[0]
+				a.explorer.view.SelectID(tables.ID())
+				synctest.Wait()
+				folderContext, ok := inst.ReadContext(list.match)
+				if !ok {
+					t.Fatal("folder Details did not reach its blocked read")
+				}
+				releaseAccess()
+				synctest.Wait()
+				if a.wake.Pending() == 0 {
+					t.Fatal("database access denial was not queued")
+				}
+				if queued {
+					releaseFolder()
+					synctest.Wait()
+					if a.wake.Pending() < 2 {
+						t.Fatal("folder completion was not queued behind the access denial")
+					}
+				}
+				a.drainPending()
+				if folderContext.Err() == nil || !tables.Retired() || browser.currentNode != node ||
+					a.explorer.Selected() != node {
+					t.Fatal("late access denial did not cancel folder Details and return selection to the database")
+				}
+				releaseFolder()
+				synctest.Wait()
+				a.drainPending()
+				// The database's folders and properties are already shown; its
+				// sizes wait for DiskUsage.
+				if browser.run.Idle() || len(browser.charts) != 0 ||
+					!slices.ContainsFunc(browser.base.rows, func(row []string) bool {
+						return len(row) == 2 && row[0] == "Size (MB)" && row[1] == "…"
+					}) {
+					t.Fatal("retired folder completion overwrote the replacement database's loading state")
+				}
+				releaseDatabase()
+				synctest.Wait()
+				a.drainPending()
+				if browser.currentNode != node || !browser.run.Idle() || browser.cache[tables] != nil ||
+					browser.run.pending[tables] != 0 || len(node.Children) != 1 || node.Children[0].data.Type != NodeError {
+					t.Fatal("obsolete folder completion survived retirement or replaced the database Details")
+				}
+				if strings.Contains(fmt.Sprint(browser.base.rows)+browser.grid.Status(), oldFailure) {
+					t.Fatal("retired folder's error appeared in the surviving database Details")
+				}
+			})
+		})
+	}
 }
 
 func TestMovingOnCancelsTheSupersededDetailFetch(t *testing.T) {
@@ -102,9 +289,9 @@ func TestMovingOnCancelsTheSupersededDetailFetch(t *testing.T) {
 	}
 }
 
-// A backfilling folder is the expensive case: every row in flight is its own
-// read. All of them are cancelled, and the part-filled rows are not cached —
-// cached, a reselect would be a hit that never refetches.
+// A folder whose sizes are still loading is cancelled when the selection moves
+// on, and its part-filled rows are not cached — cached, a reselect would be a
+// hit that never refetches.
 func TestMovingOnCancelsAFoldersBackfill(t *testing.T) {
 	const n = 20
 	rows := make([][]driver.Value, n)
@@ -113,12 +300,12 @@ func TestMovingOnCancelsAFoldersBackfill(t *testing.T) {
 			"SQL_Latin1_General_CP1_CI_AS", "SQL_Latin1_General_CP1_CI_AS", false, time.Time{}, int64(0), false}
 	}
 	gate := make(chan struct{})
-	const spaceMatch = "AS avail_log_mb\nFROM sys.database_files"
+	const spaceMatch = "SUM(CASE WHEN mf.type = 1 THEN 0"
 
 	a := newTestApp()
 	sc, inst := newGConn(t,
 		fakeResponse{match: "FROM sys.databases", cols: 11, rows: rows},
-		fakeResponse{match: spaceMatch, cols: 5, rows: [][]driver.Value{{1.0, 1.0, 0.0, 0.0, 0.0}}, block: gate})
+		fakeResponse{match: spaceMatch, cols: 3, rows: [][]driver.Value{{int64(5), int64(1024), int64(0)}}, block: gate})
 	a.detailBrowser = a.newDetailBrowser()
 	db := a.detailBrowser
 
@@ -126,20 +313,20 @@ func TestMovingOnCancelsAFoldersBackfill(t *testing.T) {
 	other := &explorerNode{label: "my_col", data: nodeData{Type: NodeColumn, Name: "my_col", conn: sc}}
 
 	db.ShowNodeDetails(a, folder)
-	drainUntil(t, a, func() bool { return len(readContexts(inst, spaceMatch)) == maxRowFetchConcurrency },
-		"the backfill's first wave to reach the server")
+	drainUntil(t, a, func() bool { return len(readContexts(inst, spaceMatch)) == 1 },
+		"the single size read to reach the server")
 
 	db.ShowNodeDetails(a, other)
 	for i, ctx := range readContexts(inst, spaceMatch) {
 		if ctx.Err() == nil {
-			t.Errorf("backfill read %d is still running after the selection moved on", i)
+			t.Errorf("size read %d is still running after the selection moved on", i)
 		}
 	}
 	if _, ok := db.run.pending[folder]; ok {
 		t.Error("the cancelled fetch kept its pending entry, so its final stage can still cache")
 	}
 
-	// The first wave now answers, and the loader runs on to its cacheOnlyObjects.
+	// The size read now answers, and the loader runs on to its final stage.
 	close(gate)
 	settleDetails(a)
 	if _, ok := db.cache[folder]; ok {

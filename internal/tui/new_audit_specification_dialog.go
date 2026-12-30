@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
@@ -49,10 +50,7 @@ func fetchNewAuditSpecPrefetch(ctx context.Context, sc *db.ServerConn) (*nauditS
 		existing.Add(s.Name)
 		held[i] = s.AuditName
 	}
-	names := make([]string, len(audits))
-	for i, a := range audits {
-		names[i] = a.Name
-	}
+	names := slicex.Map(audits, func(a *gosmo.ServerAudit) string { return a.Name })
 	return &nauditSpecPrefetch{
 		existingNames: existing, auditNames: freeAuditNames(serverCollation(sc), names, held),
 		audits: len(audits), actionGroups: groups,

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,11 @@ type SessionState struct {
 // ErrSessionLost is what a run on a lost Session reports instead of running.
 var ErrSessionLost = errors.New("the session's connection to the server was lost")
 
+// ErrCommitUnknown is EndTransactions' answer when a COMMIT was sent and its
+// outcome never learned: the server may have committed before the connection
+// broke or ctx ended, or rolled back.
+var ErrCommitUnknown = errors.New("could not confirm the COMMIT")
+
 // stateReadTimeout bounds the post-run DB_NAME()/@@TRANCOUNT read, which also
 // runs after a cancelled run, so can't use the run's ctx.
 const stateReadTimeout = 5 * time.Second
@@ -70,7 +76,11 @@ func Open(ctx context.Context, db *sql.DB, database string) (*Session, SessionSt
 	// Never pc.Release: a session's connection is always discarded (Close).
 	s := &Session{conn: pc.Conn}
 	var st SessionState
-	if err := s.conn.QueryRowContext(ctx, openQuery).Scan(&s.spid, &st.Database, &st.TranCount); err != nil {
+	err = s.conn.QueryRowContext(ctx, openQuery).Scan(&s.spid, &st.Database, &st.TranCount)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
 		s.Close()
 		return nil, SessionState{}, err
 	}
@@ -162,11 +172,31 @@ func (s *Session) execute(ctx context.Context, script string, capture planCaptur
 	return res
 }
 
-// readState reads the session's database and transaction count.
+// ReadState reads the session's database and transaction count now, running
+// nothing else: how an owner whose last run came back without a State learns
+// whether the session holds a transaction, rather than assuming the count from
+// before that run still stands (it doesn't: the run may have opened one). Never
+// re-runs anything of the owner's. Not concurrently with a run.
+func (s *Session) ReadState(ctx context.Context) (SessionState, error) {
+	if s.lost.Load() {
+		return SessionState{}, ErrSessionLost
+	}
+	st, err := s.readState(ctx)
+	if err != nil && !s.alive() {
+		s.markLost()
+	}
+	return st, err
+}
+
+// readState reads the session's database and transaction count. No row (SET
+// NOEXEC ON, SET PARSEONLY ON) is sql.ErrNoRows, an error like any other.
 func (s *Session) readState(ctx context.Context) (SessionState, error) {
 	var spid int
 	var st SessionState
 	err := s.conn.QueryRowContext(ctx, stateQuery).Scan(&spid, &st.Database, &st.TranCount)
+	if err == nil {
+		err = ctx.Err()
+	}
 	return st, err
 }
 
@@ -174,6 +204,14 @@ func (s *Session) readState(ctx context.Context) (SessionState, error) {
 // query window does after the "commit these transactions?" prompt. Nested BEGIN
 // TRANs need one COMMIT each; the loop is bounded by the starting count, so a
 // failing COMMIT ends it with the error.
+//
+// A commit is confirmed by re-reading @@TRANCOUNT, and fails unless that read
+// answers zero: under SET NOEXEC ON or SET PARSEONLY ON the loop is compiled,
+// not run, and returns no error, so the work the caller asked to keep would be
+// rolled back by the session's end. The session's NOEXEC is left as the user set
+// it. A rollback needs no check: ending the session rolls back anyway.
+//
+// A COMMIT that was sent and got no answer is an ErrCommitUnknown.
 func (s *Session) EndTransactions(ctx context.Context, commit bool) error {
 	if s.lost.Load() {
 		return ErrSessionLost
@@ -188,10 +226,52 @@ func (s *Session) EndTransactions(ctx context.Context, commit bool) error {
 			"END"
 	}
 	_, err := s.conn.ExecContext(ctx, stmt)
+	ended := ctx.Err() != nil
+	confirming := err == nil && commit
+	if confirming {
+		err = s.confirmCommitted(ctx)
+	}
 	if !s.alive() {
 		s.markLost()
 	}
+	if commit && !confirming && commitUnanswered(err, s.lost.Load(), ended) {
+		return fmt.Errorf("%w: %w", ErrCommitUnknown, err)
+	}
 	return err
+}
+
+// commitUnanswered reports whether err, from sending the COMMIT, leaves its
+// outcome open: the session broke, or ctx ended before the answer. Not when the
+// driver says it never sent it (ErrBadConn), nor when a session that is still
+// there got the server's refusal.
+func commitUnanswered(err error, lost, ended bool) bool {
+	if err == nil || errors.Is(err, driver.ErrBadConn) {
+		return false
+	}
+	if lost {
+		return true
+	}
+	_, refused := gosmo.AsSQLError(err)
+	return ended && !refused
+}
+
+// confirmCommitted reads @@TRANCOUNT after EndTransactions' COMMIT loop: an
+// error unless the read answers zero, an ErrCommitUnknown when it fails. Detached from ctx, as execute's state read
+// is, so a commit that landed just before ctx's deadline is still confirmed.
+func (s *Session) confirmCommitted(ctx context.Context) error {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateReadTimeout)
+	defer cancel()
+	st, err := s.readState(sctx)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return errors.New("the COMMIT did not run: the session returned no transaction count, " +
+			"as it does under SET NOEXEC ON or SET PARSEONLY ON; switch that off and commit again")
+	case err != nil:
+		return fmt.Errorf("%w: reading @@TRANCOUNT failed: %w", ErrCommitUnknown, err)
+	case st.TranCount != 0:
+		return fmt.Errorf("@@TRANCOUNT is still %d after the COMMIT", st.TranCount)
+	}
+	return nil
 }
 
 // alive reports whether the driver considers the connection usable (go-mssqldb

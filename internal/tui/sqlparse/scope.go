@@ -1,6 +1,11 @@
 package sqlparse
 
-import "slices"
+import (
+	"slices"
+	"strings"
+
+	"github.com/radix29/gossms/internal/sqltext"
+)
 
 // ---------------------------------------------------------------------------
 // Cursor context: what's being typed, and whether it's already dot-qualified
@@ -117,6 +122,20 @@ type FromRef struct {
 	// a name in a schema). A ref without it is never a function. Only the tree
 	// parser sets it.
 	Call bool
+
+	// Into is set on the target of an INTO ("INSERT INTO t", "SELECT ... INTO
+	// #t"), which the query's own "*" does not read. Only the tree parser sets it.
+	Into bool
+
+	// Renamed is set when a parenthesised group follows the alias: a derived
+	// table's or function's new column names ("AS d (a, b)"), or a legacy hint
+	// ("t x (NOLOCK)"). The names are not kept. Only the tree parser sets it.
+	Renamed bool
+
+	// Start and Last are the rune offsets of the name's first and last parts
+	// (the same for a one-part name). Only the tree parser sets them, and not on
+	// a Derived ref.
+	Start, Last int
 }
 
 // ParseFromScope walks tokens looking for table references introduced by FROM,
@@ -128,6 +147,7 @@ func ParseFromScope(tokens []Token) []FromRef {
 	var refs []FromRef
 	depth := 0
 	expectRef, merge := false, false
+	var joins JoinComma
 	for i := 0; i < len(tokens); i++ {
 		t := tokens[i]
 		switch t.Kind {
@@ -141,6 +161,10 @@ func ParseFromScope(tokens []Token) []FromRef {
 			continue
 		}
 		if depth != 0 {
+			continue
+		}
+		if joins.At(tokens, i) {
+			expectRef = true
 			continue
 		}
 		if t.Kind == TokenKeyword {
@@ -189,18 +213,31 @@ func CurrentClause(tokens []Token) Clause {
 	clause := ClauseUnknown
 	depth := 0
 	merge := false
+	var joins JoinComma
+	var around []JoinComma // the state outside each open parenthesised join
 	for i, t := range tokens {
 		switch t.Kind {
 		case TokenParenOpen:
+			// "FROM (a JOIN b ON |": the join's clauses are this query's.
+			if depth == 0 && clause == ClauseTable && opensJoin(tokens, i) {
+				around, joins = append(around, joins), JoinComma{}
+				continue
+			}
 			depth++
 			continue
 		case TokenParenClose:
-			if depth > 0 {
+			if n := len(around); depth > 0 {
 				depth--
+			} else if n > 0 {
+				clause, joins, around = ClauseTable, around[n-1], around[:n-1]
 			}
 			continue
 		}
 		if depth != 0 {
+			continue
+		}
+		if joins.At(tokens, i) {
+			clause = ClauseTable
 			continue
 		}
 		if windowClauseAt(tokens, i) {
@@ -224,4 +261,58 @@ func CurrentClause(tokens []Token) Clause {
 		}
 	}
 	return clause
+}
+
+// JoinComma finds the commas that start another FROM item after a join's
+// condition ("FROM a JOIN b ON a.x = b.x, c"), where the last clause word is
+// still the ON. Only an ON that follows a JOIN counts: a MERGE's, an index's
+// or a trigger's starts no list of tables. The zero value is ready to use.
+type JoinComma struct {
+	joined bool // a JOIN was seen in this FROM clause
+	inJoin bool // and its ON
+}
+
+// At reads tokens[i] and reports whether it is such a comma. Call it for each
+// token of one parenthesis level, in order.
+func (j *JoinComma) At(tokens []Token, i int) bool {
+	t := tokens[i]
+	if t.Kind == TokenComma {
+		next := j.inJoin
+		if next {
+			*j = JoinComma{}
+		}
+		return next
+	}
+	if t.Quoted || t.Kind != TokenKeyword && t.Kind != TokenIdent || i > 0 && tokens[i-1].Kind == TokenDot {
+		return false
+	}
+	switch word := strings.ToUpper(t.Text); {
+	case word == "JOIN":
+		j.joined = true
+	case word == "ON":
+		j.inJoin = j.joined
+	case endsFrom(tokens, i, word):
+		*j = JoinComma{}
+	}
+	return false
+}
+
+// fromEnders are the words, besides the DML and DDL verbs, that end a FROM
+// clause and can have a comma of their own after them.
+var fromEnders = map[string]bool{
+	"WHERE": true, "GROUP": true, "HAVING": true, "QUALIFY": true, "ORDER": true, "FOR": true, "OPTION": true,
+	"SET": true, "VALUES": true, "EXEC": true, "EXECUTE": true, "GRANT": true, "DENY": true, "REVOKE": true,
+	"BACKUP": true, "RESTORE": true,
+}
+
+// endsFrom reports whether tokens[i], upper-cased as word, ends a FROM clause.
+// A MERGE join hint and a table's FOR SYSTEM_TIME are inside one.
+func endsFrom(tokens []Token, i int, word string) bool {
+	switch word {
+	case "MERGE":
+		return !isJoinHint(tokens, i)
+	case "FOR":
+		return i+1 >= len(tokens) || !identFold(tokens[i+1], "SYSTEM_TIME")
+	}
+	return fromEnders[word] || sqltext.IsDMLLeader(word) || sqltext.EndsDML(word) || windowClauseAt(tokens, i)
 }

@@ -35,6 +35,7 @@ func dialogOf[T Dialog](a *App, mk func(*App) T) T {
 func (a *App) setScreen(s tcell.Screen) {
 	a.screen = s
 	a.wake.SetScreen(s)
+	a.events.Screen = s
 	a.modals.SetScreen(s)
 }
 
@@ -71,6 +72,47 @@ func newAppFileDialog(a *App) *dialogs.FileDialog {
 	return d
 }
 
+// chooseSaveFile, chooseOpenFile, chooseOpenFiles and chooseFolder ask for a path
+// on this machine: the desktop's own picker, or the File dialog where none can be
+// shown or Options turns it off (tuikit's FileDialog.ShowNative*). A path on the SQL Server host goes to
+// ShowOpenOn/ShowSaveOn instead: no desktop picker can browse that.
+//
+// The desktop's picker does not block the TUI, so panels close, queries run and
+// dialogs are dismissed under it. onChoose must allow for that; wanted (nil for
+// always) returning false drops the choice, for a dialog that has gone.
+
+func (a *App) chooseSaveFile(title, start string, onChoose func(path string), wanted func() bool) {
+	a.pickerStarted(a.localFileDialog().ShowNativeSave(a.runner(), title, start, onChoose, wanted))
+}
+
+func (a *App) chooseOpenFile(title, start string, onChoose func(path string), wanted func() bool) {
+	a.pickerStarted(a.localFileDialog().ShowNativeOpen(a.runner(), title, start, onChoose, wanted))
+}
+
+func (a *App) chooseOpenFiles(title, start string, onChoose func(paths []string)) {
+	a.pickerStarted(a.localFileDialog().ShowNativeOpenMulti(a.runner(), title, start, onChoose, nil))
+}
+
+func (a *App) chooseFolder(title, start string, onChoose func(path string), wanted func() bool) {
+	a.pickerStarted(a.localFileDialog().ShowNativeFolder(a.runner(), title, start, onChoose, wanted))
+}
+
+// localFileDialog is the File dialog with Options' "Always use the built-in file
+// dialog" applied, read at each prompt.
+func (a *App) localFileDialog() *dialogs.FileDialog {
+	d := a.fileDialog()
+	d.NoNative = a.cfg.BuiltInFileDialog
+	return d
+}
+
+// pickerStarted says why nothing happened when a picker was already up, perhaps
+// behind the terminal's window.
+func (a *App) pickerStarted(ok bool) {
+	if !ok {
+		a.setStatus("A file window is already open: finish or cancel it first")
+	}
+}
+
 // newAppProgressDialog is the progress dialog runWithProgress drives.
 func newAppProgressDialog(a *App) *dialogs.ProgressDialog {
 	d := dialogs.NewProgressDialog()
@@ -96,6 +138,7 @@ func (a *App) propsDialog() *PropertiesDialog            { return dialogOf(a, Ne
 func (a *App) propDialog() *PropDialog                   { return dialogOf(a, NewPropDialog) }
 func (a *App) newDatabaseDialog() *NewDatabaseDialog     { return dialogOf(a, NewNewDatabaseDialog) }
 func (a *App) newLoginDialog() *NewLoginDialog           { return dialogOf(a, NewNewLoginDialog) }
+func (a *App) jobStepDialog() *JobStepDialog             { return dialogOf(a, NewJobStepDialog) }
 func (a *App) newJobDialog() *NewJobDialog               { return dialogOf(a, NewNewJobDialog) }
 func (a *App) newScheduleDialog() *NewScheduleDialog     { return dialogOf(a, NewNewScheduleDialog) }
 func (a *App) newAlertDialog() *NewAlertDialog           { return dialogOf(a, NewNewAlertDialog) }
@@ -136,6 +179,13 @@ func (a *App) newFullTextCatalogDialog() *NewFullTextCatalogDialog {
 func (a *App) newFullTextStoplistDialog() *NewFullTextStoplistDialog {
 	return dialogOf(a, NewNewFullTextStoplistDialog)
 }
+func (a *App) newPolicyDialog() *NewPolicyDialog       { return dialogOf(a, NewNewPolicyDialog) }
+func (a *App) importPolicyDialog() *ImportPolicyDialog { return dialogOf(a, NewImportPolicyDialog) }
+func (a *App) importDataDialog() *ImportDataDialog     { return dialogOf(a, NewImportDataDialog) }
+func (a *App) exportDataDialog() *ExportDataDialog     { return dialogOf(a, NewExportDataDialog) }
+func (a *App) newPolicyConditionDialog() *NewPolicyConditionDialog {
+	return dialogOf(a, NewNewPolicyConditionDialog)
+}
 func (a *App) newSearchPropListDialog() *NewSearchPropertyListDialog {
 	return dialogOf(a, NewNewSearchPropertyListDialog)
 }
@@ -168,6 +218,18 @@ func (a *App) newSymmetricKeyDialog() *NewSymmetricKeyDialog {
 func (a *App) backupCertificateDialog() *BackupCertificateDialog {
 	return dialogOf(a, NewBackupCertificateDialog)
 }
+func (a *App) createSSISCatalogDialog() *CreateSSISCatalogDialog {
+	return dialogOf(a, NewCreateSSISCatalogDialog)
+}
+func (a *App) newSSISObjectDialog() *NewSSISObjectDialog {
+	return dialogOf(a, NewNewSSISObjectDialog)
+}
+func (a *App) ssisVersionsDialog() *SSISVersionsDialog { return dialogOf(a, NewSSISVersionsDialog) }
+func (a *App) deploySSISProjectDialog() *DeploySSISProjectDialog {
+	return dialogOf(a, NewDeploySSISProjectDialog)
+}
+func (a *App) executeSSISDialog() *ExecuteSSISDialog   { return dialogOf(a, NewExecuteSSISDialog) }
+func (a *App) validateSSISDialog() *ValidateSSISDialog { return dialogOf(a, NewValidateSSISDialog) }
 func (a *App) backupMasterKeyDialog() *BackupMasterKeyDialog {
 	return dialogOf(a, NewBackupMasterKeyDialog)
 }
@@ -184,12 +246,13 @@ func (a *App) shrinkFilesDialog() *ShrinkFilesDialog { return dialogOf(a, NewShr
 func (a *App) attachDatabaseDialog() *AttachDatabaseDialog {
 	return dialogOf(a, NewAttachDatabaseDialog)
 }
-func (a *App) newSnapshotDialog() *NewSnapshotDialog { return dialogOf(a, NewNewSnapshotDialog) }
-func (a *App) fileDialog() *dialogs.FileDialog       { return dialogOf(a, newAppFileDialog) }
-func (a *App) queryListDialog() *QueryListDialog     { return dialogOf(a, NewQueryListDialog) }
-func (a *App) optionsDialog() *OptionsDialog         { return dialogOf(a, NewOptionsDialog) }
-func (a *App) filterDialog() *FilterDialog           { return dialogOf(a, NewFilterDialog) }
-func (a *App) logSearchDialog() *LogSearchDialog     { return dialogOf(a, NewLogSearchDialog) }
+func (a *App) newSnapshotDialog() *NewSnapshotDialog   { return dialogOf(a, NewNewSnapshotDialog) }
+func (a *App) fileDialog() *dialogs.FileDialog         { return dialogOf(a, newAppFileDialog) }
+func (a *App) queryListDialog() *QueryListDialog       { return dialogOf(a, NewQueryListDialog) }
+func (a *App) objectSearchDialog() *ObjectSearchDialog { return dialogOf(a, NewObjectSearchDialog) }
+func (a *App) optionsDialog() *OptionsDialog           { return dialogOf(a, NewOptionsDialog) }
+func (a *App) filterDialog() *FilterDialog             { return dialogOf(a, NewFilterDialog) }
+func (a *App) logSearchDialog() *LogSearchDialog       { return dialogOf(a, NewLogSearchDialog) }
 func (a *App) promptDialog() *dialogs.PromptDialog {
 	return dialogOf(a, appless(dialogs.NewPromptDialog))
 }
@@ -208,3 +271,4 @@ func (a *App) progressDialog() *dialogs.ProgressDialog { return dialogOf(a, newA
 func (a *App) deviceCodeDialog() *DeviceCodeDialog     { return dialogOf(a, NewDeviceCodeDialog) }
 func (a *App) backupDialog() *BackupDialog             { return dialogOf(a, NewBackupDialog) }
 func (a *App) restoreDialog() *RestoreDialog           { return dialogOf(a, NewRestoreDialog) }
+func (a *App) valueTreeDialog() *valueTreeDialog       { return dialogOf(a, newValueTreeDialog) }

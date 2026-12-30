@@ -2,28 +2,43 @@
 
 What changed in the current goSSMS release. Detail, and every earlier release,
 is in [CHANGELOG.md](CHANGELOG.md). Questions and feedback:
-[goSSMS on Discord](https://discord.gg/7YVKzB3vZ).
+[goSSMS on Discord](https://discord.gg/JKdf7NQucR).
 
-## v1.0.0 — 2026-12-01
+## v1.1.0 — 2026-12-29
 
 ### New
 
-- Object Explorer shows the active query database in bold; **Use Database** switches it.
-- Richer Object Explorer Details: columns, keys, constraints, indexes, triggers, statistics, security.
-- Azure SQL Database support in Object Explorer.
-- IntelliSense: `GRANT`/`DENY`/`REVOKE`, `QUALIFY` and `OVER` completion.
-- Microsoft Store packaging.
-- Activity Monitor article.
+- Policy Management.
+- Search Objects (Ctrl+P).
+- Import/Export Data and data scripting.
+- Deadlocks viewer.
+- Commit/rollback and open-transaction marker.
+- Confirm destructive statements (optional).
+- Much wider IntelliSense.
+- Bracket matching, Go to Line, column select.
+- Copy As INSERT, IN list, Markdown.
+- Activity Monitor filter.
+- External data source file listing.
+- Desktop file dialogs, multi-file open.
+- Database picker, query tab previews.
+- Configuration-only AG replicas.
+- CLI `job create/set/delete`.
 
 ### Fixes
 
-- Names compared by database collation.
-- Stricter CLI parameter and safety checks (dates, money, GUIDs, `char`, `ANSI_DEFAULTS`, `ALTER TABLE`).
-- Plan tree and scrollbar drag gestures.
-- Readable selection colors and emoji icons across themes.
-- Unqualified object completion inserts schema-qualified names.
+- Damaged or lost text in files and imports.
+- Availability groups: delete, failover, suspend/resume, dashboard.
+- Replication views.
+- Statement selection and indentation.
+- Permission gating.
+- DBCC CHECKDB hang, connection and commit errors.
+- Connect dialog on small terminals.
 
 ### Changes
 
-- `gosmo` v0.5.0, `tuikit` v0.2.0.
-- Fabric Warehouse uses the bank icon; `master` keeps the database icon.
+- Classic is the default theme.
+- Query tabs named Q1, Q2.
+- Programmability follows Views.
+- Delete confirmations default to **No**.
+- Update check shows the Homebrew/APT command.
+- `gosmo` v0.7.2, `tuikit` v0.3.1, `gokit` v0.0.4.

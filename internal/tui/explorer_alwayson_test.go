@@ -18,17 +18,20 @@ func TestAGLabelDistinguishesUnknownPrimaryFromSecondary(t *testing.T) {
 		name           string
 		primaryReplica string
 		isLocalPrimary bool
+		distributed    bool
 		want           string
 	}{
-		{"local instance is the primary", "ubusql1", true, "AAG1 (Primary)"},
-		{"primary is elsewhere", "ubusql1", false, "AAG1 (Secondary)"},
+		{"local instance is the primary", "ubusql1", true, false, "AAG1 (Primary)"},
+		{"primary is elsewhere", "ubusql1", false, false, "AAG1 (Secondary)"},
 		// The one that matters: no primary visible is not the same as being a
 		// secondary, and must not render as one.
-		{"no primary visible", "", false, "AAG1 (Not synchronizing)"},
+		{"no primary visible", "", false, false, "AAG1 (Not synchronizing)"},
+		// Its primary is a group, so neither role is this instance's.
+		{"distributed", "ag_a", false, true, "AAG1 (Distributed)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := agLabel("AAG1", tt.primaryReplica, tt.isLocalPrimary); got != tt.want {
+			if got := agLabel("AAG1", tt.primaryReplica, tt.isLocalPrimary, tt.distributed); got != tt.want {
 				t.Errorf("agLabel(%q, %v) = %q, want %q", tt.primaryReplica, tt.isLocalPrimary, got, tt.want)
 			}
 		})
@@ -73,22 +76,22 @@ func TestCommitModeName(t *testing.T) {
 func TestAGDatabaseLabelShowsEveryDistinctState(t *testing.T) {
 	// Collapsing divergent states to one would hide exactly the replica that
 	// is behind, which is the whole reason to look at this folder.
-	got := agDatabaseLabel("testdb_1", []string{"SYNCHRONIZED", "SYNCHRONIZING"}, false, false)
+	got := agDatabaseLabel("testdb_1", []string{"SYNCHRONIZED", "SYNCHRONIZING"}, "", false)
 	if want := "testdb_1 (Synchronized, Synchronizing)"; got != want {
 		t.Errorf("agDatabaseLabel = %q, want %q", got, want)
 	}
 
-	if got, want := agDatabaseLabel("testdb_1", []string{"SYNCHRONIZED"}, false, false), "testdb_1 (Synchronized)"; got != want {
+	if got, want := agDatabaseLabel("testdb_1", []string{"SYNCHRONIZED"}, "", false), "testdb_1 (Synchronized)"; got != want {
 		t.Errorf("single state: %q, want %q", got, want)
 	}
-	if got := agDatabaseLabel("testdb_1", []string{"NOT SYNCHRONIZING"}, true, true); !strings.Contains(got, "Suspended") {
+	if got := agDatabaseLabel("testdb_1", []string{"NOT SYNCHRONIZING"}, "Suspended", true); !strings.Contains(got, "Suspended") {
 		t.Errorf("suspended database label %q does not mention Suspended", got)
 	}
 	// Suspended already explains the unhealthy state; saying both is noise.
-	if got := agDatabaseLabel("testdb_1", nil, true, true); strings.Contains(got, "Not healthy") {
+	if got := agDatabaseLabel("testdb_1", nil, "Suspended", true); strings.Contains(got, "Not healthy") {
 		t.Errorf("label %q reports both Suspended and Not healthy", got)
 	}
-	if got, want := agDatabaseLabel("testdb_1", nil, false, false), "testdb_1"; got != want {
+	if got, want := agDatabaseLabel("testdb_1", nil, "", false), "testdb_1"; got != want {
 		t.Errorf("no state at all: %q, want %q", got, want)
 	}
 }
@@ -203,18 +206,18 @@ func TestAlwaysOnNodeTypesAreWiredConsistently(t *testing.T) {
 // for it. Reading that empty state as "joined" would offer Suspend on a
 // database that is not in the group here, and hide the Join that is the only
 // thing to do with it.
-func TestAGJoinedCopiesReadsTheLocalRowsOnly(t *testing.T) {
+func TestAGCopiesOnReadsTheLocalRowsOnly(t *testing.T) {
 	dbs := []*gosmo.AvailabilityDatabase{
 		{ReplicaServerName: "ubusql1", DatabaseName: "testdb_1", SynchronizationState: "SYNCHRONIZED"},
 		{ReplicaServerName: "ubusql2", DatabaseName: "testdb_1", SynchronizationState: "SYNCHRONIZED"},
 		{ReplicaServerName: "ubusql1", DatabaseName: "testdb_2", SynchronizationState: "SYNCHRONIZED"},
 		{ReplicaServerName: "ubusql2", DatabaseName: "testdb_2", SynchronizationState: ""},
 	}
-	joined := agJoinedCopies(dbs, "ubusql2", "")
-	if j, _ := joined.Get("testdb_1"); !j {
+	joined := agCopiesOn(dbs, "ubusql2", "")
+	if j, _ := joined.Get("testdb_1"); !j.joined {
 		t.Error("testdb_1 reads as not joined on ubusql2")
 	}
-	if j, _ := joined.Get("testdb_2"); j {
+	if j, _ := joined.Get("testdb_2"); j.joined {
 		t.Error("testdb_2 has no state row on ubusql2 but reads as joined")
 	}
 	if joined.Len() != 2 {
@@ -225,12 +228,12 @@ func TestAGJoinedCopiesReadsTheLocalRowsOnly(t *testing.T) {
 // The catalog reports instance names in whatever case they were registered
 // with, and @@SERVERNAME need not match it — a case-sensitive comparison here
 // leaves every database looking unjoined and offers Join on all of them.
-func TestAGJoinedCopiesMatchesTheReplicaNameCaseInsensitively(t *testing.T) {
+func TestAGCopiesOnMatchesTheReplicaNameCaseInsensitively(t *testing.T) {
 	dbs := []*gosmo.AvailabilityDatabase{
 		{ReplicaServerName: "UBUSQL2", DatabaseName: "TestDB_1", SynchronizationState: "SYNCHRONIZED"},
 	}
-	joined := agJoinedCopies(dbs, "ubusql2", "")
-	if j, _ := joined.Get("testdb_1"); !j {
+	joined := agCopiesOn(dbs, "ubusql2", "")
+	if j, _ := joined.Get("testdb_1"); !j.joined {
 		t.Errorf("joined = %v, want TestDB_1 matched as testdb_1", joined.m)
 	}
 }

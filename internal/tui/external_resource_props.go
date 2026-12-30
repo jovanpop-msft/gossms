@@ -13,11 +13,11 @@ import (
 // Resources families: external data sources, external file formats and external
 // libraries.
 //
-// None of the three writes. CREATE EXTERNAL DATA SOURCE and CREATE EXTERNAL FILE
-// FORMAT have no ALTER at all on any supported major, and CREATE EXTERNAL
-// LIBRARY's ALTER replaces the package *content* — an R or Python binary a form
-// cannot supply, the same wall assembly_props.go hits. All pages here are named in
-// prop_page_requires_test.go's pagesThatOnlyRead.
+// None of the three writes. External data source edits stay in the query window
+// and file formats have no ALTER. An external library's ALTER replaces package
+// content — an R or Python binary a form cannot supply, the same wall
+// assembly_props.go hits. All pages here are named in prop_page_requires_test.go's
+// pagesThatOnlyRead.
 //
 // Several fields below arrived in SQL Server 2019 and are absent from the catalog
 // on 13 and 14, where gosmo reads them as empty or zero rather than failing — the
@@ -55,11 +55,11 @@ func externalDataSourcePropPages(sc *db.ServerConn, dbName, name string) []propP
 				propsheet.Static("Type", s.Type),
 				propsheet.Static("Location", s.Location),
 				propsheet.Section("Authentication"),
-				propsheet.Static("Credential", boundOrNone(s.Credential)),
+				propsheet.Static("Credential", orNone(s.Credential)),
 				propsheet.Section("Remote target"),
-				propsheet.Static("Database", boundOrNone(s.DatabaseName)),
-				propsheet.Static("Shard map", boundOrNone(s.ShardMapName)),
-				propsheet.Static("Resource manager", boundOrNone(s.ResourceManagerLocation)),
+				propsheet.Static("Database", orNone(s.DatabaseName)),
+				propsheet.Static("Shard map", orNone(s.ShardMapName)),
+				propsheet.Static("Resource manager", orNone(s.ResourceManagerLocation)),
 			)
 			// CONNECTION_OPTIONS and PUSHDOWN are 2019 columns, absent from
 			// sys.external_data_sources on 13 and 14. Shown only where the
@@ -68,11 +68,11 @@ func externalDataSourcePropPages(sc *db.ServerConn, dbName, name string) []propP
 			if s.ConnectionOptions != "" || s.PushdownEnabled {
 				f.Add(
 					propsheet.Section("Connection"),
-					propsheet.Static("Connection options", boundOrNone(s.ConnectionOptions)),
+					propsheet.Static("Connection options", orNone(s.ConnectionOptions)),
 					propsheet.Static("Pushdown enabled", boolStr(s.PushdownEnabled)),
 				)
 			}
-			f.Add(propsheet.Note("An external data source has no ALTER. Changing one means dropping it, which every external table built on it refuses, and creating it again."))
+			f.Add(propsheet.Note("Use ALTER EXTERNAL DATA SOURCE in a query window to change supported settings."))
 			return f, nil, nil
 		},
 	}}
@@ -91,15 +91,15 @@ func externalFileFormatPropPages(sc *db.ServerConn, dbName, name string) []propP
 				propsheet.Static("Name", ff.Name),
 				propsheet.Static("Format type", ff.FormatType),
 				propsheet.Section("Text options"),
-				propsheet.Static("Field terminator", boundOrNone(ff.FieldTerminator)),
-				propsheet.Static("String delimiter", boundOrNone(ff.StringDelimiter)),
-				propsheet.Static("Row terminator", boundOrNone(ff.RowTerminator)),
-				propsheet.Static("Date format", boundOrNone(ff.DateFormat)),
-				propsheet.Static("Encoding", boundOrNone(ff.Encoding)),
+				propsheet.Static("Field terminator", orNone(ff.FieldTerminator)),
+				propsheet.Static("String delimiter", orNone(ff.StringDelimiter)),
+				propsheet.Static("Row terminator", orNone(ff.RowTerminator)),
+				propsheet.Static("Date format", orNone(ff.DateFormat)),
+				propsheet.Static("Encoding", orNone(ff.Encoding)),
 				propsheet.Static("Use type default", boolStr(ff.UseTypeDefault)),
 				propsheet.Section("Storage"),
-				propsheet.Static("Data compression", boundOrNone(ff.DataCompression)),
-				propsheet.Static("SerDe method", boundOrNone(ff.SerDeMethod)),
+				propsheet.Static("Data compression", orNone(ff.DataCompression)),
+				propsheet.Static("SerDe method", orNone(ff.SerDeMethod)),
 			)
 			// FIRST_ROW and PARSER_VERSION are 2019 columns. Microsoft
 			// documents FIRST_ROW as 2017 and a 14.0.2130.4 instance has
@@ -108,7 +108,7 @@ func externalFileFormatPropPages(sc *db.ServerConn, dbName, name string) []propP
 				f.Add(
 					propsheet.Section("Parsing"),
 					propsheet.Static("First row", strconv.Itoa(ff.FirstRow)),
-					propsheet.Static("Parser version", boundOrNone(ff.ParserVersion)),
+					propsheet.Static("Parser version", orNone(ff.ParserVersion)),
 				)
 			}
 			f.Add(propsheet.Note("An external file format has no ALTER. Every external table declaring it holds it in place until they are dropped."))
@@ -130,7 +130,7 @@ func externalLibraryPropPages(sc *db.ServerConn, dbName, name string) []propPage
 			f := propsheet.NewForm(
 				propsheet.Section("External library"),
 				propsheet.Static("Name", l.Name),
-				propsheet.Static("Owner", boundOrNone(l.Owner)),
+				propsheet.Static("Owner", orNone(l.Owner)),
 				propsheet.Section("Runtime"),
 				propsheet.Static("Language", l.Language),
 				propsheet.Static("Scope", l.Scope),

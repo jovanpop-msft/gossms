@@ -11,7 +11,8 @@ import (
 // isDraggableNode reports whether t is a concrete SQL Server object that can
 // be dragged from Object Explorer into a query editor — every node except
 // grouping ("folder") nodes, the server root (no name of its own to drop),
-// and the synthetic Loading/Error placeholder rows. A Group by Schema node is
+// the synthetic Loading/Error placeholder rows, and OneLake Files (no catalog
+// name; a same-named data source would take the drop). A Group by Schema node is
 // the one folder that drags: it stands for its schema, which has a name.
 func isDraggableNode(t NodeType) bool {
 	if t == NodeSchemaGroup {
@@ -21,7 +22,7 @@ func isDraggableNode(t NodeType) bool {
 		return false
 	}
 	switch t {
-	case NodeServer, NodeLoading, NodeError:
+	case NodeServer, NodeLoading, NodeError, NodeOneLakeFiles:
 		return false
 	}
 	return true
@@ -39,7 +40,7 @@ func isDraggableNode(t NodeType) bool {
 // (and invalid) two-part name.
 func explorerDragText(n *explorerNode) string {
 	switch n.data.Type {
-	case NodeTable, NodeView, NodeStoredProcedure, NodeFunction, NodeSequence, NodeSynonym, NodeTrigger,
+	case NodeTable, NodeView, NodeQueryInsightsView, NodeStoredProcedure, NodeFunction, NodeSequence, NodeSynonym, NodeTrigger,
 		// The schema-scoped half of the Programmability families: a type, an
 		// XML schema collection, a rule and a default are all addressed as
 		// schema.name. Assemblies, plan guides and the external resources are

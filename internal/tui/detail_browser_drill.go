@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	dbconn "github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/layout"
 )
 
 // detail_browser_drill.go is child navigation in Object Explorer Details:
@@ -21,9 +22,16 @@ import (
 
 // drillHint is a Details child activation waiting for parent's children to load.
 type drillHint struct {
-	parent *explorerNode
-	match  func(*explorerNode) bool
-	next   func(*explorerNode)
+	parent             *explorerNode
+	match              func(*explorerNode) bool
+	next               func(*explorerNode)
+	miss               func()
+	source             *DetailBrowser
+	sourceRow          int
+	sourceRevision     uint64
+	panel              layout.Panel
+	panelsFocused      bool
+	suppressActivation bool
 }
 
 func (a *App) detailParent(db *DetailBrowser) *explorerNode {
@@ -48,7 +56,8 @@ func (a *App) detailParent(db *DetailBrowser) *explorerNode {
 func (a *App) enterDetailRow(db *DetailBrowser, row int) bool {
 	node := db.currentNode
 	if row < 0 || row >= len(db.base.rows) || node == nil || node.Retired() ||
-		!hasChildren(node.data.Type) || !a.isConnected(resolveConn(node)) {
+		!hasChildren(node.data.Type) || node.data.Type == NodeFunctionParameters ||
+		isSchemaDetailFolder(node) || !a.isConnected(resolveConn(node)) {
 		return false
 	}
 	target := node
@@ -76,9 +85,19 @@ func (a *App) drillIntoRow(db *DetailBrowser, row int) bool {
 		}
 		a.explorer.drillInto(folder.Parent,
 			func(n *explorerNode) bool { return n.data.key() == folder.data.key() },
-			func(realFolder *explorerNode) { a.explorer.DrillInto(realFolder, match) })
+			func(realFolder *explorerNode) {
+				a.explorer.DrillInto(realFolder, match)
+				if h := a.explorer.drill; h != nil {
+					h.source = db
+					h.sourceRow, h.sourceRevision = db.grid.SelectedRow(), db.rowRevision
+				}
+			})
 	} else {
 		a.explorer.DrillInto(db.currentNode, match)
+	}
+	if h := a.explorer.drill; h != nil {
+		h.source = db
+		h.sourceRow, h.sourceRevision = db.grid.SelectedRow(), db.rowRevision
 	}
 	return true
 }
@@ -109,8 +128,8 @@ func (db *DetailBrowser) drillMatch(row int) func(*explorerNode) bool {
 		}
 	}
 	var key *nodeKey
-	if db.rowObjsNode == parent && row < len(db.rowObjs) {
-		key = new(db.rowObjs[row].key())
+	if obj, ok := db.rowObject(row); ok {
+		key = new(obj.key())
 	}
 	if parent.data.Type == NodeEventSession && (key == nil || key.Type != NodeEventTarget) {
 		return nil // event rows have no corresponding tree child
@@ -126,19 +145,43 @@ func (db *DetailBrowser) drillMatch(row int) func(*explorerNode) bool {
 // DrillInto selects the child of parent that match picks, expanding parent
 // (and the schema group holding the child) on the way. When parent's children
 // aren't loaded it starts the load and selects the child once it lands
-// (SetChildren); a selection the user makes meanwhile cancels that. No child
+// (SetChildren); a selection or relevant collapse meanwhile cancels that. No child
 // matching leaves the selection on parent.
 func (oe *ObjectExplorer) DrillInto(parent *explorerNode, match func(*explorerNode) bool) {
 	oe.drillInto(parent, match, nil)
 }
 
 func (oe *ObjectExplorer) drillInto(parent *explorerNode, match func(*explorerNode) bool, next func(*explorerNode)) {
+	oe.drillIntoOr(parent, match, next, nil)
+}
+
+// drillIntoOr is drillInto running miss when parent's children are in the tree
+// and match picks none of them.
+func (oe *ObjectExplorer) drillIntoOr(parent *explorerNode, match func(*explorerNode) bool, next func(*explorerNode), miss func()) {
 	oe.drill = nil
+	if parent.data.Type == NodeSchemaGroup && parent.Parent != nil && parent.Parent.detailsStale &&
+		listingProviderFor(parent.data.GroupOf) != nil {
+		schema, childMatch := parent.data.Schema, match
+		match = func(n *explorerNode) bool {
+			return n.data.Type != NodeSchemaGroup && n.data.Schema == schema && childMatch(n)
+		}
+		parent = parent.Parent
+		oe.app.detailBrowser.transferGroupListings(oe.app)
+	}
+	if parent.detailsStale {
+		parent.detailsStale = false
+		parent.load.Abandon()
+		oe.tree.Reload(parent)
+	}
 	if parent.Loaded {
-		oe.selectDrillChild(parent, match, next)
+		oe.selectDrillChild(parent, match, next, miss)
 		return
 	}
-	oe.drill = &drillHint{parent: parent, match: match, next: next}
+	oe.drill = &drillHint{
+		parent: parent, match: match, next: next, miss: miss,
+		panel: oe.app.panels.ActivePanel(), panelsFocused: oe.app.panels.Focused(),
+		suppressActivation: oe.suppressDetailActivation,
+	}
 	if !parent.Expanded {
 		oe.tree.Expand(parent)
 	}
@@ -153,12 +196,25 @@ func (oe *ObjectExplorer) landDrill(n *explorerNode) {
 		return
 	}
 	oe.drill = nil
-	oe.selectDrillChild(n, h.match, h.next)
+	oe.app.modals.Sync()
+	if oe.app.panels.Focused() != h.panelsFocused || oe.app.overlaySnapshot() != (overlayStack{}) {
+		return
+	}
+	if h.source != nil && (h.source.grid.SelectedRow() != h.sourceRow || h.source.rowRevision != h.sourceRevision) {
+		return
+	}
+	previous := oe.suppressDetailActivation
+	oe.suppressDetailActivation = h.suppressActivation || oe.app.panels.ActivePanel() != h.panel
+	defer func() { oe.suppressDetailActivation = previous }()
+	oe.selectDrillChild(n, h.match, h.next, h.miss)
 }
 
-func (oe *ObjectExplorer) selectDrillChild(parent *explorerNode, match func(*explorerNode) bool, next func(*explorerNode)) {
+func (oe *ObjectExplorer) selectDrillChild(parent *explorerNode, match func(*explorerNode) bool, next func(*explorerNode), miss func()) {
 	c := drillChild(parent, match)
 	if c == nil {
+		if miss != nil {
+			miss()
+		}
 		return
 	}
 	parent.Expanded = true
@@ -169,7 +225,7 @@ func (oe *ObjectExplorer) selectDrillChild(parent *explorerNode, match func(*exp
 		return
 	}
 	oe.tree.Select(c)
-	if oe.Selected() == c {
+	if oe.Selected() == c && !oe.suppressDetailActivation {
 		oe.handleActivate(c.ID())
 	}
 }

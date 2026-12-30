@@ -5,9 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/radix29/gossms/internal/export"
-	"github.com/radix29/gossms/internal/fileutil"
+	"github.com/radix29/gokit/export"
+	"github.com/radix29/gokit/fileutil"
 	"github.com/radix29/gossms/internal/query"
+	"github.com/radix29/gossms/internal/sqltext"
 	"github.com/radix29/tuikit/controls"
 )
 
@@ -44,7 +45,7 @@ func (s *csvSink) BeginTypedSet(columns, types []string, _ []bool) error {
 	if err := s.w.BeginSet(columns); err != nil {
 		return err
 	}
-	s.w.SetColumnTypes(types)
+	s.w.SetColumnKinds(sqltext.ExportKinds(types))
 	return nil
 }
 
@@ -80,13 +81,14 @@ func (s *csvSink) finish(cancelled bool, res *query.Result) (kept bool, err erro
 }
 
 // promptResultsFile asks where a Results To File run should write, then hands the
-// chosen path to run. Cancelling the dialog calls neither.
+// chosen path to run. Cancelling the dialog, or closing the
+// panel under it, does not call run.
 //
 // The prompt comes *before* execution: rows are streamed as scanned (csvSink), so
 // the destination has to be known by the time the query starts. This also matches SSMS, which asks for the filename when you execute in
 // Results To File mode.
 func (p *QueryPanel) promptResultsFile(run func(path string)) {
-	p.app.fileDialog().ShowSave("Results To File", "results.csv", run)
+	p.app.chooseSaveFile("Results To File", "results.csv", run, func() bool { return p.app.panelHosted(p) })
 }
 
 // reportExport appends the outcome of a streamed export to res so it shows up
@@ -142,26 +144,12 @@ func (p *QueryPanel) canExportResults() bool {
 	return ok
 }
 
-// gridExportMenuItems is the results grid's OnGridMenuItems: Export Results
-// below Copy All on the row-number header cell's menu.
+// gridExportMenuItems contributes Export Results to both grid context menus.
 func (p *QueryPanel) gridExportMenuItems() []controls.MenuItem {
 	if !p.canExportResults() {
 		return nil
 	}
 	return []controls.MenuItem{exportResultsMenu(func() *QueryPanel { return p })}
-}
-
-// resultMenuItems is the results grid's OnMenuItems: the column's sort items,
-// then Export Results, so the keyboard (Ctrl+Space) reaches Export too.
-func (p *QueryPanel) resultMenuItems() []controls.MenuItem {
-	items := p.resultSortMenuItems()
-	if exp := p.gridExportMenuItems(); len(exp) > 0 {
-		if len(items) > 0 {
-			items = append(items, controls.MenuItem{Divider: true})
-		}
-		items = append(items, exp...)
-	}
-	return items
 }
 
 // exportResults asks where to write the active result set as format f, then
@@ -183,7 +171,7 @@ func (p *QueryPanel) exportResults(f export.Format, ext string) {
 			rows = controls.PermutedSource{Src: set, Perm: s.perm}
 		}
 	}
-	p.app.fileDialog().ShowSave("Export Results", p.exportFileName(ext), func(path string) {
+	p.app.chooseSaveFile("Export Results", p.exportFileName(ext), func(path string) {
 		n, neutralize := rows.Len(), !p.app.cfg.ExportKeepFormulas
 		p.app.safego("exporting results", func() {
 			err := writeResultSet(path, f, set, rows, neutralize)
@@ -196,7 +184,7 @@ func (p *QueryPanel) exportResults(f export.Format, ext string) {
 			})
 		})
 		p.app.setStatus(fmt.Sprintf("Exporting %d row(s) to %s...", n, path))
-	})
+	}, nil)
 }
 
 // exportFileName suggests the export's name: the script's own name, or
@@ -207,7 +195,7 @@ func (p *QueryPanel) exportFileName(ext string) string {
 		name = strings.TrimSuffix(filepath.Base(p.filePath), filepath.Ext(p.filePath))
 	}
 	if p.result != nil && len(p.result.Sets) > 1 {
-		name += fmt.Sprintf("-%d", p.activeTab+1)
+		name += fmt.Sprintf("-%d", p.tabs.ActiveIndex()+1)
 	}
 	return name + "." + ext
 }
@@ -220,7 +208,7 @@ func writeResultSet(path string, f export.Format, set query.ResultSet, rows expo
 	if err != nil {
 		return err
 	}
-	if err := export.WriteTable(st, f, set.Columns, set.ColumnTypes, rows, neutralizeFormulas); err != nil {
+	if err := export.WriteTable(st, f, set.Columns, sqltext.ExportKinds(set.ColumnTypes), rows, neutralizeFormulas); err != nil {
 		st.Abort()
 		return err
 	}

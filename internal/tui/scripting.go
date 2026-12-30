@@ -5,8 +5,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/radix29/gokit/fileutil"
 	"github.com/radix29/gossms/internal/db"
-	"github.com/radix29/gossms/internal/fileutil"
 	"github.com/radix29/gossms/internal/scripting"
 	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/controls"
@@ -128,6 +128,9 @@ var scriptFamilies = map[NodeType]scriptFamily{
 	NodeExternalResourcePool: {scripting.ExternalResourcePool, "External Resource Pool"},
 
 	NodeDatabaseMail: {scripting.DatabaseMail, "Database Mail"},
+
+	NodePolicy:          {scripting.Policy, "Policy"},
+	NodePolicyCondition: {scripting.PolicyCondition, "Condition"},
 }
 
 // scriptVerbLabels is each verb's submenu label, as SSMS words it.
@@ -198,7 +201,7 @@ func (a *App) scriptMenuItems(node *explorerNode) []controls.MenuItem {
 	if !ok {
 		return nil
 	}
-	// A system object is not offered, a system database excepted; see
+	// A system object is not offered, with a few exceptions; see
 	// scripting.Offered.
 	if !scripting.Offered(scriptFamilies[node.data.Type].family, node.data.IsSystem) {
 		return nil
@@ -209,6 +212,9 @@ func (a *App) scriptMenuItems(node *explorerNode) []controls.MenuItem {
 		item := controls.MenuItem{Label: v.label, Sub: a.scriptDestinations(sc, node.data, v)}
 		if editionRefusesScriptVerb(node.data.Type, v.label) {
 			item = gateAzure(item, sc)
+		}
+		if v.label != statisticUpdateVerb.label {
+			item = withholdIndexOwned(item, node.data)
 		}
 		verbs = append(verbs, item)
 	}
@@ -271,13 +277,13 @@ func (a *App) generateScript(sc *db.ServerConn, n nodeData, v scriptVerb, then f
 // LF-separated UTF-8, the shape a gossms-generated script has; there is no
 // source file whose encoding could be preserved (see writeQueryFile).
 func (a *App) saveScriptAs(n nodeData, text string) {
-	a.fileDialog().ShowSave("Script To File", scriptFileName(n), func(path string) {
+	a.chooseSaveFile("Script To File", scriptFileName(n), func(path string) {
 		if err := fileutil.WriteAtomic(path, []byte(text), 0o644); err != nil {
 			a.setStatus(fmt.Sprintf("Save failed: %v", err))
 			return
 		}
 		a.setStatus("Saved to " + path)
-	})
+	}, nil)
 }
 
 // scriptFileName is the name the save prompt starts on: the object's, as SSMS

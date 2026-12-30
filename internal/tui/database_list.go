@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 )
@@ -82,9 +83,5 @@ func onlineDatabaseNames(ctx context.Context, sc *db.ServerConn) ([]string, erro
 
 // namesOf extracts the names for the dropdown prefetches.
 func namesOf(dbs []*gosmo.Database) []string {
-	out := make([]string, len(dbs))
-	for i, d := range dbs {
-		out[i] = d.Name
-	}
-	return out
+	return slicex.Map(dbs, func(d *gosmo.Database) string { return d.Name })
 }

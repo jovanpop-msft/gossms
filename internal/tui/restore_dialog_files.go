@@ -88,8 +88,9 @@ func (d *RestoreDialog) fillDefaultLocation() {
 // with the source database's files.
 func (d *RestoreDialog) relocation() gosmo.RestoreRelocation {
 	dataDir, logDir := d.defaultDirs()
+	mode, _ := d.relocationChoice.Selected()
 	return gosmo.RestoreRelocation{
-		Mode:    relocationModes[d.rbReloc.Selected()],
+		Mode:    mode,
 		DataDir: strings.TrimSpace(d.fDataDir.Value()),
 		LogDir:  strings.TrimSpace(d.fLogDir.Value()),
 
@@ -97,13 +98,6 @@ func (d *RestoreDialog) relocation() gosmo.RestoreRelocation {
 		DefaultLogDir:  logDir,
 		Collation:      serverCollation(d.sc),
 	}
-}
-
-// relocationModes is the Files view's radio, by index, as gosmo's modes.
-var relocationModes = map[int]gosmo.RelocationMode{
-	relocAuto:     gosmo.RelocateIfRenamed,
-	relocOriginal: gosmo.RelocateNone,
-	relocFolder:   gosmo.RelocateToFolders,
 }
 
 // showFileLocations opens the Files view. The view lists the backup set's files,
@@ -125,14 +119,14 @@ func (d *RestoreDialog) showFileLocations() {
 // enterFilesMode switches to the Files view with its own focus ring.
 func (d *RestoreDialog) enterFilesMode() {
 	d.mode = restoreModeFiles
-	d.btnFocus = 0
+	d.setModeButtons()
 	d.SetTitle("Restore File Locations")
 	d.syncRelocState()
 	d.setFilesFocus(0)
 }
 
 // filesFocusable is the view's Tab order. The folder fields and Default
-// Location are disabled unless relocFolder is selected, and dialogs.RingStep
+// Location are disabled unless custom folders are selected, and dialogs.RingStep
 // passes over them then: a disabled field that can still be focused is a hole
 // the cursor vanishes into.
 func (d *RestoreDialog) filesFocusable() []focusable {
@@ -155,7 +149,7 @@ func (d *RestoreDialog) onFilesButtons() bool {
 func (d *RestoreDialog) moveFilesFocus(dir int) {
 	d.setFilesFocus(dialogs.RingStep(d.filesFocusable(), d.filesFocus, dir))
 	if !d.onFilesButtons() {
-		d.btnFocus = 0
+		d.ButtonGroup().SetFocusedID("restore")
 	}
 }
 
@@ -163,7 +157,8 @@ func (d *RestoreDialog) moveFilesFocus(dir int) {
 // the button that fills them, are only usable when the restore is actually
 // going to use them.
 func (d *RestoreDialog) syncRelocState() {
-	on := d.rbReloc.Selected() == relocFolder
+	mode, _ := d.relocationChoice.Selected()
+	on := mode == gosmo.RelocateToFolders
 	d.fDataDir.SetEnabled(on)
 	d.fLogDir.SetEnabled(on)
 	d.btnDefLoc.SetEnabled(on)
@@ -233,7 +228,8 @@ func (d *RestoreDialog) drawFiles(s tcell.Screen) {
 		core.DrawTextClipped(s, lx, row, w, dimStyle, "No file list for this backup set.")
 	}
 	planned := d.plannedPaths()
-	lastRow := d.ButtonRowY() - 3 // drawStatus owns ButtonRowY()-2
+	const statusRows = 1
+	lastRow := d.StatusFooterBounds(statusRows).Y - 1
 	for i, f := range d.files {
 		// Each file takes two rows, so it only goes in when both fit; the row left over
 		// carries the "... and N more" line.
@@ -266,18 +262,18 @@ func (d *RestoreDialog) drawFiles(s tcell.Screen) {
 	}
 
 	// One line only: the file list above runs down to lastRow.
-	d.drawStatus(s, 1)
+	d.DrawStatusFooter(s, statusRows)
 	d.DrawSeparator(s)
-	d.DrawButtons(s, restoreFilesButtons, d.btnFocus)
+	d.DrawButtonGroup(s)
 }
 
 // handleFilesKey routes keys in the Files view: the form's ring, with Escape
 // going back to the form rather than closing the dialog.
 func (d *RestoreDialog) handleFilesKey(ev *tcell.EventKey) bool {
 	if d.onFilesButtons() {
-		return dialogs.ButtonRowKey(ev, &d.btnFocus, len(restoreFilesButtons), nil, d.doFilesButton, d.backToForm, d.moveFilesFocus)
+		return d.ButtonGroup().HandleKey(ev)
 	}
-	dialogs.FieldRingKey(ev, d.filesFocusable()[d.filesFocus], d.doFilesButton, d.backToForm, d.moveFilesFocus)
+	dialogs.FieldRingKey(ev, d.filesFocusable()[d.filesFocus], d.ButtonGroup().RunFocused, d.backToForm, d.moveFilesFocus)
 	d.syncRelocState()
 	return true
 }
@@ -288,14 +284,7 @@ func (d *RestoreDialog) handleFilesMouse(ev *tcell.EventMouse) bool {
 	if ev.Buttons() != tcell.Button1 {
 		return true
 	}
-	// The gesture belongs to whichever field claimed its press; see HandleMouse's
-	// d.drag.
-	if d.drag.Replay(ev) {
-		return true
-	}
-	if i := d.ButtonClicked(ev, restoreFilesButtons); i >= 0 {
-		d.btnFocus = i
-		d.doFilesButton()
+	if d.HandleButtonGroupMouse(ev) {
 		return true
 	}
 	if d.rbReloc.HandleMouse(ev) {

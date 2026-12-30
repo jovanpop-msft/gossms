@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/gate"
@@ -29,7 +30,8 @@ func findSymmetricKey(ctx context.Context, sc *db.ServerConn, dbName, name strin
 
 func symmetricKeyPropPages(sc *db.ServerConn, dbName, name string) []propPage {
 	general := propPage{
-		title: "General",
+		title:     "General",
+		givesAway: true,
 		load: func(ctx context.Context) (*propsheet.Form, propApply, error) {
 			k, err := findSymmetricKey(ctx, sc, dbName, name)
 			if err != nil {
@@ -50,7 +52,7 @@ func symmetricKeyPropPages(sc *db.ServerConn, dbName, name string) []propPage {
 				propsheet.Static("Key GUID", k.KeyGUID),
 				propsheet.Static("Created", formatSQLDate(k.CreateDate)),
 				propsheet.Static("Modified", formatSQLDate(k.ModifyDate)),
-				propsheet.Static("Provider", symmetricKeyProviderText(k)),
+				propsheet.Static("Provider", keyProviderText(k.ProviderType)),
 				propsheet.Note("The key material cannot be read back: a key with the same GUID "+
 					"and value can be recreated only from the KEY_SOURCE and IDENTITY_VALUE it was created with."),
 				keyOwnerNote("symmetric key"),
@@ -350,11 +352,7 @@ func buildSymmetricKeyEncryptionForm(k *gosmo.SymmetricKey, cat *symKeyCatalog, 
 	visible := edits.Visible
 	rowsFor := func() [][]string {
 		vis := visible()
-		rows := make([][]string, len(vis))
-		for i, e := range vis {
-			rows[i] = e.cells()
-		}
-		return rows
+		return slicex.Map(vis, func(e *symKeyEncEdit) []string { return e.cells() })
 	}
 
 	grid := controls.NewDataGrid()
@@ -362,10 +360,7 @@ func buildSymmetricKeyEncryptionForm(k *gosmo.SymmetricKey, cat *symKeyCatalog, 
 	grid.SetCellCursor(true)
 
 	addOpts := symKeyAddOptions(k, cat)
-	addLabels := make([]string, len(addOpts))
-	for i, o := range addOpts {
-		addLabels[i] = o.label
-	}
+	addLabels := slicex.Map(addOpts, func(o symKeyAddOption) string { return o.label })
 	addSelect := propsheet.Select("Add encryption by", addLabels, 0)
 	addSelect.SetDirtyTracked(false)
 	passField := propsheet.Password("Password", 20)

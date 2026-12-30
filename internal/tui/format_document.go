@@ -172,7 +172,7 @@ func (a *App) formatStyleID(l format.Language) string {
 // active panel's language.
 func (a *App) formatDocumentMenuItem() controls.MenuItem {
 	const label, shortcut = "Format Document", "Alt+Shift+F"
-	item := controls.MenuItem{Label: label, Shortcut: shortcut,
+	item := controls.MenuItem{Label: label, Shortcut: shortcut, Global: true,
 		Action: func() { a.formatActiveDocument() }, Enabled: a.canFormatActiveDocument}
 	qp := a.activeQueryPanel()
 	if qp == nil {
@@ -187,11 +187,11 @@ func (a *App) formatDocumentMenuItem() controls.MenuItem {
 		sub := controls.MenuItem{Label: st.Name, Action: func() { a.formatActiveDocumentAs(st.ID) }}
 		if st.ID == def.ID {
 			sub.Label += " (default)"
-			sub.Shortcut = shortcut
+			sub.Shortcut, sub.Global = shortcut, true
 		}
 		item.Sub = append(item.Sub, sub)
 	}
-	item.Shortcut, item.Action = "", nil
+	item.Shortcut, item.Global, item.Action = "", false, nil
 	return item
 }
 
@@ -268,7 +268,7 @@ func (a *App) applyFormatted(j formatJob, out string, err error) {
 		// Positions count from the selection's first line; report document lines.
 		if se, ok := errors.AsType[*format.SyntaxError](err); ok && j.sel {
 			what := fmt.Sprintf("is not a complete %s value", se.Lang)
-			if se.Lang == format.LangSQL {
+			if se.Lang == format.LangSQL.String() {
 				what = "does not lex as SQL" // any run of statements is a whole SQL "value"
 			}
 			a.setStatus(fmt.Sprintf("Format failed: selection %s: line %d col %d: %s",

@@ -151,8 +151,18 @@ var objectOps = map[NodeType]objectOp{
 	NodeStoredProcedure: schemaObjectOp("Stored Procedure", (*gosmo.Database).StoredProcedureRef),
 	NodeFunction:        schemaObjectOp("Function", (*gosmo.Database).UserDefinedFunctionRef),
 	// A trigger belongs to its table and moves with it; ALTER SCHEMA TRANSFER
-	// refuses one, so gosmo's Trigger has no Transfer.
-	NodeTrigger:  {noun: "Trigger", drop: dropIn((*gosmo.Database).TriggerRef), rename: renameIn((*gosmo.Database).TriggerRef)},
+	// refuses one, so gosmo's Trigger has no Transfer. Both writes name the
+	// table or view the node was listed under, as toggleTrigger does: a trigger
+	// recreated on another object since is refused, not dropped or renamed.
+	NodeTrigger: {
+		noun: "Trigger",
+		drop: func(ctx context.Context, sc *db.ServerConn, n nodeData) error {
+			return dbOf(sc, n).TriggerRef(n.Schema, n.Name).DropOn(ctx, n.TableName)
+		},
+		rename: func(ctx context.Context, sc *db.ServerConn, n nodeData, newName string) error {
+			return dbOf(sc, n).TriggerRef(n.Schema, n.Name).RenameOn(ctx, n.TableName, newName)
+		},
+	},
 	NodeSequence: schemaObjectOp("Sequence", (*gosmo.Database).SequenceRef),
 	NodeSynonym:  schemaObjectOp("Synonym", (*gosmo.Database).SynonymRef),
 
@@ -174,11 +184,17 @@ var objectOps = map[NodeType]objectOp{
 	},
 
 	NodeIndex: {
-		noun: "Index",
+		noun:    "Index",
+		warning: "The index of a primary key or unique constraint is dropped with its constraint.",
 		drop: func(ctx context.Context, sc *db.ServerConn, n nodeData) error {
 			idx, err := findIndex(ctx, sc, n.DBName, n.Schema, n.TableName, n.Name)
 			if err != nil {
 				return err
+			}
+			// A key's index is refused DROP INDEX (Msg 3723): it goes with its
+			// constraint, as SSMS's Delete on it does.
+			if idx.IsPrimaryKey || idx.IsUniqueConstraint {
+				return dropConstraint(ctx, sc, n)
 			}
 			return idx.Drop(ctx)
 		},
@@ -664,13 +680,43 @@ var objectOps = map[NodeType]objectOp{
 		func(s *gosmo.Server, name string) rgDroppable { return s.ResourcePoolRef(name) }),
 	// The drop is accepted with sessions in the group; applying it is what is
 	// refused (Msg 10904). On a disabled governor nothing is applied, so the
-	// refusal waits for the next Enable (verified live in W7).
+	// refusal waits for the next Enable (verified live).
 	NodeWorkloadGroup: rgObjectOp("Workload Group",
 		"Applying the drop is refused while a session is in the group: those sessions must end first (on a disabled governor, enabling it is refused until they do). "+rgDropApplied,
 		func(s *gosmo.Server, name string) rgDroppable { return s.WorkloadGroupRef(name) }),
 	NodeExternalResourcePool: rgObjectOp("External Resource Pool",
 		"The drop is refused while a workload group uses it. "+rgDropApplied,
 		func(s *gosmo.Server, name string) rgDroppable { return s.ExternalResourcePoolRef(name) }),
+
+	// Policy Management. The server deletes and renames a system policy or
+	// condition like any other; IsSystem alone withholds both here. SSMS has no
+	// Rename on either, but the procedures exist and dependents follow by id.
+	NodePolicy: {
+		noun:    "Policy",
+		warning: "It stops being evaluated, and its evaluation history and health state are deleted with it. Its conditions stay.",
+		drop: func(ctx context.Context, sc *db.ServerConn, n nodeData) error {
+			return sc.Server.Policies().PolicyRef(n.Name).Drop(ctx)
+		},
+		rename: func(ctx context.Context, sc *db.ServerConn, n nodeData, newName string) error {
+			return sc.Server.Policies().PolicyRef(n.Name).Rename(ctx, newName)
+		},
+	},
+	NodePolicyCondition: {
+		noun:    "Condition",
+		warning: "The delete is refused while a policy uses the condition.",
+		drop: func(ctx context.Context, sc *db.ServerConn, n nodeData) error {
+			return sc.Server.Policies().ConditionRef(n.Name).Drop(ctx)
+		},
+		rename: func(ctx context.Context, sc *db.ServerConn, n nodeData, newName string) error {
+			return sc.Server.Policies().ConditionRef(n.Name).Rename(ctx, newName)
+		},
+	},
+
+	// Integration Services (explorer_ssis.go).
+	NodeSSISCatalog:     ssisCatalogOp(),
+	NodeSSISFolder:      ssisFolderOp(),
+	NodeSSISProject:     ssisProjectOp(),
+	NodeSSISEnvironment: ssisEnvironmentOp(),
 
 	NodeServerRole: {
 		noun: "Server Role",

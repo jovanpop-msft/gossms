@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/propsheet"
@@ -39,14 +40,13 @@ func pageDatabaseFilegroups(sc *db.ServerConn, dbName string) propPage {
 				return nil, nil, err
 			}
 
-			loaded := make([]*fgEdit, len(fgs))
-			for i, fg := range fgs {
-				loaded[i] = &fgEdit{
+			loaded := slicex.Map(fgs, func(fg *gosmo.FileGroup) *fgEdit {
+				return &fgEdit{
 					name: fg.Name, fileCount: len(fg.Files),
 					isReadOnly: fg.IsReadOnly, origReadOnly: fg.IsReadOnly,
 					isDefault: fg.IsDefault, origIsDefault: fg.IsDefault,
 				}
-			}
+			})
 			edits := newPendingEdits(databaseCollation(d), loaded,
 				func(e *fgEdit) string { return e.name },
 				func(e *fgEdit) bool { return e.isReadOnly != e.origReadOnly || e.isDefault != e.origIsDefault },
@@ -80,6 +80,7 @@ func pageDatabaseFilegroups(sc *db.ServerConn, dbName string) propPage {
 			}
 
 			nameField := propsheet.Text("New filegroup name", "", 24)
+			nameField.SetValidate(propsheet.NotAdded("filegroup", "Add"))
 			hint := propsheet.Hint()
 			var addBtn, removeBtn *widgets.Button
 			addBtn = widgets.NewButton("Add", func() {
@@ -126,7 +127,7 @@ func pageDatabaseFilegroups(sc *db.ServerConn, dbName string) propPage {
 			// ("Cannot change the properties of empty filegroup"), and a new
 			// one is always empty: the Files page lists only the filegroups
 			// that existed at load. Refused here, or Apply creates the
-			// filegroup and then fails on the toggle (review plan M3).
+			// filegroup and then fails on the toggle.
 			fgRow.ValidateFn = func() error {
 				syncToggles()
 				for _, e := range visible() {

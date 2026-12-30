@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -109,7 +110,7 @@ func (d *NewAGDialog) buildGeneralPage(pf *newAGPrefetch) {
 	contained := agContainedOffered(pf.info)
 
 	dbGridRow, includeRow, commitDatabases := d.databaseRows()
-	replicaRows, commitReplicas := d.replicaRows()
+	replicaRows, commitReplicas := d.replicaRows(choosable)
 
 	d.commitGeneralPage = func() {
 		commitDatabases()
@@ -178,6 +179,12 @@ func validateNewAG(name, clusterType string, replicas []*newAGReplica, existing 
 		if r.endpointURL == "" {
 			return fmt.Errorf("replica %s has no endpoint URL", r.name)
 		}
+		if r.availabilityMode == agConfigurationOnly {
+			if !strings.EqualFold(clusterType, "EXTERNAL") {
+				return fmt.Errorf("only cluster type EXTERNAL takes a %s replica — set the availability mode of %s to one of the commit modes", agConfigurationOnly, r.name)
+			}
+			continue // it has no failover mode
+		}
 		allowed, why := agFailoverModesFor(clusterType)
 		if !slices.ContainsFunc(allowed, func(m string) bool { return strings.EqualFold(m, r.failoverMode) }) {
 			return fmt.Errorf("cluster type %s %s, so %s cannot use failover mode %s — set it to %s",
@@ -212,11 +219,7 @@ func agFailoverModesFor(clusterType string) (allowed []string, why string) {
 func (d *NewAGDialog) databaseRows() (propsheet.Row, propsheet.Row, func()) {
 	headers := []string{"Database name", "In the group"}
 	rowsFor := func() [][]string {
-		rows := make([][]string, len(d.databases))
-		for i, db := range d.databases {
-			rows[i] = []string{db.name, boolStr(db.included)}
-		}
-		return rows
+		return slicex.Map(d.databases, func(db newAGDatabase) []string { return []string{db.name, boolStr(db.included)} })
 	}
 	grid := controls.NewDataGrid()
 	grid.SetData(headers, rowsFor())
@@ -237,6 +240,10 @@ func (d *NewAGDialog) databaseRows() (propsheet.Row, propsheet.Row, func()) {
 		}
 	}
 	reload := propsheet.BindGridDetail(grid, headers, rowsFor, commit, sync)
+	onDetailEdit([]propsheet.Row{includeRow}, func() {
+		commit()
+		redrawGrid(grid, headers, rowsFor())
+	})
 
 	// The inclusions the page opened with: nothing, since the group doesn't exist.
 	// RevertFn needs its own baseline because the state it restores lives on the
@@ -251,12 +258,7 @@ func (d *NewAGDialog) databaseRows() (propsheet.Row, propsheet.Row, func()) {
 	gridRow.DirtyFn = func() bool {
 		commit()
 		reload()
-		for _, db := range d.databases {
-			if db.included {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(d.databases, func(db newAGDatabase) bool { return db.included })
 	}
 	gridRow.RevertFn = func() {
 		d.databases = slices.Clone(baseline)
@@ -266,8 +268,9 @@ func (d *NewAGDialog) databaseRows() (propsheet.Row, propsheet.Row, func()) {
 }
 
 // replicaRows builds the replica grid, its per-replica detail rows, and the
-// add/remove controls.
-func (d *NewAGDialog) replicaRows() ([]propsheet.Row, func()) {
+// add/remove controls. clusterTypeChoosable is whether the instance has a
+// cluster type to choose, without which no replica can be configuration-only.
+func (d *NewAGDialog) replicaRows(clusterTypeChoosable bool) ([]propsheet.Row, func()) {
 	headers := []string{"Server instance", "Role", "Availability mode", "Failover mode",
 		"Seeding mode", "Connections in primary role", "Readable secondary", "Endpoint URL"}
 	rowsFor := func() [][]string {
@@ -279,6 +282,11 @@ func (d *NewAGDialog) replicaRows() ([]propsheet.Row, func()) {
 			}
 			rows[i] = []string{r.name, role, r.availabilityMode, r.failoverMode,
 				r.seedingMode, r.primaryRole, r.secondaryRole, r.endpointURL}
+			if r.availabilityMode == agConfigurationOnly {
+				// Settings kept on the replica in case the mode is changed back,
+				// but none of them is written.
+				rows[i][3], rows[i][4], rows[i][5], rows[i][6] = "—", "—", "—", "—"
+			}
 		}
 		return rows
 	}
@@ -286,13 +294,18 @@ func (d *NewAGDialog) replicaRows() ([]propsheet.Row, func()) {
 	grid.SetData(headers, rowsFor())
 	grid.SetCellCursor(true)
 
-	modeRow := agSelect("Availability mode", agAvailabilityModeItems)
+	modeRow := agSelect("Availability mode", agCommitModeItems)
 	failoverRow := agSelect("Failover mode", agFailoverModeItems)
 	seedingRow := agSelect("Seeding mode", agSeedingModeItems)
 	primaryRoleRow := agSelect("Connections in primary role", agPrimaryRoleItems)
 	secondaryRoleRow := agSelect("Readable secondary", agSecondaryRoleItems)
 	timeoutRow := propsheet.Int("Session timeout", 10, 5, 3600, "s")
 	addNameRow := propsheet.Text("Instance to add", "", 30)
+	addNameRow.SetValidate(propsheet.NotAdded("replica", "Add Replica"))
+
+	enableSettings := func() {
+		agEnableReplicaSettings(modeRow.Value(), failoverRow, seedingRow, primaryRoleRow, secondaryRoleRow)
+	}
 
 	current := -1
 	commit := func() {
@@ -315,14 +328,29 @@ func (d *NewAGDialog) replicaRows() ([]propsheet.Row, func()) {
 			return
 		}
 		r := d.replicas[current]
-		modeRow.SetChoices(agAvailabilityModeItems, r.availabilityMode)
+		// The cluster type is the row above's and may still change, so the mode is
+		// offered on every secondary and validateNewAG holds the two together, as
+		// for the failover modes.
+		modes := agAvailabilityModeItems
+		if r.isPrimary || !clusterTypeChoosable {
+			modes = agCommitModeItems
+		}
+		modeRow.SetChoices(modes, r.availabilityMode)
 		failoverRow.SetChoices(agFailoverModeItems, r.failoverMode)
 		seedingRow.SetChoices(agSeedingModeItems, r.seedingMode)
 		primaryRoleRow.SetChoices(agPrimaryRoleItems, r.primaryRole)
 		secondaryRoleRow.SetChoices(agSecondaryRoleItems, r.secondaryRole)
 		timeoutRow.SetValue(strconv.Itoa(r.sessionTimeout))
+		enableSettings()
 	}
 	reload := propsheet.BindGridDetail(grid, headers, rowsFor, commit, sync)
+	detail := []propsheet.Row{modeRow, failoverRow, seedingRow, primaryRoleRow, secondaryRoleRow, timeoutRow}
+	onDetailEdit(detail, func() {
+		enableSettings()
+		if current >= 0 && current < len(d.replicas) {
+			previewEdit(d.replicas[current], commit, func() { redrawGrid(grid, headers, rowsFor()) })
+		}
+	})
 
 	addBtn := widgets.NewButton("Add Replica", func() {
 		commit()
@@ -364,17 +392,22 @@ func (d *NewAGDialog) replicaRows() ([]propsheet.Row, func()) {
 		reload()
 	}
 
-	return []propsheet.Row{
+	rows := []propsheet.Row{
 		propsheet.Section("Availability replicas"),
 		gridRow,
 		propsheet.Section("Selected replica"),
-		modeRow, failoverRow, seedingRow, primaryRoleRow, secondaryRoleRow, timeoutRow,
+	}
+	rows = append(rows, detail...)
+	if clusterTypeChoosable {
+		rows = append(rows, propsheet.Note("CONFIGURATION_ONLY makes a secondary a witness: it stores the group's configuration and no databases, and has only a session timeout to set. It needs cluster type EXTERNAL."))
+	}
+	return append(rows,
 		propsheet.Section("Add a replica"),
 		addNameRow,
 		propsheet.Buttons(addBtn, removeBtn),
 		propsheet.Note("A replica is reached with its own saved connection; one without is offered a Connect prompt pre-filled from this connection. It must already have a started database mirroring endpoint that this instance can connect to."),
 		propsheet.Note("AUTOMATIC seeding copies the databases over the endpoint; the secondary is granted CREATE ANY DATABASE for it. MANUAL means restoring each database there WITH NORECOVERY and joining it afterwards."),
-	}, commit
+	), commit
 }
 
 // addReplica resolves an instance name to a replica: connect to it (with its
@@ -426,11 +459,12 @@ func (d *NewAGDialog) buildBackupPage(pf *newAGPrefetch) {
 
 	headers := []string{"Server instance", "Backup priority", "Excluded"}
 	rowsFor := func() [][]string {
-		rows := make([][]string, len(d.replicas))
-		for i, r := range d.replicas {
-			rows[i] = []string{r.name, strconv.Itoa(r.backupPriority), boolStr(r.backupPriority == 0)}
-		}
-		return rows
+		return slicex.Map(d.replicas, func(r *newAGReplica) []string {
+			if r.availabilityMode == agConfigurationOnly {
+				return []string{r.name, "—", boolStr(true)} // it has no databases to back up
+			}
+			return []string{r.name, strconv.Itoa(r.backupPriority), boolStr(r.backupPriority == 0)}
+		})
 	}
 	grid := controls.NewDataGrid()
 	grid.SetData(headers, rowsFor())
@@ -451,9 +485,15 @@ func (d *NewAGDialog) buildBackupPage(pf *newAGPrefetch) {
 		current = grid.SelectedRow()
 		if current >= 0 && current < len(d.replicas) {
 			priorityRow.SetValue(strconv.Itoa(d.replicas[current].backupPriority))
+			agEnableReplicaSettings(d.replicas[current].availabilityMode, priorityRow)
 		}
 	}
 	reload := propsheet.BindGridDetail(grid, headers, rowsFor, commit, sync)
+	onDetailEdit([]propsheet.Row{priorityRow}, func() {
+		if current >= 0 && current < len(d.replicas) {
+			previewEdit(d.replicas[current], commit, func() { redrawGrid(grid, headers, rowsFor()) })
+		}
+	})
 
 	// Priorities are keyed by replica name rather than snapshotted as a slice,
 	// unlike the General page's baseline: the replica list belongs to that page,

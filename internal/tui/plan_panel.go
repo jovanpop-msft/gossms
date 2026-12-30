@@ -4,6 +4,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/showplan"
 	"github.com/radix29/gossms/internal/tui/planview"
+	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/layout"
 )
@@ -14,10 +15,10 @@ import (
 // from the same query panel. Unlike DetailBrowser it's an ordinary closable panel
 // (no Closable() override), so it gets the tab bar's [x] like a Query window.
 type PlanPanel struct {
-	rect     core.Rect
+	app      *App
 	title    string
 	planView *planview.PlanView
-	active   bool
+	frame    *layout.TitleFrame
 
 	// filePath is the .sqlplan this panel was opened from, and where Save writes
 	// back without prompting. Empty for a plan that came from a query.
@@ -41,9 +42,9 @@ func NewPlanPanel(app *App, title string, plan *showplan.Plan) *PlanPanel {
 		app.openQueryWithText(sc, database, script)
 	}
 	v.SetPlan(plan)
-	pp := new(PlanPanel{title: title, planView: v})
-	v.OnContextMenu = func(x, y int) { app.showPlanContextMenu(x, y, pp) }
-	v.OnTextContextMenu = func(x, y int) { app.showClipboardMenu(v, x, y) }
+	pp := new(PlanPanel{app: app, title: title, planView: v, frame: layout.NewTitleFrame(v)})
+	v.OnContextMenu = func(x, y int, items []controls.MenuItem) { app.showPlanContextMenu(x, y, pp, items...) }
+	v.OnTextContextMenu = app.showClipboardMenu
 	return pp
 }
 
@@ -58,25 +59,25 @@ func (pp *PlanPanel) PlanXML() string {
 	return ""
 }
 
-// SetBounds positions the panel, reserving the first row for the title bar.
+// SetBounds positions the panel.
 func (pp *PlanPanel) SetBounds(x, y, w, h int) {
-	pp.rect = core.Rect{X: x, Y: y, W: w, H: h}
-	pp.planView.SetBounds(x, y+1, w, h-1)
+	pp.frame.SetBounds(x, y, w, h)
 }
 
-// SetActive marks this panel focused (affects title bar colour).
-func (pp *PlanPanel) SetActive(v bool) {
-	pp.active = v
-	pp.planView.SetActive(v)
-}
+// SetActive applies the workspace focus to the panel.
+func (pp *PlanPanel) SetActive(v bool) { pp.frame.SetActive(v) }
 
 // Draw renders the title bar and the wrapped PlanView.
 func (pp *PlanPanel) Draw(s tcell.Screen) {
-	layout.DrawTitleBar(s, pp.rect, pp.title, pp.active, "")
-	pp.planView.Draw(s)
-	// Drawn last — see the "overlays drawn last" rule in ~/go/tuikit/ARCHITECTURE.md § Overlays.
-	pp.planView.DrawOverlay(s)
+	pp.DrawContent(s)
+	pp.DrawOverlay(s)
 }
+
+func (pp *PlanPanel) DrawContent(s tcell.Screen) {
+	pp.frame.DrawContent(s, pp.title)
+}
+
+func (pp *PlanPanel) DrawOverlay(s tcell.Screen) { pp.frame.DrawOverlay(s) }
 
 // HandleKey delegates to the wrapped PlanView.
 func (pp *PlanPanel) HandleKey(ev *tcell.EventKey) bool { return pp.planView.HandleKey(ev) }
@@ -87,6 +88,7 @@ func (pp *PlanPanel) HandleMouse(ev *tcell.EventMouse) bool { return pp.planView
 // OverlayActive implements layout.OverlayPanel (PlanView's summary popup).
 func (pp *PlanPanel) OverlayActive() bool { return pp.planView.OverlayActive() }
 
-// FocusedClipboardTarget implements core.ClipboardHost: the wrapped PlanView,
-// whose text views are the panel's only copyable content.
-func (pp *PlanPanel) FocusedClipboardTarget() core.ClipboardTarget { return pp.planView }
+// FocusedClipboardTarget implements core.ClipboardHost for the current plan child.
+func (pp *PlanPanel) FocusedClipboardTarget() core.ClipboardTarget {
+	return pp.planView.FocusedClipboardTarget()
+}

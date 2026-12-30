@@ -2,9 +2,11 @@ package tui
 
 import (
 	"errors"
+	"github.com/radix29/tuikit/tuikittest"
 	"strings"
 	"testing"
 
+	"github.com/gdamore/tcell/v3"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gosmo/gosmotest"
 	"github.com/radix29/tuikit/widgets"
@@ -15,22 +17,25 @@ import (
 // selectedAction touch nothing else, which is what makes the whole encoder
 // reachable without a connection.
 func backupForm(dbName string) *BackupDialog {
-	d := &BackupDialog{}
+	d := NewBackupDialog(nil)
 	d.ddDatabase = widgets.NewDropDown("Database: ", []string{dbName}, 40)
-	d.rbType = widgets.NewRadioBox("Backup Type:", []string{"Full", "Differential", "Transaction Log"})
+	d.databaseChoice = widgets.BindDropDown(d.ddDatabase, []string{dbName}, nil)
+	d.rbType = widgets.NewRadioBox("Backup Type:", nil)
+	d.typeChoice = widgets.BindRadioBox(d.rbType,
+		[]gosmo.BackupAction{gosmo.BackupActionDatabase, gosmo.BackupActionDifferential, gosmo.BackupActionLog}, backupTypeLabel)
 	d.fDest = widgets.NewInputField("", 40, false)
 	d.btnBrowse = widgets.NewButton("Browse", nil)
-	d.ddCompress = widgets.NewDropDown("Compression: ", compressItems(""), 38)
+	d.ddCompress = widgets.NewDropDown("Compression: ", nil, 38)
+	d.compressionChoice = widgets.BindDropDown(d.ddCompress,
+		[]int{compressServerDefault, compressOn, compressOff}, d.compressionLabel)
 	d.cbVerify = widgets.NewCheckBox("Verify backup after completion")
 	d.cbChecksum = widgets.NewCheckBox("Use backup checksum")
 	d.cbCopyOnly = widgets.NewCheckBox("Copy-only backup")
 	return d
 }
 
-// The Backup Type radio's index is the only record of which gosmo action it
-// means, and nothing else states the mapping — so a reordered radio would
-// keep working in every round-trip while the user picks "Differential" and
-// gets a full backup. Naming the pairs is what catches it.
+// The visible option and the emitted action must agree, not just round-trip
+// through the same mapping. Naming the pairs catches swapped labels.
 func TestBackupTypeRadioMatchesItsAction(t *testing.T) {
 	want := []struct {
 		label  string
@@ -57,6 +62,42 @@ func TestBackupTypeRadioMatchesItsAction(t *testing.T) {
 		if got := backupTypeLabel(w.action); got != w.label {
 			t.Errorf("backupTypeLabel(%v) = %q, want %q", w.action, got, w.label)
 		}
+	}
+}
+
+func TestBackupRadioBindingUsesOfferedActionsForSQLAndEligibility(t *testing.T) {
+	d := backupForm("AppDB")
+	d.typeChoice.SetValues([]gosmo.BackupAction{
+		gosmo.BackupActionLog, gosmo.BackupActionDatabase, gosmo.BackupActionDifferential,
+	})
+	d.fDest.SetValue(`E:\backups\AppDB.trn`)
+	stmt, err := (&gosmo.Server{}).BuildBackupStatement(d.currentOptions())
+	if err != nil || !strings.Contains(stmt, "BACKUP LOG [AppDB]") {
+		t.Fatalf("first offered log action built %q, %v", stmt, err)
+	}
+	if dest := d.autoDest(); !strings.Contains(dest, "_LOG_") || !strings.HasSuffix(dest, ".trn") {
+		t.Fatalf("log action generated destination %q", dest)
+	}
+	d.dbFacts = map[string]backupDBFacts{
+		"AppDB": {db: &gosmo.Database{Name: "AppDB", RecoveryModel: gosmo.RecoveryModelSimple}},
+	}
+	d.applyTypeRules()
+	if d.selectedAction() != gosmo.BackupActionDatabase || d.rbType.Selected() != 1 ||
+		d.typeChoice.OptionEnabled(gosmo.BackupActionLog) || !d.typeChoice.OptionEnabled(gosmo.BackupActionDatabase) ||
+		d.status != typeHintSimple {
+		t.Fatal("SIMPLE recovery gated or pinned by radio position instead of backup action")
+	}
+	d.rbType.Focus(true)
+	if !d.rbType.HandleKey(key(tcell.KeyDown)) || !d.rbType.HandleKey(tuikittest.Rune(' ')) || d.selectedAction() != gosmo.BackupActionDifferential {
+		t.Fatal("actual radio navigation did not choose the offered differential action")
+	}
+	d.rbType.HandleKey(key(tcell.KeyUp))
+	d.rbType.HandleKey(tuikittest.Rune(' '))
+	if d.rbType.HandleKey(key(tcell.KeyUp)) {
+		t.Fatal("disabled log option consumed the upper boundary")
+	}
+	if dest := d.autoDest(); !strings.Contains(dest, "_FULL_") || !strings.HasSuffix(dest, ".bak") {
+		t.Fatalf("fallback Full generated destination %q", dest)
 	}
 }
 
@@ -169,25 +210,6 @@ func TestBackupBlankDestinationYieldsNoDevice(t *testing.T) {
 	d.fDest.SetValue(`  C:\backups\AppDB.bak  `)
 	if got := d.currentOptions().Devices; len(got) != 1 || got[0].String() != `C:\backups\AppDB.bak` {
 		t.Errorf("a padded path produced %q, want it trimmed", got)
-	}
-}
-
-// The progress view's buttons change once the task finishes: a running
-// backup can be hidden or cancelled, a finished one only closed. Offering
-// "Cancel Backup" on a finished task cancels a context nothing is listening
-// to and leaves the user thinking the backup was stopped.
-func TestBackupProgressButtonsFollowTheTask(t *testing.T) {
-	d := &BackupDialog{}
-	if got := d.progressButtons(); len(got) != 2 {
-		t.Errorf("with no task at all: %q, want the running pair", got)
-	}
-	d.task = &Task{}
-	if got, want := strings.Join(d.progressButtons(), ","), "Hide,Cancel Backup"; got != want {
-		t.Errorf("running task buttons = %q, want %q", got, want)
-	}
-	d.task.Done = true
-	if got, want := strings.Join(d.progressButtons(), ","), "Close"; got != want {
-		t.Errorf("finished task buttons = %q, want %q", got, want)
 	}
 }
 
@@ -335,6 +357,7 @@ func TestBackupCompressionPinnedOnExpressAndWeb(t *testing.T) {
 			if d.ddCompress.Enabled() {
 				t.Error("the Compression dropdown is enabled on an edition that refuses it")
 			}
+
 			if d.ddCompress.Selected() != compressServerDefault {
 				t.Errorf("selected %d, want the server default", d.ddCompress.Selected())
 			}
@@ -346,5 +369,30 @@ func TestBackupCompressionPinnedOnExpressAndWeb(t *testing.T) {
 				t.Errorf("statement carries a compression clause on %s:\n%s", tc.name, stmt)
 			}
 		})
+	}
+}
+
+func TestBackupCompressionBindingUsesOfferedIdentityAcrossRelabel(t *testing.T) {
+	d := backupForm("AppDB")
+	d.fDest.SetValue(`C:\backups\AppDB.bak`)
+	d.compressionChoice.SetValues([]int{compressOn, compressOff, compressServerDefault})
+	d.ddCompress.Focus(true)
+	d.ddCompress.HandleKey(key(tcell.KeyF4))
+	d.ddCompress.HandleKey(key(tcell.KeyDown))
+	d.compressionDefault = "on"
+	d.compressionChoice.RefreshLabels()
+	stmt, err := (&gosmo.Server{}).BuildBackupStatement(d.currentOptions())
+	if err != nil || !strings.Contains(stmt, "NO_COMPRESSION") {
+		t.Fatalf("relabel or reordered options changed the offered compression: %s, %v", stmt, err)
+	}
+	d.compressionChoice.Select(compressServerDefault)
+	if d.ddCompress.Value() != compressDefaultLabel+" (on)" || d.currentOptions().Compression != nil {
+		t.Fatal("updated server default label changed its no-clause meaning")
+	}
+	d.databaseChoice.SetValues([]string{"OtherDB", "AppDB"})
+	d.databaseChoice.Select("AppDB")
+	d.setDatabaseItems([]string{"FirstDB", "OtherDB"})
+	if d.currentOptions().Database != "AppDB" {
+		t.Fatal("a missing offered database silently retargeted the backup")
 	}
 }

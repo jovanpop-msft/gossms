@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,11 +11,13 @@ import (
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/dashboard"
+	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/theme"
 )
 
-// The Instance tab reads Azure-only views, so these tests ask which connections
-// see it. The tab bar is a filtered slice, scroll arrays stay amTabCount-sized,
-// and setTab is the gate (docs/decisions.md § Azure SQL Managed Instance).
+// The Instance tab reads MI views, so these tests ask which connections see it.
+// The tab bar is a filtered slice, scroll arrays stay amTabCount-sized,
+// and setTab is the gate (docs/decisions.md § Activity Monitor).
 
 // newAzureActivityMonitor is newTestActivityMonitor against a Managed Instance;
 // the fake answers a real MI's connect-time row.
@@ -34,11 +38,9 @@ func tabLabels(am *ActivityMonitor) []string {
 	return out
 }
 
-// The tab exists only on Azure; elsewhere gosmo refuses all its reads, so it
-// could only show an error.
-func TestInstanceTabIsOfferedOnlyOnAzure(t *testing.T) {
+func TestInstanceTabIsOfferedOnlyOnManagedInstance(t *testing.T) {
 	onPrem := newTestActivityMonitor(100, 40)
-	want := []string{"History", "Sample", "TempDB", "Sessions", "Block"}
+	want := []string{"History", "Sample", "TempDB", "Waits", "Sessions", "Block"}
 	if got := tabLabels(onPrem); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("on-premises tabs = %v, want %v", got, want)
 	}
@@ -48,7 +50,30 @@ func TestInstanceTabIsOfferedOnlyOnAzure(t *testing.T) {
 
 	azure := newAzureActivityMonitor(t, 100, 40)
 	if got := tabLabels(azure); strings.Join(got, ",") != strings.Join(append(want, "Instance"), ",") {
-		t.Errorf("Managed Instance tabs = %v, want the on-premises five plus Instance", got)
+		t.Errorf("Managed Instance tabs = %v, want the on-premises tabs plus Instance", got)
+	}
+	rows := amRender(azure, 100, 40)
+	if !strings.Contains(rows[azure.tabBar().Bounds().Y], "Instance") {
+		t.Fatal("Instance tab was not painted on Managed Instance")
+	}
+	for _, edition := range []int{5, 6, 12} {
+		t.Run(fmt.Sprint(edition), func(t *testing.T) {
+			sc, _ := newGConnOnAzure(t, edition)
+			am := NewActivityMonitor(newTestApp(), sc)
+			t.Cleanup(am.Close)
+			am.SetBounds(0, 0, 120, 40)
+			if got := tabLabels(am); !slices.Equal(got, want) {
+				t.Fatalf("tabs = %v, want %v", got, want)
+			}
+			rows := amRender(am, 120, 40)
+			if strings.Contains(rows[am.tabBar().Bounds().Y], "Instance") {
+				t.Fatal("Instance tab was painted on a non-MI Azure connection")
+			}
+			am.setTab(amTabInstance)
+			if am.tab != amTabHistory {
+				t.Fatal("setTab accepted a withheld Instance tab")
+			}
+		})
 	}
 }
 
@@ -81,7 +106,7 @@ func TestTabCyclingVisitsEveryVisibleTabAndNoOther(t *testing.T) {
 			seen := make([]amTab, 0, len(want))
 			for range want {
 				seen = append(seen, am.tab)
-				am.stepTab(1)
+				am.tabBar().Step(1, true)
 			}
 			if am.tab != want[0] {
 				t.Errorf("a full cycle ended on %q, not back at %q",
@@ -93,7 +118,7 @@ func TestTabCyclingVisitsEveryVisibleTabAndNoOther(t *testing.T) {
 				}
 			}
 			// And backwards, where a modulo off-by-one shows first.
-			am.stepTab(-1)
+			am.tabBar().Step(-1, true)
 			if am.tab != want[len(want)-1] {
 				t.Errorf("Backtab from the first tab landed on %q, want the last (%q)",
 					amTabLabels[am.tab], amTabLabels[want[len(want)-1]])
@@ -250,8 +275,7 @@ func TestInstanceLimitRowsNameBothLayers(t *testing.T) {
 	}
 }
 
-// The poller never starts off Azure, where every read is refused.
-func TestInstancePollerDoesNotStartOffAzure(t *testing.T) {
+func TestInstancePollerDoesNotStartWithoutManagedInstance(t *testing.T) {
 	am := newTestActivityMonitor(100, 40)
 	am.feedConn = &db.ServerConn{}
 	am.startInstancePoller()
@@ -260,6 +284,18 @@ func TestInstancePollerDoesNotStartOffAzure(t *testing.T) {
 	}
 	if am.inst.started {
 		t.Error("the Instance feed reports a started collector")
+	}
+	for _, edition := range []int{3, 5, 6, 12} {
+		t.Run(fmt.Sprint(edition), func(t *testing.T) {
+			sc, _ := newGConnOnAzure(t, edition)
+			am := NewActivityMonitor(newTestApp(), sc)
+			t.Cleanup(am.Close)
+			am.feedConn = sc
+			am.startInstancePoller()
+			if am.inst.runner != nil || am.inst.started || am.inst.done != nil {
+				t.Fatal("Instance poller started on a non-MI connection")
+			}
+		})
 	}
 }
 
@@ -289,5 +325,125 @@ func TestInstanceDashboardDrawsBeforeItsFirstTick(t *testing.T) {
 	}
 	if !amRowsContain(bottom, "No limits reported yet.") {
 		t.Error("an empty limits grid says nothing about being empty")
+	}
+}
+
+func TestInstanceFactsStayPassiveThroughAppScrollResizeAndReplacement(t *testing.T) {
+	saved := *theme.Active()
+	t.Cleanup(func() { theme.SetPalette(saved) })
+	a, screen := newStatusTestApp(t, 200, 36)
+	a.setScreen(&reviewResizeScreen{screen})
+	sc, _ := newGConnOnAzureMI(t)
+	am := NewActivityMonitor(a, sc)
+	t.Cleanup(am.Close)
+	am.blk.conn, am.sess.conn = sc, sc
+	a.panels.SetActiveIndex(a.panels.AddPanel(am))
+	a.focusPanels()
+	a.modals.Sync()
+	a.layoutAll()
+	a.draw()
+	bar := am.group.BarView()
+	segments := bar.Segments()
+	if !strings.Contains(screen.Row(bar.Bounds().Y), "Instance") {
+		t.Fatal("Managed Instance tab was not actually painted")
+	}
+	target := segments[len(segments)-1][0]
+	a.handleMouse(tcell.NewEventMouse(target.X, bar.Bounds().Y, tcell.Button1, 0))
+	a.handleMouse(tcell.NewEventMouse(target.X, bar.Bounds().Y, tcell.ButtonNone, 0))
+	if am.tab != amTabInstance {
+		t.Fatal("App click did not activate the real Instance page")
+	}
+	sample := amInstanceSample{
+		At:         time.Date(2026, 12, 18, 19, 0, 0, 0, time.UTC),
+		Governance: &gosmo.InstanceResourceGovernance{CapCPU: 100, MaxWorkerThreads: 1220},
+		JobObject:  &gosmo.OSJobObject{MemoryLimitMB: 20892, ReadOperationCount: 12345, WriteOperationCount: 67890},
+	}
+	am.applyInstanceSample(sample)
+	checkFacts := func() {
+		t.Helper()
+		a.handleKey(tcell.NewEventKey(tcell.KeyEnd, "", 0))
+		a.draw()
+		for _, label := range []string{"INSTANCE LIMITS", "Instance CPU cap", "Max worker threads", "Job memory limit", "Working set limit", "Job IO writes"} {
+			if _, _, ok := screen.Find(label); !ok {
+				t.Fatalf("populated App is missing %q:\n%s", label, screen.Snapshot())
+			}
+		}
+		for label, value := range map[string]string{
+			"Instance CPU cap": "100 %", "Max worker threads": "1,220",
+			"Job memory limit": "20,892 MB", "Working set limit": "not set", "Job IO writes": "67,890",
+		} {
+			x, y, _ := screen.Find(label)
+			if got := strings.TrimSpace(screen.Text(x+30, y, 17)); got != value {
+				t.Fatalf("%s = %q, want %q", label, got, value)
+			}
+			if _, style, _ := screen.Get(x, y); style != theme.StylePanel().Foreground(theme.Active().TextDim) {
+				t.Fatalf("%s reused a previous label palette", label)
+			}
+			if _, style, _ := screen.Get(x+30, y); style != theme.StylePanel() {
+				t.Fatalf("%s reused a previous value palette", label)
+			}
+		}
+		if a.activeClipboardTarget() != nil {
+			t.Fatal("passive facts acquired a clipboard target")
+		}
+	}
+	for _, palette := range []theme.Palette{theme.Default, theme.Light, theme.Default} {
+		theme.SetPalette(palette)
+		checkFacts()
+	}
+	x, y, _ := screen.Find("Instance CPU cap")
+	before := am.viewport().Y
+	a.handleMouse(tcell.NewEventMouse(x, y, tcell.WheelUp, 0))
+	if am.viewport().Y >= before {
+		t.Fatal("wheel over a fact did not scroll the parent canvas")
+	}
+	for _, size := range []core.Rect{{W: 100, H: 25}, {W: 20, H: 8}, {W: 200, H: 36}} {
+		screen.SetSize(size.W, size.H)
+		a.handleEvent(tcell.NewEventResize(size.W, size.H))
+		a.draw()
+		if am.tab != amTabInstance || a.activeClipboardTarget() != nil {
+			t.Fatal("resize changed the passive page's identity or capabilities")
+		}
+		if size.W == 100 {
+			a.handleKey(tcell.NewEventKey(tcell.KeyEnd, "", 0))
+			a.draw()
+			x, y, ok := screen.Find("Instance CPU cap")
+			if !ok || strings.TrimSpace(screen.Text(x+30, y, 5)) != "100 %" {
+				t.Fatal("narrow viewport lost the first fact")
+			}
+			for range 50 {
+				before := am.viewport().X
+				a.handleKey(tcell.NewEventKey(tcell.KeyRight, "", 0))
+				if am.viewport().X == before {
+					break
+				}
+			}
+			a.draw()
+			x, y, ok = screen.Find("Job IO writes")
+			if am.viewport().X == 0 || !ok || strings.TrimSpace(screen.Text(x+30, y, 6)) != "67,890" {
+				t.Fatal("parent horizontal keys could not reach the last fact")
+			}
+			a.handleKey(tcell.NewEventKey(tcell.KeyHome, "", 0))
+		}
+	}
+	checkFacts()
+	am.applyInstanceSample(amInstanceSample{At: sample.At, Governance: sample.Governance})
+	a.draw()
+	if !strings.Contains(screen.Snapshot(), "Instance CPU cap") ||
+		strings.Contains(screen.Snapshot(), "Job memory limit") {
+		t.Fatal("partial replacement did not retire the missing source's facts")
+	}
+	am.applyInstanceSample(amInstanceSample{At: sample.At.Add(time.Second)})
+	a.draw()
+	if !strings.Contains(screen.Snapshot(), "No limits reported yet.") ||
+		strings.Contains(screen.Snapshot(), "Job memory limit") {
+		t.Fatal("empty replacement did not retire the old facts")
+	}
+	sample.JobObject.MemoryLimitMB = 4096
+	am.applyInstanceSample(sample)
+	a.draw()
+	x, y, ok := screen.Find("Job memory limit")
+	if !ok || strings.TrimSpace(screen.Text(x+30, y, 17)) != "4,096 MB" {
+		t.Fatal("replacement did not rebuild the native facts from the new values")
 	}
 }

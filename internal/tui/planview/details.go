@@ -2,98 +2,144 @@ package planview
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/showplan"
+	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/propsheet"
 	"github.com/radix29/tuikit/theme"
 )
 
-// detailsHeaderText builds a details header's title plus right-aligned scroll
-// indicator, shared by the Tree tab's "Operator Details" and the Plan tab's
-// "Properties".
-func detailsHeaderText(title string, w int, canUp, canDown bool) string {
-	var indicator string
-	switch {
-	case canUp && canDown:
-		indicator = "Scroll ▲▼"
-	case canUp:
-		indicator = "Scroll ▲"
-	case canDown:
-		indicator = "Scroll ▼"
-	default:
-		return title
-	}
-	pad := w - core.DisplayWidth(title) - core.DisplayWidth(indicator)
-	if pad < 1 {
-		return title
-	}
-	return title + strings.Repeat(" ", pad) + indicator
+const additionalAttributes = "XML attributes"
+
+// closeButtonLabel is the Operator Properties header's close action, the
+// pane-local counterpart of Object Explorer's [x].
+const closeButtonLabel = "[x]"
+
+// paneHeader is a Properties or Summary caption row; action, when non-empty,
+// is the right-aligned button label.
+func paneHeader(rect core.Rect, title, action string) controls.HeaderBar {
+	header := controls.HeaderBar{Left: title, LeftStyle: theme.StyleMenuBar(), ActionLabel: action}
+	header.SetBounds(rect.X, rect.Y, rect.W, rect.H)
+	return header
 }
 
-// drawDetailsHeader renders a details-style pane's title row.
-func drawDetailsHeader(s tcell.Screen, rect core.Rect, title string, canUp, canDown bool) {
-	if rect.H == 0 {
-		return
+// drawPaneHeader paints a Properties or Summary caption row.
+func drawPaneHeader(s tcell.Screen, rect core.Rect, title, action string) {
+	header := paneHeader(rect, title, action)
+	header.Draw(s)
+}
+
+// detailsHeader is the Operator Properties caption row; its [x] action hides
+// the pane. Draw and the mouse route share it, so the press lands on the
+// button that was drawn.
+func (p *operatorPage) detailsHeader() *controls.HeaderBar {
+	header := paneHeader(p.detailsHeaderRect, "Operator Properties", closeButtonLabel)
+	header.OnAction = func() { p.view.setPropertiesShown(false) }
+	return &header
+}
+
+func (v *PlanView) releaseDetailsMouse() {
+	v.operators.details.CancelMouseDrag()
+	if zone, held := v.operators.drag.Owner(); held && zone == pzDetails {
+		v.operators.drag.Cancel()
 	}
-	hs := theme.StyleMenuBar()
-	core.FillRect(s, rect, ' ', hs)
-	core.DrawTextClipped(s, rect.X+1, rect.Y, rect.W-2, hs, detailsHeaderText(title, rect.W-2, canUp, canDown))
 }
 
-// scrollDetails shifts the Operator Details pane's scroll offset by delta
-// rows, clamped to the current selection's line count.
-func (v *PlanView) scrollDetails(delta int) {
-	n := v.selectedNode()
-	total := len(detailLines(n, v.currentStatement(), v.liveCountersPtr(n)))
-	v.detailsPane.ScrollBy(delta, total, v.detailsContentRect.H)
+func (v *PlanView) currentDetails() []showplan.KV {
+	return detailKVs(v.selectedNode(), v.currentStatement(), v.liveCountersPtr(v.selectedNode()), v.liveOn)
 }
 
-// scrollBottomProps shifts the bottom Properties scroll by delta rows, clamped
-// to its (Warnings-inclusive) row count; mirrors scrollDetails.
-func (v *PlanView) scrollBottomProps(delta int) {
-	total := len(nodePropsForDisplay(v.selectedNode()))
-	v.propsPane.ScrollBy(delta, total, v.bottomRect.H)
-}
-
-// drawDetails renders n's aligned key/value lines in pane, shared by the Tree
-// tab's right pane and the Plan tab's strip. live is n's live counters, else
-// nil (see detailKVs).
-func drawDetails(s tcell.Screen, rect core.Rect, pane *core.LinePane, n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters) {
-	bg := theme.StylePanel()
-	if n == nil {
-		pane.DrawEmpty(s, rect, bg, "(no operator selected)")
-		return
-	}
-	lines := detailLines(n, st, live)
-	pane.Draw(s, rect, bg, lines, func(i int) tcell.Style {
-		if strings.HasPrefix(lines[i], "Warnings") && len(n.Warnings) > 0 {
-			return warningStyle()
+func (v *PlanView) rebuildDetails() {
+	v.releaseDetailsMouse()
+	var rows []propsheet.Row
+	v.detailRows = nil
+	for _, kv := range v.currentDetails() {
+		if kv.Key == additionalAttributes {
+			rows = append(rows, propsheet.Section(additionalAttributes))
+			v.detailRows = append(v.detailRows, nil)
+		} else {
+			row := propsheet.Static(kv.Key, kv.Value)
+			rows = append(rows, row)
+			v.detailRows = append(v.detailRows, row)
 		}
-		return bg
-	})
+	}
+	v.operators.details = propsheet.NewForm(rows...)
+	v.operators.details.SetAutoLabelWidth(true)
+	v.operators.details.SetFrameRight(true)
+	v.operators.details.SetPane(true)
+	v.operators.layoutDetails()
 }
 
-// warningStyle is a Warnings row's style on the panel background.
-func warningStyle() tcell.Style {
-	pal := theme.Active()
-	return tcell.StyleDefault.Background(pal.PanelBg).Foreground(pal.Warning)
+func (v *PlanView) refreshDetails() {
+	kvs := v.currentDetails()
+	if len(kvs) != len(v.detailRows) {
+		v.rebuildDetails()
+		return
+	}
+	for i, kv := range kvs {
+		row := v.detailRows[i]
+		if row == nil && kv.Key == additionalAttributes {
+			continue
+		}
+		if row == nil || row.Label() != kv.Key {
+			v.rebuildDetails()
+			return
+		}
+		row.SetValue(kv.Value)
+	}
 }
 
-// detailKVs builds n's ordered key/value pairs, matching SSMS's Properties grid.
-// st supplies the statement-level Memory Grant, shown only on the root operator
-// as SSMS does. live, when non-nil, adds a Live block after the estimates and
-// stands in for the Actual figures, which in an in-flight plan are a partial
-// snapshot older than the counters.
-func detailKVs(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters) []showplan.KV {
+func (v *PlanView) drawDetails(s tcell.Screen) {
+	v.operators.details.Draw(s)
+	v.operators.detailsHeader().Draw(s)
+	v.operators.split.Draw(s)
+}
+
+func metricText(value int64, presence showplan.MetricPresence, unit string) string {
+	if presence == showplan.MetricUnavailable {
+		return "—"
+	}
+	text := strconv.FormatInt(value, 10) + unit
+	if presence == showplan.MetricPartial {
+		text += " (partial)"
+	}
+	return text
+}
+
+// Only direct RelOp attributes have proven identity. Equal flattened keys from
+// operator/Object elements must not disappear behind a friendly field.
+var relOpAliases = map[string]string{
+	"NodeId": "Node ID", "PhysicalOp": "Physical Operator", "LogicalOp": "Logical Operator",
+	"EstimateRows": "Est. Rows", "EstimateIO": "Est. I/O", "EstimateCPU": "Est. CPU",
+	"EstimatedTotalSubtreeCost": "Est. Subtree Cost", "AvgRowSize": "Est. Row Size",
+	"EstimateRebinds": "Est. Rebinds", "EstimateRewinds": "Est. Rewinds",
+	"EstimatedRowsRead": "Est. Rows Read", "Parallel": "Parallel",
+}
+
+// shortAttr abbreviates the long camel-case XML attribute names shown under
+// the XML attributes heading (EstimateRowsWithoutRowGoal -> Est.RowsW/oRowGoal)
+// so they don't widen the label column.
+var shortAttr = strings.NewReplacer(
+	"Estimated", "Est.", "Estimate", "Est.", "Without", "W/o", "Execution", "Exec.", "Optimization", "Opt.",
+	"Cardinality", "Card.", "Parameter", "Param.", "Statistics", "Stats",
+	"Memory", "Mem.", "Maximum", "Max", "Minimum", "Min",
+)
+
+func detailKVs(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters, liveOn bool) []showplan.KV {
+	if n == nil {
+		return nil
+	}
 	var kvs []showplan.KV
-	add := func(k, v string) { kvs = append(kvs, showplan.KV{Key: k, Value: v}) }
-
+	add := func(k, value string) { kvs = append(kvs, showplan.KV{Key: k, Value: value}) }
 	add("Physical Operator", n.PhysicalOp)
 	if n.LogicalOp != "" {
 		add("Logical Operator", n.LogicalOp)
 	}
+	add("Node ID", strconv.Itoa(n.ID))
 	if st != nil {
 		add("Cost %", fmt.Sprintf("%.1f%%", n.Cost(st.SubTreeCost)*100))
 	}
@@ -109,106 +155,118 @@ func detailKVs(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCoun
 	if n.SeekPredicate != "" {
 		add("Seek Predicate", n.SeekPredicate)
 	}
-	add("Estimated Rows", formatCount(n.EstRows))
+	add("Est. Rows", strconv.FormatFloat(n.EstRows, 'g', -1, 64))
+	add("Est. I/O", strconv.FormatFloat(n.EstIO, 'g', -1, 64))
+	add("Est. CPU", strconv.FormatFloat(n.EstCPU, 'g', -1, 64))
 	rt := n.Runtime
-	if live != nil {
+	if liveOn {
 		rt = nil
-	}
-	if rt != nil {
-		add("Actual Rows", fmt.Sprintf("%d", n.Runtime.Rows))
-	}
-	add("Estimated I/O", fmt.Sprintf("%.2f", n.EstIO))
-	add("Estimated CPU", fmt.Sprintf("%.2f", n.EstCPU))
-	if live != nil {
-		kvs = append(kvs, liveKVs(*live)...)
-	}
-	if rt != nil {
-		add("Actual CPU", fmt.Sprintf("%d ms", n.Runtime.CPUMS))
-		add("Actual Duration", fmt.Sprintf("%d ms", n.Runtime.ElapsedMS))
-	}
-	if st != nil && st.Root == n && st.MemoryGrant != nil {
-		add("Memory Grant", fmt.Sprintf("%d KB", st.MemoryGrant.GrantedKB))
-	}
-	if n.Parallel {
-		threads := ""
-		switch {
-		case live != nil && live.Threads > 0:
-			threads = fmt.Sprintf(" (%d threads)", live.Threads)
-		case rt != nil && rt.Threads > 0:
-			threads = fmt.Sprintf(" (%d threads)", rt.Threads)
+		if live != nil {
+			kvs = append(kvs, liveKVs(*live)...)
+		} else {
+			for _, label := range []string{"Live State", "Live Rows", "Live Elapsed", "Live CPU", "Live Logical Reads"} {
+				add(label, "—")
+			}
 		}
-		add("Parallel", "Yes"+threads)
-	} else {
-		add("Parallel", "No")
 	}
+	if rt != nil {
+		add("Actual Rows", metricText(rt.Rows, rt.RowsPresence, ""))
+		add("Actual CPU", metricText(rt.CPUMS, rt.CPUPresence, " ms"))
+		add("Actual Duration", metricText(rt.ElapsedMS, rt.ElapsedPresence, " ms"))
+	}
+	parallel := "No"
+	if n.Parallel {
+		parallel = "Yes"
+	}
+	add("Parallel", parallel)
 	warn := "—"
 	if len(n.Warnings) > 0 {
 		warn = strings.Join(n.Warnings, ", ")
 	}
 	add("Warnings", warn)
+	if st != nil && st.Root == n {
+		add("Stmt Est. Cost", strconv.FormatFloat(st.SubTreeCost, 'g', -1, 64))
+		add("Stmt DOP", strconv.Itoa(st.DOP))
+		add("Stmt Query Hash", orDash(st.QueryHash))
+		if st.TimeStats != nil && !liveOn {
+			add("Stmt CPU", metricText(st.TimeStats.CPUMS, st.TimeStats.CPUPresence, " ms"))
+			add("Stmt Elapsed", metricText(st.TimeStats.ElapsedMS, st.TimeStats.ElapsedPresence, " ms"))
+		}
+		if st.MemoryGrant != nil {
+			add("Memory Grant", fmt.Sprintf("%d KB", st.MemoryGrant.GrantedKB))
+		}
+	}
+	consumed := make([]bool, len(n.Props))
+	seen := make(map[string]bool)
+	for i, raw := range n.Props[:min(max(n.RelOpAttrCount, 0), len(n.Props))] {
+		label, alias := relOpAliases[raw.Key]
+		if !alias || seen[label] {
+			continue
+		}
+		seen[label], consumed[i] = true, true
+		found := false
+		for j := range kvs {
+			if kvs[j].Key == label {
+				kvs[j].Value, found = raw.Value, true
+				break
+			}
+		}
+		if !found {
+			add(label, raw.Value)
+		}
+	}
+	threads := 0
+	if liveOn && live != nil {
+		threads = live.Threads
+	} else if rt != nil {
+		threads = rt.Threads
+	}
+	if n.Parallel {
+		value := "—"
+		if live != nil || threads > 0 {
+			value = strconv.Itoa(threads)
+		}
+		add("Threads", value)
+	}
+	counts := make(map[string]int)
+	for i, raw := range n.Props {
+		if consumed[i] {
+			continue
+		}
+		if len(counts) == 0 {
+			add(additionalAttributes, "")
+		}
+		counts[raw.Key]++
+		label := shortAttr.Replace(raw.Key)
+		if counts[raw.Key] > 1 {
+			label += fmt.Sprintf(" #%d", counts[raw.Key])
+		}
+		add(label, raw.Value)
+	}
 	return kvs
 }
 
-// detailLines renders detailKVs as "Label : Value" lines, labels padded so the
-// colons align; shared by drawDetails and formatDetailsText (Copy).
-func detailLines(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters) []string {
-	if n == nil {
-		return nil
-	}
-	kvs := detailKVs(n, st, live)
+func detailLines(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters, liveOn bool) []string {
+	kvs := detailKVs(n, st, live, liveOn)
 	width := 0
 	for _, kv := range kvs {
-		if w := core.DisplayWidth(kv.Key); w > width {
-			width = w
+		if kv.Key != additionalAttributes {
+			width = max(width, core.DisplayWidth(kv.Key))
 		}
 	}
-	lines := make([]string, len(kvs))
-	for i, kv := range kvs {
-		lines[i] = core.PadRight(kv.Key, width) + " : " + kv.Value
+	var lines []string
+	for _, kv := range kvs {
+		if kv.Key == additionalAttributes {
+			lines = append(lines, additionalAttributes)
+		} else {
+			lines = append(lines, core.PadRight(kv.Key, width)+" : "+kv.Value)
+		}
 	}
 	return lines
 }
 
-// formatDetailsText renders detailLines as Copy-ready plain text.
-func formatDetailsText(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters) string {
-	return strings.Join(detailLines(n, st, live), "\n")
+func formatDetailsText(n *showplan.Node, st *showplan.Statement, live *showplan.LiveCounters, liveOn bool) string {
+	return strings.Join(detailLines(n, st, live, liveOn), "\n")
 }
 
-// formatCount renders an estimate (a float in the XML, integral in practice)
-// without a decimal point.
-func formatCount(f float64) string {
-	return fmt.Sprintf("%.0f", f)
-}
-
-// nodePropsForDisplay returns n's attribute list with a synthetic "Warnings"
-// entry prepended when n has any. n.Props stays a literal mirror of the XML
-// attributes (decodeWarnings moves <Warnings> into n.Warnings), so this list is
-// built at render/scroll time.
-func nodePropsForDisplay(n *showplan.Node) []showplan.KV {
-	if n == nil {
-		return nil
-	}
-	if len(n.Warnings) == 0 {
-		return n.Props
-	}
-	kvs := make([]showplan.KV, 0, len(n.Props)+1)
-	kvs = append(kvs, showplan.KV{Key: "Warnings", Value: strings.Join(n.Warnings, ", ")})
-	return append(kvs, n.Props...)
-}
-
-// drawProperties renders n's full ordered attribute list — the bottom
-// section's "Properties" mode — in pane.
-func drawProperties(s tcell.Screen, rect core.Rect, pane *core.LinePane, n *showplan.Node) {
-	bg := theme.StylePanel()
-	kvs := nodePropsForDisplay(n)
-	lines := make([]string, len(kvs))
-	for i, kv := range kvs {
-		lines[i] = kv.Key + " : " + kv.Value
-	}
-	pane.Draw(s, rect, bg, lines, func(i int) tcell.Style {
-		if kvs[i].Key == "Warnings" && len(n.Warnings) > 0 {
-			return warningStyle()
-		}
-		return bg
-	})
-}
+func formatCount(f float64) string { return fmt.Sprintf("%.0f", f) }

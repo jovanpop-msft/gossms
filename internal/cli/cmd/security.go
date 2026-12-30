@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
@@ -52,11 +53,7 @@ var loginTypes = []loginType{
 }
 
 func loginTypeNames() []string {
-	out := make([]string, len(loginTypes))
-	for i, t := range loginTypes {
-		out[i] = t.name
-	}
-	return out
+	return slicex.Map(loginTypes, func(t loginType) string { return t.name })
 }
 
 // SecurityCommands is the security group: its node and its commands. Its

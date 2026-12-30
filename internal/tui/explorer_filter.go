@@ -2,9 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	dbconn "github.com/radix29/gossms/internal/db"
 )
@@ -152,6 +154,9 @@ func filterProps(t NodeType) []filterProp {
 		return []filterProp{name}
 	case NodeSecurityPolicies:
 		return []filterProp{name, schema}
+	// Facets offers none, as in SSMS; its labels are display names, not Name.
+	case NodePolicies, NodeSystemPolicies, NodePolicyConditions, NodeSystemPolicyConditions:
+		return []filterProp{name, created}
 	case NodeCredentials, NodeAudits, NodeServerAuditSpecifications,
 		NodeDatabaseAuditSpecifications, NodeDatabaseScopedCredentials,
 		NodeServerTriggers, NodeDatabaseTriggers:
@@ -209,10 +214,9 @@ func (f *nodeFilter) summary() string {
 	if !f.active() {
 		return ""
 	}
-	parts := make([]string, 0, len(f.criteria))
-	for _, c := range f.criteria {
-		parts = append(parts, fmt.Sprintf("%s %s %q", c.prop.name, strings.ToLower(c.op.String()), c.value))
-	}
+	parts := slicex.Map(f.criteria, func(c filterCriterion) string {
+		return fmt.Sprintf("%s %s %q", c.prop.name, strings.ToLower(c.op.String()), c.value)
+	})
 	return strings.Join(parts, ", ")
 }
 
@@ -348,6 +352,23 @@ func filterObjects[T any](f *nodeFilter, items []T, key func(T) nodeData) []T {
 	return out
 }
 
+// folderRows builds a folder's Details grid: row gives each object's cells and
+// its nodeData, which is appended to objs and is what the folder's filter is
+// matched against. So the nodeData must carry every field the folder's filter
+// offers (filterProps): one that leaves out CreateDate rejects every row.
+func folderRows[T any](f *nodeFilter, items []T, objs *[]nodeData, row func(T) ([]string, nodeData)) [][]string {
+	rows := make([][]string, 0, len(items))
+	for _, it := range items {
+		cells, obj := row(it)
+		if f.active() && !f.matches(obj) {
+			continue
+		}
+		rows = append(rows, cells)
+		*objs = append(*objs, obj)
+	}
+	return rows
+}
+
 // filterKey identifies a filterable folder by what it is, not by the
 // *explorerNode holding it, since disconnecting drops the subtree and
 // reconnecting builds fresh nodes. Schema and table keep a table-scoped folder
@@ -395,6 +416,76 @@ func (a *App) rememberFilter(sc *dbconn.ServerConn, d nodeData, f *nodeFilter) {
 	a.savedFilters[newFilterKey(sc, d)] = f
 }
 
+// filterOwner reports which remembered filters belong to folders under the
+// object d: all of a database's or snapshot's, a table's or view's Triggers, a
+// resource pool's Workload Groups. nil for an object with no such folder.
+//
+// Databases and pools compare under the server's collation. Schema and table
+// compare exactly: their collation is the database's, which no node carries,
+// and both sides are the catalog's own spelling.
+func filterOwner(sc *dbconn.ServerConn, d nodeData) func(filterKey) bool {
+	collation := serverCollation(sc)
+	switch d.Type {
+	case NodeDatabase, NodeDatabaseSnapshot:
+		return func(k filterKey) bool { return k.dbName != "" && gosmo.SameName(collation, k.dbName, d.Name) }
+	case NodeTable, NodeView:
+		return func(k filterKey) bool {
+			return k.table == d.Name && k.schema == d.Schema && gosmo.SameName(collation, k.dbName, d.DBName)
+		}
+	case NodeResourcePool:
+		return func(k filterKey) bool { return k.pool != "" && gosmo.SameName(collation, k.pool, d.Name) }
+	}
+	return nil
+}
+
+// moveFilters takes the filters remembered under the object from to the name
+// and schema it now has in to, after a rename or a move to another schema. Any
+// already under to were left by an object that is gone, and are forgotten.
+//
+// Call it before the folder reload: the reload's loader reads them.
+func (a *App) moveFilters(sc *dbconn.ServerConn, from, to nodeData) {
+	owned := filterOwner(sc, from)
+	if owned == nil {
+		return
+	}
+	conn := sysCompletionInventoryKey(sc.Opts)
+	stale := filterOwner(sc, to)
+	a.filterMu.Lock()
+	defer a.filterMu.Unlock()
+	moved := make(map[filterKey]*nodeFilter)
+	for k, f := range a.savedFilters {
+		if k.conn != conn {
+			continue
+		}
+		switch {
+		case owned(k):
+			delete(a.savedFilters, k)
+			if from.Type == NodeDatabase {
+				k.dbName = to.Name
+			} else {
+				k.schema, k.table = to.Schema, to.Name
+			}
+			moved[k] = f
+		case stale(k):
+			delete(a.savedFilters, k)
+		}
+	}
+	maps.Copy(a.savedFilters, moved)
+}
+
+// forgetFilters drops the filters remembered under the dropped object d, or an
+// object created later under its name would open filtered.
+func (a *App) forgetFilters(sc *dbconn.ServerConn, d nodeData) {
+	owned := filterOwner(sc, d)
+	if owned == nil {
+		return
+	}
+	conn := sysCompletionInventoryKey(sc.Opts)
+	a.filterMu.Lock()
+	defer a.filterMu.Unlock()
+	maps.DeleteFunc(a.savedFilters, func(k filterKey, _ *nodeFilter) bool { return k.conn == conn && owned(k) })
+}
+
 // restoreFilters reattaches remembered filters to freshly loaded folder nodes.
 // Called from fetchChildren on the loading goroutine, because a folder's filter
 // must be in place before its children are fetched; restoring afterwards leaves
@@ -419,6 +510,13 @@ func (a *App) restoreFilters(sc *dbconn.ServerConn, children []*explorerNode) {
 // The reload applies the filter (fetchChildren filters the loader's result),
 // and the rebuild repaints the "(filtered)" label suffix even while collapsed.
 func (a *App) applyNodeFilter(node *explorerNode, f *nodeFilter) {
+	if node == nil || node.Retired() {
+		a.setStatus("Folder changed; reopen Filter Settings")
+		return
+	}
+	if !a.requireConn(resolveConn(node)) {
+		return
+	}
 	node.data.Filter = f
 	a.rememberFilter(resolveConn(node), node.data, f)
 	a.explorer.Reload(node)

@@ -1,89 +1,43 @@
 package tui
 
 import (
-	"math"
 	"net/netip"
 	"strings"
 
-	"github.com/gdamore/tcell/v3"
-	"github.com/gdamore/tcell/v3/color"
 	"github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/config"
 	dbconn "github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/tui/dashboard"
-	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/layout"
-	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/controls"
 )
 
 const refreshButtonLabel = "[ ⟳ ]"
 
-func panelRefreshRect(r core.Rect, visible bool) core.Rect {
-	if !visible || r.H <= 0 {
-		return core.Rect{}
-	}
-	return layout.TitleBarRightRect(r, refreshButtonLabel)
+// newRefreshHeader is a connection title whose ⟳ action runs onAction. The
+// header owns the action's geometry and its click (controls.HeaderBar), so a
+// host gives it presses and never hit-tests the button itself.
+func newRefreshHeader(onAction func()) *controls.HeaderBar {
+	return &controls.HeaderBar{Title: true, ActionLabel: refreshButtonLabel, OnAction: onAction}
 }
 
-func drawPanelTitle(s tcell.Screen, r core.Rect, h dashboard.Header, active, refresh, disabled bool) {
-	right := ""
+// setRefreshHeader refreshes bar's data from h, keeping its bounds and action.
+func setRefreshHeader(bar *controls.HeaderBar, h dashboard.Header, active, disabled bool) {
+	next := panelHeader(h, active, true, disabled)
+	next.OnAction = bar.OnAction
+	r := bar.Bounds()
+	*bar = *next
+	bar.SetBounds(r.X, r.Y, r.W, r.H)
+}
+
+// panelHeader is the data of a panel's connection title: lit while active, with
+// the refresh action when refresh is set.
+func panelHeader(h dashboard.Header, active, refresh, disabled bool) *controls.HeaderBar {
+	bar := dashboard.MonitorHeader(h)
+	bar.Title, bar.Active, bar.ActionDisabled = true, active, disabled
 	if refresh {
-		right = refreshButtonLabel
+		bar.ActionLabel = refreshButtonLabel
 	}
-	button := layout.DrawTitleBar(s, r, "", active, right)
-	titleStyle := theme.StyleTitleInactive()
-	if active {
-		titleStyle = theme.StyleTitleActive()
-	}
-	headerRect := r
-	if !button.IsZero() {
-		headerRect.W = button.X - r.X
-	}
-	dashboard.DrawMonitorHeader(s, headerRect, h, titleStyle)
-	if !button.IsZero() {
-		core.DrawText(s, button.X, button.Y, panelRefreshStyle(titleStyle).Dim(disabled), right)
-	}
-}
-
-func panelRefreshStyle(title tcell.Style) tcell.Style {
-	r, g, b := title.GetBackground().RGB()
-	foreground := title.GetForeground()
-	fr, _, _ := foreground.RGB()
-	if r < 0 || fr < 0 {
-		return title.Bold(true)
-	}
-	bg := title.GetBackground()
-	floor := min(4.5, panelTitleContrast(bg, foreground))
-	bestChange := int32(0)
-	// Prefer the more visible tint that keeps the title's text readable.
-	for _, target := range []int32{0, 255} {
-		nr, ng, nb := (3*r+target)/4, (3*g+target)/4, (3*b+target)/4
-		candidate := color.NewRGBColor(nr, ng, nb)
-		if panelTitleContrast(candidate, foreground) < floor {
-			continue
-		}
-		change := max(nr-r, r-nr, ng-g, g-ng, nb-b, b-nb)
-		if change > bestChange {
-			bg, bestChange = candidate, change
-		}
-	}
-	return theme.On(bg, foreground).Bold(true)
-}
-
-func panelTitleContrast(bg, fg color.Color) float64 {
-	luminance := func(c color.Color) float64 {
-		r, g, b := c.RGB()
-		linear := func(v int32) float64 {
-			x := float64(v) / 255
-			if x <= 0.04045 {
-				return x / 12.92
-			}
-			return math.Pow((x+0.055)/1.055, 2.4)
-		}
-		return 0.2126*linear(r) + 0.7152*linear(g) + 0.0722*linear(b)
-	}
-	a, b := luminance(bg), luminance(fg)
-	return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+	return bar
 }
 
 func connectionHeader(app *App, sc *dbconn.ServerConn) dashboard.Header {

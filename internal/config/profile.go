@@ -4,10 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
+	"log"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/radix29/gokit/fileutil"
+	"github.com/radix29/gokit/secret"
 )
 
 // Profiles
@@ -204,7 +207,7 @@ func (c *Config) ProfileByName(name string) (Connection, error) {
 // an error, since an empty answer would read as "no profiles".
 func LoadReadOnly() (*Config, error) {
 	path := configPath()
-	data, err := os.ReadFile(path)
+	data, err := fileutil.ReadFile(path)
 	if err != nil {
 		cfg := defaultConfig()
 		cfg.readOnly = true
@@ -215,10 +218,15 @@ func LoadReadOnly() (*Config, error) {
 	}
 	cfg, err := decodeConfig(data)
 	cfg.readOnly = true
-	if err != nil {
+	switch {
+	case err != nil && isTypeError(err):
+		// The rest decoded, the bad value defaulted (decodeConfig); the TUI
+		// keeps the original aside on its next Load.
+		log.Printf("config: %s has a wrongly typed value (%v); using the default for it", path, err)
+	case err != nil:
 		return cfg, fmt.Errorf("config: %s did not parse: %w", path, err)
 	}
-	key, err := readKey(filepath.Join(filepath.Dir(path), keyFileName))
+	key, err := secret.ReadKey(filepath.Join(filepath.Dir(path), keyFileName))
 	if err != nil {
 		cfg.keepSealed()
 		return cfg, nil

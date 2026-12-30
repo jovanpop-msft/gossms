@@ -59,31 +59,26 @@ func TestConstraintsDetailsShowSelectedColumns(t *testing.T) {
 	}
 }
 
+const detailsIndexesRead = "SELECT i.name, i.type_desc, i.is_unique"
+const detailsKeysRead = "AS keys_by_kind"
+
+func detailsIndexResponse(rows ...[]driver.Value) fakeResponse {
+	return fakeResponse{match: detailsIndexesRead, db: idxDatabase, cols: 8, rows: rows}
+}
+
+func detailsKeyResponse(rows ...[]driver.Value) fakeResponse {
+	return fakeResponse{match: detailsKeysRead, db: idxDatabase, cols: 6, rows: rows}
+}
+
 func TestIndexesDetailsShowSelectedColumns(t *testing.T) {
 	for _, onView := range []bool{false, true} {
 		t.Run(fmt.Sprintf("view=%v", onView), func(t *testing.T) {
-			first := idxListResp("IX_First", 1, plainIndex())
-			selectedOpts := plainIndex()
-			selectedOpts.unique, selectedOpts.hypothetical = true, true
-			selectedOpts.filter = "([Amount]>(0))"
-			selected := idxListResp("IX_Selected", 2, selectedOpts)
-			selected.rows[0][6] = true
-			columnstoreOpts := plainIndex()
-			columnstoreOpts.typeDesc = "CLUSTERED COLUMNSTORE"
-			columnstore := idxListResp("IX_Columnstore", 3, columnstoreOpts)
-			hidden := idxListResp("IX_Hidden", 4, plainIndex())
-			hidden.rows[0][9] = nil
-			first.rows = append(first.rows, selected.rows[0], columnstore.rows[0], hidden.rows[0])
-			sc, inst := newGConn(t, dbByNameResp(idxDatabase, 5), idxTableResp(), idxViewResp(), first,
-				idxColumnsResp(
-					[]driver.Value{int64(1), "ID", false, false},
-					[]driver.Value{int64(2), "TenantID", false, false},
-					[]driver.Value{int64(2), "Code", true, false},
-					[]driver.Value{int64(2), "Title", false, true},
-					[]driver.Value{int64(2), "Amount", false, true},
-					[]driver.Value{int64(3), "OrderDate", false, true},
-					[]driver.Value{int64(4), "ID", false, false},
-				))
+			sc, inst := newGConn(t, detailsIndexResponse(
+				[]driver.Value{"IX_First", "NONCLUSTERED", false, false, false, "", `[{"v":"ID"}]`, nil},
+				[]driver.Value{"IX_Selected", "NONCLUSTERED", true, true, true, "([Amount]>(0))", `[{"v":"TenantID"},{"v":"Code"}]`, `[{"v":"Title"},{"v":"Amount"}]`},
+				[]driver.Value{"IX_Columnstore", "CLUSTERED COLUMNSTORE", false, false, false, "", nil, `[{"v":"OrderDate"}]`},
+				[]driver.Value{"IX_Hidden", "NONCLUSTERED", false, false, false, nil, `[{"v":"ID"}]`, nil},
+			))
 			name := idxTable
 			if onView {
 				name = idxView
@@ -123,8 +118,9 @@ func TestIndexesDetailsShowSelectedColumns(t *testing.T) {
 				len(objects) != 1 || objects[0].Name != "IX_Selected" {
 				t.Fatalf("filtered indexes = %v, %v, %v", rows, objects, err)
 			}
-			if len(inst.Reads("FROM   sys.indexes i")) != 2 || len(inst.Reads("ic.key_ordinal")) != 2 {
-				t.Fatal("index columns must be bulk-loaded, not read per index")
+			if len(inst.Reads(detailsIndexesRead)) != 2 || len(inst.Reads("FROM   sys.tables t")) != 0 ||
+				len(inst.Reads("FROM   sys.views v")) != 0 {
+				t.Fatal("index details must use one read per load without an owner lookup")
 			}
 		})
 	}
@@ -320,6 +316,7 @@ func TestDetailsKeepObjectsWithHiddenRelatedMetadata(t *testing.T) {
 			rows: [][]driver.Value{{"sales", int64(5), nil}},
 		}}, []string{"sales", "", "False"}},
 		{"foreign key reference", NodeKeys, []fakeResponse{
+			detailsKeyResponse([]driver.Value{"FK_parent", string(gosmo.KeyKindForeignKey), true, `[{"v":"parent_id"}]`, nil, nil}),
 			idxTableResp(), {match: "FROM   sys.indexes i", cols: 39},
 			{match: "FROM   sys.foreign_keys fk", cols: 10, rows: [][]driver.Value{
 				{"FK_parent", true, true, false, "NO_ACTION", "NO_ACTION", nil, nil, `[{"v":"parent_id"}]`, nil},
@@ -356,30 +353,12 @@ func TestDetailsKeepObjectsWithHiddenRelatedMetadata(t *testing.T) {
 }
 
 func TestKeysDetailsShowKindEnabledColumnsAndReference(t *testing.T) {
-	pkOpts := plainIndex()
-	pkOpts.primaryKey, pkOpts.unique = true, true
-	pk := idxListResp("PK_Orders", 1, pkOpts)
-	uqOpts := plainIndex()
-	uqOpts.uniqueConstraint, uqOpts.unique = true, true
-	uq := idxListResp("UQ_Orders_Code", 2, uqOpts)
-	uq.rows[0][6] = true
-	ixOpts := plainIndex()
-	ixOpts.unique = true
-	ix := idxListResp("IX_Orders_Lookup", 3, ixOpts)
-	pk.rows = [][]driver.Value{ix.rows[0], pk.rows[0], uq.rows[0]}
-	sc, _ := newGConn(t, dbByNameResp(idxDatabase, 5), idxTableResp(), pk,
-		idxColumnsResp(
-			[]driver.Value{int64(1), "TenantID", false, false},
-			[]driver.Value{int64(1), "OrderID", true, false},
-			[]driver.Value{int64(2), "Code", false, false},
-			[]driver.Value{int64(3), "Lookup", false, false},
-		),
-		fakeResponse{match: "FROM   sys.foreign_keys fk", db: idxDatabase, cols: 10, rows: [][]driver.Value{
-			{"FK_Orders_Customers", false, false, false, "NO_ACTION", "NO_ACTION",
-				"crm", "Customers", `[{"v":"TenantID"},{"v":"CustomerID"}]`, `[{"v":"TenantID"},{"v":"ID"}]`},
-			{"FK_Orders_Parent", true, true, false, "NO_ACTION", "NO_ACTION",
-				idxSchema, idxTable, `[{"v":"ParentID"}]`, `[{"v":"OrderID"}]`},
-		}})
+	sc, _ := newGConn(t, detailsKeyResponse(
+		[]driver.Value{"PK_Orders", string(gosmo.KeyKindPrimaryKey), false, `[{"v":"TenantID"},{"v":"OrderID"}]`, nil, nil},
+		[]driver.Value{"UQ_Orders_Code", string(gosmo.KeyKindUnique), true, `[{"v":"Code"}]`, nil, nil},
+		[]driver.Value{"FK_Orders_Customers", string(gosmo.KeyKindForeignKey), false, `[{"v":"TenantID"},{"v":"CustomerID"}]`, "crm", "Customers"},
+		[]driver.Value{"FK_Orders_Parent", string(gosmo.KeyKindForeignKey), true, `[{"v":"ParentID"}]`, idxSchema, idxTable},
+	))
 	node := &explorerNode{data: nodeData{
 		Type: NodeKeys, DBName: idxDatabase, Schema: idxSchema, Name: idxTable, conn: sc,
 	}}
@@ -421,20 +400,13 @@ func TestKeysDetailsShowKindEnabledColumnsAndReference(t *testing.T) {
 
 func TestKeysDetailsDoNotHideCatalogErrors(t *testing.T) {
 	refused := errors.New("key metadata access refused")
-	for _, match := range []string{"FROM   sys.indexes i", "FROM   sys.foreign_keys fk"} {
-		t.Run(match, func(t *testing.T) {
-			sc, _ := newGConn(t, dbByNameResp(idxDatabase, 5), idxTableResp(),
-				fakeResponse{match: match, db: idxDatabase, err: refused},
-				fakeResponse{match: "FROM   sys.indexes i", db: idxDatabase, cols: 39})
-			node := &explorerNode{data: nodeData{
-				Type: NodeKeys, DBName: idxDatabase, Schema: idxSchema, Name: idxTable, conn: sc,
-			}}
-			var objects []nodeData
-			_, _, err := fetchNodeDetails(t.Context(), sc, node, &objects)
-			if !errors.Is(err, refused) {
-				t.Fatalf("error = %v, want the actual catalog failure", err)
-			}
-		})
+	sc, _ := newGConn(t, fakeResponse{match: detailsKeysRead, db: idxDatabase, err: refused})
+	node := &explorerNode{data: nodeData{
+		Type: NodeKeys, DBName: idxDatabase, Schema: idxSchema, Name: idxTable, conn: sc,
+	}}
+	var objects []nodeData
+	if _, _, err := fetchNodeDetails(t.Context(), sc, node, &objects); !errors.Is(err, refused) {
+		t.Fatalf("error = %v, want the actual catalog failure", err)
 	}
 }
 
@@ -607,7 +579,7 @@ func TestFetchNodeDetailsLeafKeepsPropertyValue(t *testing.T) {
 
 // The fallback grid names the leaf's own type — it said "Object" for most of
 // them — and leaves out the Database and Schema rows a server-scoped object
-// can never fill.
+// can never fill. Schema keeps its compact four-field metadata placeholder.
 func TestFetchNodeDetailsLeafRows(t *testing.T) {
 	sc := &dbconn.ServerConn{}
 	for _, tc := range []struct {
@@ -619,7 +591,7 @@ func TestFetchNodeDetailsLeafRows(t *testing.T) {
 		{&explorerNode{label: "IX_a", data: nodeData{Type: NodeIndex, DBName: "appdb", Schema: "dbo"}},
 			[][]string{{"Name", "IX_a"}, {"Type", "Index"}, {"Database", "appdb"}, {"Schema", "dbo"}}},
 		{&explorerNode{label: "app", data: nodeData{Type: NodeSchema, DBName: "appdb"}},
-			[][]string{{"Name", "app"}, {"Type", "Schema"}, {"Database", "appdb"}}},
+			[][]string{{"Name", "app"}, {"Schema ID", unavailableValue}, {"Owner", unavailableValue}, {"Is System", unavailableValue}}},
 		{&explorerNode{label: "PK_t", data: nodeData{Type: NodeKey, DBName: "appdb", Schema: "dbo", IsPrimaryKey: true}},
 			[][]string{{"Name", "PK_t"}, {"Type", "Primary Key"}, {"Database", "appdb"}, {"Schema", "dbo"}}},
 		{&explorerNode{label: "UQ_t", data: nodeData{Type: NodeKey, DBName: "appdb", Schema: "dbo"}},
@@ -659,7 +631,7 @@ func TestRefreshButtonFiresOnceOnPress(t *testing.T) {
 	fired := 0
 	db.OnRefresh = func() { fired++ }
 
-	x, y := db.refreshRect.X, db.refreshRect.Y
+	x, y := db.refreshButton().X, db.refreshButton().Y
 	db.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
 	db.HandleMouse(tcell.NewEventMouse(x, y, tcell.Button1, 0))
 	if fired != 1 {
@@ -673,6 +645,31 @@ func TestRefreshButtonFiresOnceOnPress(t *testing.T) {
 	}
 }
 
+// TestRefreshKeyRefreshesPlainDetails: F5 over a server, database or folder
+// listing re-reads it, as the footer's "5Refresh" promises and as the object
+// and principal panes already do; unclaimed, App fell back to executing a
+// query ("No active query panel") and a pinned chart readout outlived it. An
+// open Show Value viewer keeps the key.
+func TestRefreshKeyRefreshesPlainDetails(t *testing.T) {
+	db := NewDetailBrowser("test")
+	db.SetBounds(0, 0, 80, 20)
+	fired := 0
+	db.OnRefresh = func() { fired++ }
+	db.grid.SetData([]string{"Property", "Value"}, [][]string{{"Name", "a"}, {"Type", "b"}})
+
+	if !db.HandleKey(tcell.NewEventKey(tcell.KeyF5, "", 0)) || fired != 1 {
+		t.Fatalf("F5 handled/refreshed %d times, want claimed and 1", fired)
+	}
+	db.grid.ShowValue()
+	if !db.grid.OverlayActive() {
+		t.Fatal("Show Value did not open")
+	}
+	db.HandleKey(tcell.NewEventKey(tcell.KeyF5, "", 0))
+	if fired != 1 {
+		t.Fatal("F5 refreshed under an open Show Value viewer")
+	}
+}
+
 // TestRefreshButtonMissDelegatesToGrid checks a press below the title bar
 // still reaches the data grid.
 func TestRefreshButtonMissDelegatesToGrid(t *testing.T) {
@@ -681,7 +678,7 @@ func TestRefreshButtonMissDelegatesToGrid(t *testing.T) {
 	db.OnRefresh = func() { t.Error("OnRefresh fired for a press outside the button") }
 	db.grid.SetData([]string{"Property", "Value"}, [][]string{{"Name", "a"}, {"Type", "b"}})
 
-	db.HandleMouse(tcell.NewEventMouse(2, db.refreshRect.Y+4, tcell.Button1, 0))
+	db.HandleMouse(tcell.NewEventMouse(2, db.refreshButton().Y+4, tcell.Button1, 0))
 	if db.grid.SelectedRow() != 1 {
 		t.Errorf("grid selected row = %d, want 1 (press should reach the grid)", db.grid.SelectedRow())
 	}
@@ -804,7 +801,7 @@ func TestUsableDiskVolumesDropsNonsenseAndDuplicates(t *testing.T) {
 	}
 }
 
-// B1: the "Not connected" branch is the one path onto the screen that goes
+// The "Not connected" branch is the one path onto the screen that goes
 // through neither applyResult nor postPartial nor showEmpty, so it used to
 // leave the previous node's row→object mapping, chart strip and pinned
 // tooltip in place under a one-row status grid. The visible half is a stale
@@ -863,9 +860,9 @@ func TestShowNodeDetailsNotConnectedDropsThePreviousNode(t *testing.T) {
 	}
 }
 
-// T1: the loading branch is B1's twin. A node that isn't cached used to get
-// only a "Loading..." status, so until its fetch landed — up to
-// childFetchTimeout — the previous node's rows, objects, charts and tooltip
+// The loading branch is the "Not connected" branch's twin. A node that isn't
+// cached used to get only a "Loading..." status, so until its fetch landed — up
+// to childFetchTimeout — the previous node's rows, objects, charts and tooltip
 // stayed live, and detailMenuItems paired those objects with the *new* node's
 // connection: Delete dropped server A's objects on server B.
 func TestShowNodeDetailsLoadingDropsThePreviousNode(t *testing.T) {
@@ -966,7 +963,8 @@ func TestDetailMenuRefusesObjectsOfAnotherNode(t *testing.T) {
 		t.Fatal("setup offers no Delete on the shown node")
 	}
 
-	// A path that swaps currentNode without resetting — the shape of B1 and T1.
+	// A path that swaps currentNode without resetting — the shape of both bugs
+	// above.
 	db.currentNode, _ = newConnectedNode("orders")
 	if items := a.detailMenuItems(db); items != nil {
 		t.Errorf("detailMenuItems = %d items with another node current, want none", len(items))
@@ -974,8 +972,9 @@ func TestDetailMenuRefusesObjectsOfAnotherNode(t *testing.T) {
 }
 
 // TestDetailLoadersCoverage pins the detailLoaders table against the rest of
-// the dispatch: no entry for a type fetch handles itself (it would never run),
-// and none for a placeholder type (NodeLoading/NodeError have no details).
+// the dispatch: no entry for a type only fetch handles, and none for a placeholder
+// type (NodeLoading/NodeError have no details). Shared folder entries also serve
+// synchronous schema/group projections through fetchNodeDetails.
 // fetch's own cases are read out of its switch rather than listed, so a type
 // moved between the two is checked without anyone remembering this test.
 func TestDetailLoadersCoverage(t *testing.T) {
@@ -1009,7 +1008,7 @@ func TestDetailLoadersCoverage(t *testing.T) {
 			t.Errorf("detailLoaders has an entry for NodeType %d, outside the const block", nt)
 			continue
 		}
-		if slices.Contains(progressive, names[nt]) {
+		if slices.Contains(progressive, names[nt]) && listingProviderFor(nt) == nil {
 			t.Errorf("%s is in detailLoaders, but DetailBrowser.fetch handles it itself — the entry never runs", names[nt])
 		}
 		if nodeKinds[nt].class == kindPlaceholder {

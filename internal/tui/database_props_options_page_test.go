@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/radix29/tuikit/propsheet"
 )
 
 // optionsPageResponses scripts the two reads the Options page makes: the
@@ -90,7 +92,7 @@ func TestEveryDatabaseOptionRowWritesTheOptionItIsLabelled(t *testing.T) {
 			if label == "Containment type" {
 				// NeedsExclusiveAccess, and CONTAINMENT ignores WITH ROLLBACK
 				// IMMEDIATE: TerminationRollbackImmediate is gosmo's kill
-				// batch ahead of a bare SET (review plan M2).
+				// batch ahead of a bare SET.
 				if !strings.HasPrefix(got, "DECLARE @db int = DB_ID(N'appdb')") || !strings.HasSuffix(got, want+";") {
 					t.Errorf("got:  %s\nwant: the session kill batch, then %s;", got, want)
 				}
@@ -116,6 +118,49 @@ func TestEveryDatabaseOptionRowWritesTheOptionItIsLabelled(t *testing.T) {
 	// level, which apply writes through their own methods, and nothing else.
 	if got := len(want) + 2; got != selects {
 		t.Errorf("the page has %d dropdowns; this test names %d plus the 2 handled separately", selects, len(want))
+	}
+}
+
+// Script Changes carries every changed option, not only the first: the window it
+// opens sits behind the dialog, which can hide all but the first statement, and
+// that was once reported as QUOTED_IDENTIFIER missing from the script.
+func TestScriptChangesCarriesEveryChangedDatabaseOption(t *testing.T) {
+	sc, inst := newGConn(t, optionsPageResponses()...)
+	a := newTestApp()
+	installDialog(a, NewPropDialog(a))
+	addTestConnOf(a, sc)
+	d := a.propDialog()
+
+	var form *propsheet.Form
+	page := pageDatabaseOptions(sc, "appdb")
+	load := page.load
+	page.load = func(ctx context.Context) (*propsheet.Form, propApply, error) {
+		f, apply, err := load(ctx)
+		form = f
+		return f, apply, err
+	}
+	d.show(sc, "appdb", "Database Properties", "Database: appdb", "Server: test",
+		func() []propPage { return []propPage{page} })
+	drainUntil(t, a, func() bool { return d.PageState(0) == propsheet.PageReady }, "the Options page to load")
+
+	editSelect(t, form, "Auto close", "ON")
+	editSelect(t, form, "Quoted identifier", "ON")
+	editSelect(t, form, "Trustworthy", "ON")
+	d.runScript()
+	var qp *QueryPanel
+	drainUntil(t, a, func() bool {
+		qp, _ = a.panels.ActivePanel().(*QueryPanel)
+		return qp != nil
+	}, "the script's query window")
+
+	want := "ALTER DATABASE [appdb] SET AUTO_CLOSE ON\nGO\n\n" +
+		"ALTER DATABASE [appdb] SET QUOTED_IDENTIFIER ON\nGO\n\n" +
+		"ALTER DATABASE [appdb] SET TRUSTWORTHY ON\nGO\n"
+	if got := qp.editor.Text(); got != want {
+		t.Errorf("script:\n%s\nwant:\n%s", got, want)
+	}
+	if stmts := inst.Statements(); len(stmts) != 0 {
+		t.Errorf("Script Changes executed %q", stmts)
 	}
 }
 
@@ -147,7 +192,7 @@ func TestRestrictAccessDoesNotGoThroughSetDatabaseOption(t *testing.T) {
 	}
 }
 
-// A6: the Compatibility level dropdown must offer only levels the connected
+// The Compatibility level dropdown must offer only levels the connected
 // server accepts. Against 2017 the fixed 100..170 list offered 150, 160 and
 // 170, and picking one got "Valid values of the database compatibility level
 // are 100, 110, 120, 130 or 140. (15048)" — a dropdown entry that can only
@@ -251,9 +296,9 @@ func TestDatabaseOptionsPageWritesOnlyWhatChanged(t *testing.T) {
 
 // Read committed snapshot needs the database to itself, and without a
 // termination clause its ALTER waits for as long as any other session stays —
-// a dialog that appears to hang (review plan S11). So the page applies it WITH
-// ROLLBACK IMMEDIATE, and asks first: the page's apply warning is raised by
-// that row and by no other.
+// a dialog that appears to hang. So the page applies it WITH ROLLBACK
+// IMMEDIATE, and asks first: the page's apply warning is raised by that row and
+// by no other.
 func TestReadCommittedSnapshotAsksBeforeClosingConnections(t *testing.T) {
 	sc, inst := newGConn(t, optionsPageResponses()...)
 	form, _ := loadPageG(t, pageDatabaseOptions(sc, "appdb"), inst)
@@ -269,10 +314,9 @@ func TestReadCommittedSnapshotAsksBeforeClosingConnections(t *testing.T) {
 	}
 }
 
-// Containment needs the database to itself too (review plan M2): on 17.0 it
-// failed Msg 5061 behind any other session. Its ALTER ignores WITH ROLLBACK
-// IMMEDIATE, so gosmo kills the sessions — and the question must say killed,
-// not rolled back.
+// Containment needs the database to itself too: on 17.0 it failed Msg 5061
+// behind any other session. Its ALTER ignores WITH ROLLBACK IMMEDIATE, so gosmo
+// kills the sessions — and the question must say killed, not rolled back.
 func TestContainmentAsksBeforeKillingSessions(t *testing.T) {
 	sc, inst := newGConn(t, optionsPageResponses()...)
 	form, _ := loadPageG(t, pageDatabaseOptions(sc, "appdb"), inst)

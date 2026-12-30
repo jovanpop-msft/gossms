@@ -1,10 +1,13 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -50,9 +53,9 @@ func objectDataName(n nodeData) string {
 func (a *App) deleteObject(node *explorerNode) {
 	sc := resolveConn(node)
 	folder := node.listingParent()
-	a.confirmDeleteObjects(sc, []nodeData{node.data}, func() {
+	a.confirmDeleteObjectsWhen(sc, []nodeData{node.data}, func() {
 		a.reloadDetailSource(sc, folder)
-	})
+	}, func() bool { return !node.Retired() && (folder == nil || !folder.Retired()) })
 }
 
 // confirmDeleteObjects is the whole of Delete for one or more objects: the
@@ -64,15 +67,22 @@ func (a *App) deleteObject(node *explorerNode) {
 // the foreign-key option would quietly stop applying. Deleting from the tree
 // and from the pane must differ only by where the click landed.
 func (a *App) confirmDeleteObjects(sc *db.ServerConn, objs []nodeData, after func()) {
+	a.confirmDeleteObjectsWhen(sc, objs, after, nil)
+}
+
+// confirmDeleteObjectsWhen is confirmDeleteObjects with valid re-checked before
+// the dialog and again on its answer, so a confirmation outliving its source
+// (a refreshed folder, a re-sorted row) drops nothing. A nil valid always holds.
+func (a *App) confirmDeleteObjectsWhen(sc *db.ServerConn, objs []nodeData, after func(), valid func() bool) {
 	// IsSystem and the op are re-checked here rather than trusted from the menu:
 	// this function issues the DROP, so the guarantee belongs here.
-	if len(objs) == 0 || !a.requireConn(sc) {
+	if len(objs) == 0 || valid != nil && !valid() || !a.requireConn(sc) {
 		return
 	}
 	ops := make([]*objectOp, len(objs))
 	for i, n := range objs {
 		op := objectOpFor(n.Type)
-		if op == nil || (op.drop == nil && op.dropWithOption == nil) || n.IsSystem {
+		if op == nil || (op.drop == nil && op.dropWithOption == nil) || n.IsSystem || n.IndexOwned {
 			return
 		}
 		ops[i] = op
@@ -82,6 +92,10 @@ func (a *App) confirmDeleteObjects(sc *db.ServerConn, objs []nodeData, after fun
 	// nor a No: nothing is dropped, and the statements the Yes would have run open
 	// in a query window for the user to read, edit or run.
 	answered := func(ans dialogs.ConfirmAnswer, option bool) {
+		if !sc.IsOpen() || valid != nil && !valid() {
+			a.setStatus("The source changed; refresh and select the objects again.")
+			return
+		}
 		switch ans {
 		case dialogs.ConfirmYes:
 			run(option)
@@ -115,7 +129,7 @@ func (a *App) confirmDeleteObjects(sc *db.ServerConn, objs []nodeData, after fun
 		// The checkbox is unticked on every showing: the option widens what the drop
 		// touches, so it is asked each time, not remembered. An op without one passes
 		// "", showing the question with no checkbox.
-		a.confirmDialog().ShowConfirmScript(title, msg, op.dropOption, false, answered)
+		a.confirmDialog().ShowConfirmScriptDefaultNo(title, msg, op.dropOption, false, answered)
 		return
 	}
 
@@ -140,7 +154,7 @@ func (a *App) confirmDeleteObjects(sc *db.ServerConn, objs []nodeData, after fun
 	}
 	// The checkbox is offered only when every selected object answers to it, since
 	// one tick drives every drop in the batch.
-	a.confirmDialog().ShowConfirmScript("Delete Objects", msg, sharedDropOption(ops), false, answered)
+	a.confirmDialog().ShowConfirmScriptDefaultNo("Delete Objects", msg, sharedDropOption(ops), false, answered)
 }
 
 // scriptDeletes opens the DROP statements this delete would have run in a new
@@ -155,6 +169,7 @@ func (a *App) scriptDeletes(sc *db.ServerConn, objs []nodeData, ops []*objectOp,
 	a.safego("scripting deletes", func() {
 		ctx, cancel := serverWriteContext(sc)
 		defer cancel()
+		objs, ops := dropOrder(ctx, sc, objs, ops)
 		scriptCtx, script := gosmo.WithScript(ctx)
 		var err error
 		for i, n := range objs {
@@ -186,6 +201,34 @@ func (a *App) scriptDeletes(sc *db.ServerConn, objs []nodeData, ops []*objectOp,
 			}
 		})
 	})
+}
+
+// dropOrder is a selection in the order to drop it, with its ops: as given, but
+// an index that others hang on after them. Dropping an indexed view's clustered
+// index drops its other indexes, and dropping a primary XML index its secondary
+// ones, so the batch would stop at the first one already gone; a table's
+// clustered primary key is refused while it has an XML or spatial index.
+func dropOrder(ctx context.Context, sc *db.ServerConn, objs []nodeData, ops []*objectOp) ([]nodeData, []*objectOp) {
+	if len(objs) < 2 {
+		return objs, ops
+	}
+	order, rank := make([]int, len(objs)), make([]int, len(objs))
+	for i, n := range objs {
+		order[i] = i
+		switch {
+		case n.Type != NodeIndex:
+		case indexClustered(n.IndexType):
+			rank[i] = 2
+		case n.IndexType == gosmo.IndexTypeXML:
+			// The listing does not say which XML index is a primary one. A failed
+			// read is left to the drop, which reads the index again, to report.
+			if idx, err := findIndex(ctx, sc, n.DBName, n.Schema, n.TableName, n.Name); err == nil && idx.PrimaryXMLIndex == "" {
+				rank[i] = 1
+			}
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(rank[a], rank[b]) })
+	return slicex.Map(order, func(i int) nodeData { return objs[i] }), slicex.Map(order, func(i int) *objectOp { return ops[i] })
 }
 
 // maxDeleteListNames caps how many object names the multi-object confirmation
@@ -262,6 +305,7 @@ func (a *App) runDeletes(sc *db.ServerConn, objs []nodeData, ops []*objectOp, op
 		job.message = fmt.Sprintf("Deleting %s %q...", strings.ToLower(ops[0].noun), objectDataName(objs[0]))
 	}
 	a.runWithProgress(job, func(ctx context.Context, report progressReport) error {
+		objs, ops = dropOrder(ctx, sc, objs, ops)
 		for i, n := range objs {
 			if err := ctx.Err(); err != nil {
 				failed = n
@@ -315,6 +359,9 @@ func (a *App) runDeletes(sc *db.ServerConn, objs []nodeData, ops []*objectOp, op
 		default:
 			a.setStatus(fmt.Sprintf("Deleted %d objects", done))
 		}
+		for _, n := range objs[:done] {
+			a.forgetFilters(sc, n)
+		}
 		// Even a partial batch refreshes: some objects are gone, and a folder still
 		// listing them is worse than the failure. A cancelled one does too, whatever the
 		// count: the cancel can reach the server after the interrupted drop committed.
@@ -322,8 +369,13 @@ func (a *App) runDeletes(sc *db.ServerConn, objs []nodeData, ops []*objectOp, op
 			a.detailBrowser.batchInvalidations(a, func() {
 				after()
 				a.staleTableChildDetails(sc, option, objs...)
-				if len(objs) == 1 {
-					a.stalePrincipalDetails(sc, objs[0])
+				a.stalePrincipalPermissionDetails(sc, objs...)
+				for _, obj := range objs {
+					a.stalePrincipalDetails(sc, obj)
+					a.stalePolicyDetails(sc, obj)
+					if obj.Type == NodeSSISCatalog {
+						a.reloadAfterSSISCatalog(sc)
+					}
 				}
 			})
 		}
@@ -384,24 +436,31 @@ func (a *App) runRename(sc *db.ServerConn, node *explorerNode, op *objectOp, old
 	}, func(ctx context.Context, _ progressReport) error {
 		return op.rename(ctx, sc, data, newName)
 	}, func(err error, cancelled bool) {
-		// The parent, not the node: the node's label is built by the folder's loader,
-		// so only a reload of the folder shows the new name. After a cancel too, since
-		// it may have reached the server after the rename did.
-		switch {
-		case cancelled:
-			a.setStatus(fmt.Sprintf("Rename of %s %q cancelled", strings.ToLower(op.noun), oldName))
-			a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
-		case err != nil:
-			a.setStatus(fmt.Sprintf("Rename failed: %v", withPermissionAdvice(err)))
-		default:
-			a.setStatus(fmt.Sprintf("%s %q renamed to %q", op.noun, oldName, newName))
-			a.explorer.Follow(node, renamedKey(data, newName))
-			a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
-		}
-		if err == nil || cancelled {
-			a.stalePrincipalDetails(sc, data)
-			a.staleTableChildDetails(sc, data.Type == NodeTable, data)
-		}
+		a.detailBrowser.batchInvalidations(a, func() {
+			// The parent, not the node: the node's label is built by the folder's loader,
+			// so only a reload of the folder shows the new name. After a cancel too, since
+			// it may have reached the server after the rename did.
+			switch {
+			case cancelled:
+				a.setStatus(fmt.Sprintf("Rename of %s %q cancelled", strings.ToLower(op.noun), oldName))
+				a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
+			case err != nil:
+				a.setStatus(fmt.Sprintf("Rename failed: %v", withPermissionAdvice(err)))
+			default:
+				a.setStatus(fmt.Sprintf("%s %q renamed to %q", op.noun, oldName, newName))
+				renamed := data
+				renamed.Name = newName
+				a.moveFilters(sc, data, renamed)
+				a.explorer.Follow(node, renamedKey(data, newName))
+				a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
+			}
+			if err == nil || cancelled {
+				a.stalePrincipalDetails(sc, data)
+				a.stalePolicyDetails(sc, data)
+				a.staleTableChildDetails(sc, data.Type == NodeTable, data)
+				a.stalePrincipalPermissionDetails(sc, data)
+			}
+		})
 	})
 }
 
@@ -413,6 +472,7 @@ func (a *App) runRename(sc *db.ServerConn, node *explorerNode, op *objectOp, old
 // mistyped schema reaches the server as "Cannot find the schema", and the set
 // of legal answers is short and known.
 func (a *App) moveObjectToSchema(node *explorerNode) {
+	a.schemaMoveRun.Abandon()
 	op := objectOpFor(node.data.Type)
 	sc := resolveConn(node)
 	// Re-checked here, not trusted from the menu (as in deleteObject): this
@@ -421,10 +481,19 @@ func (a *App) moveObjectToSchema(node *explorerNode) {
 		return
 	}
 	data := node.data
+	if !a.schemaMoveSourceLive(sc, node, data) {
+		return
+	}
+	ctx, seq := a.schemaMoveRun.BeginTimeout(sc.Server.Context(), childFetchTimeout)
+	valid := func() bool {
+		return a.schemaMoveRun.Current(seq) && a.schemaMoveSourceLive(sc, node, data)
+	}
+	x, y, ok := a.explorer.SelectionAnchor()
+	if !ok {
+		x, y = 0, 0
+	}
 	a.setStatus(fmt.Sprintf("Reading schemas in %q...", data.DBName))
-	a.safego("listing schemas", func() {
-		ctx, cancel := context.WithTimeout(sc.Server.Context(), childFetchTimeout)
-		defer cancel()
+	a.safegoRepair("listing schemas", func() { a.schemaMoveRun.Done(seq) }, func() {
 		d, err := sc.Server.DatabaseByName(ctx, data.DBName)
 		var names []string
 		if err == nil {
@@ -438,6 +507,15 @@ func (a *App) moveObjectToSchema(node *explorerNode) {
 			}
 		}
 		a.postAndWake(func() {
+			if !a.schemaMoveRun.Done(seq) || !valid() {
+				return
+			}
+			a.modals.Sync()
+			if a.contextMenu.OverlayActive() || a.modals.Top() != nil ||
+				a.menuBar != nil && a.menuBar.OverlayActive() || a.panels.OverlayActive() {
+				a.schemaMoveRun.Abandon()
+				return
+			}
 			if err != nil {
 				a.setStatus(fmt.Sprintf("Could not list schemas: %v", err))
 				return
@@ -446,35 +524,56 @@ func (a *App) moveObjectToSchema(node *explorerNode) {
 				a.setStatus(fmt.Sprintf("%q is the only schema in %q — nowhere to move it", data.Schema, data.DBName))
 				return
 			}
-			items := make([]controls.MenuItem, 0, len(names))
-			for _, name := range names {
-				items = append(items, controls.MenuItem{Label: name, Action: func() {
-					a.confirmMoveToSchema(sc, node, op, name)
-				}})
-			}
-			x, y, ok := a.explorer.SelectionAnchor()
-			if !ok {
-				x, y = 0, 0
-			}
+			items := slicex.Map(names, func(name string) controls.MenuItem {
+				return controls.MenuItem{Label: name, Action: func() {
+					a.confirmMoveToSchemaWhen(sc, node, op, name, valid)
+				}}
+			})
 			a.setStatus("")
 			a.contextMenu.Show(x, y+1, items)
+			a.contextMenu.MarkContext()
 		})
 	})
+}
+
+// schemaMoveSourceLive is checked only on the UI goroutine: the live node must
+// still name the captured object on the same connection, in a live subtree.
+func (a *App) schemaMoveSourceLive(sc *db.ServerConn, node *explorerNode, data nodeData) bool {
+	if node == nil || node.data.key() != data.key() || node.data.IsSystem ||
+		resolveConn(node) != sc || !a.isConnected(sc) {
+		return false
+	}
+	for n := node; n != nil; n = n.Parent {
+		if n.Retired() {
+			return false
+		}
+	}
+	return true
 }
 
 // confirmMoveToSchema asks before the transfer, because it is not only a move:
 // SQL Server drops every permission granted directly on the object as part of
 // ALTER SCHEMA ... TRANSFER, and nothing afterwards says so.
 func (a *App) confirmMoveToSchema(sc *db.ServerConn, node *explorerNode, op *objectOp, target string) {
-	name := objectDisplayName(node)
+	a.confirmMoveToSchemaWhen(sc, node, op, target, nil)
+}
+
+func (a *App) confirmMoveToSchemaWhen(sc *db.ServerConn, node *explorerNode, op *objectOp, target string, owned func() bool) {
+	data := node.data
+	valid := func() bool {
+		return (owned == nil || owned()) && a.schemaMoveSourceLive(sc, node, data)
+	}
+	if op == nil || op.transfer == nil || !valid() {
+		return
+	}
+	name := objectDataName(data)
 	a.confirmDialog().ShowConfirm("Move to Schema",
 		fmt.Sprintf("Move %s %q into schema %q? Permissions granted directly on it are dropped by the move.",
 			strings.ToLower(op.noun), name, target),
 		func(confirmed bool) {
-			if !confirmed {
+			if !confirmed || !valid() {
 				return
 			}
-			data := node.data
 			a.runWithProgress(progressJob{
 				title:   "Move to Schema",
 				message: fmt.Sprintf("Moving %s %q into schema %q...", strings.ToLower(op.noun), name, target),
@@ -483,24 +582,28 @@ func (a *App) confirmMoveToSchema(sc *db.ServerConn, node *explorerNode, op *obj
 			}, func(ctx context.Context, _ progressReport) error {
 				return op.transfer(ctx, sc, data, target)
 			}, func(err error, cancelled bool) {
-				// The parent folder, not the node: its label is built by the folder's loader
-				// from the schema the object was in.
-				switch {
-				case cancelled:
-					a.setStatus(fmt.Sprintf("Move of %s %q cancelled", strings.ToLower(op.noun), name))
-					a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
-				case err != nil:
-					a.setStatus(fmt.Sprintf("Move failed: %v", withPermissionAdvice(err)))
-				default:
-					a.setStatus(fmt.Sprintf("%s %q moved to schema %q", op.noun, name, target))
-					to := data.key()
-					to.Schema = target
-					a.explorer.Follow(node, to)
-					a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
-				}
-				if err == nil || cancelled {
-					a.staleTableChildDetails(sc, data.Type == NodeTable, data)
-				}
+				a.detailBrowser.batchInvalidations(a, func() {
+					// The parent folder, not the node: its label is built by the folder's loader
+					// from the schema the object was in.
+					switch {
+					case cancelled:
+						a.setStatus(fmt.Sprintf("Move of %s %q cancelled", strings.ToLower(op.noun), name))
+						a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
+					case err != nil:
+						a.setStatus(fmt.Sprintf("Move failed: %v", withPermissionAdvice(err)))
+					default:
+						a.setStatus(fmt.Sprintf("%s %q moved to schema %q", op.noun, name, target))
+						moved := data
+						moved.Schema = target
+						a.moveFilters(sc, data, moved)
+						a.explorer.Follow(node, moved.key())
+						a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
+					}
+					if err == nil || cancelled {
+						a.staleTableChildDetails(sc, data.Type == NodeTable, data)
+						a.stalePrincipalPermissionDetails(sc, data)
+					}
+				})
 			})
 		})
 }

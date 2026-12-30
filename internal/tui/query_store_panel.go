@@ -3,10 +3,12 @@ package tui
 import (
 	"time"
 
+	"github.com/gdamore/tcell/v3"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/gossms/internal/showplan"
 	"github.com/radix29/tuikit/charts"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/layout"
@@ -147,18 +149,17 @@ type QueryStorePanel struct {
 	// terminal sizes (the action row alone wants 119 columns of a pane that gets 70%
 	// of the screen), so without it Track Query and Compare Plans were unreachable
 	// below a 170-column terminal.
-	sel  controls.ToolRow
-	acts controls.ToolRow
+	sel     controls.ToolRow
+	acts    controls.ToolRow
+	choices qsChoices
 
-	selRect   core.Rect
-	actRect   core.Rect
-	chartRect core.Rect
-
-	focus qsFocus
+	header      controls.HeaderBar
+	regions     *containers.ReportRegions[qsFocus]
+	chartRegion *containers.ReportNode
 
 	// busy latches the whole toolbar while a report read or a plan write is in
-	// flight. Released by the callback the goroutine posts, which is why every launch
-	// here goes through safegoRepair.
+	// flight. Completion and panic repair release it: report reads use
+	// loop.RunLatest, and plan writes use runWithProgress.
 	busy bool
 	// reportRead and planRead each discard a superseded read that lands after a newer
 	// one and cancel the read it replaced. Two, not one: the report and plan panes
@@ -198,25 +199,7 @@ type QueryStorePanel struct {
 	// a plan read fire from the same cursor move and must not cancel or supersede one
 	// another.
 	seriesRead latest
-
-	dragZone core.Gesture[qsDragZone]
 }
-
-// qsDragZone names the sub-region that owns the in-progress mouse gesture; see
-// QueryPanel.dragZone.
-type qsDragZone int
-
-const (
-	qsZoneChartSplit qsDragZone = iota
-	qsZonePlanSplit
-	qsZoneGrid
-	qsZonePlans
-	qsZoneToolbar
-	// qsZoneUnclaimed is a press no sub-region wanted. It still owns the gesture, so
-	// tcell's repeats while the button is held are swallowed rather than landing
-	// wherever the pointer drifts.
-	qsZoneUnclaimed
-)
 
 // NewQueryStorePanel creates the panel for one database, opened on the report
 // title names (any unrecognised title opens the first). Nothing is read until
@@ -250,6 +233,7 @@ func NewQueryStorePanel(app *App, sc *db.ServerConn, dbName, title string) *Quer
 	p.grid.OnShowValue = p.showValue
 	p.grid.OnRowDoubleClick = func(int) { p.drillIn() }
 	p.buildTools()
+	p.initRegions()
 	return p
 }
 
@@ -258,6 +242,8 @@ func NewQueryStorePanel(app *App, sc *db.ServerConn, dbName, title string) *Quer
 func newQSGrid(app *App) *controls.DataGrid {
 	g := controls.NewDataGrid()
 	g.SetCellCursor(true)
+	g.SetFrameEdges(true, true) // flush in the panel frame: docs/ui-rules.md § Panels
+	g.SetFrameBottom(true)      // a splitter bar or the frame's bottom below each
 	g.SetStatusStyle(theme.StyleGridStatus)
 	g.OnCopyRequest = app.copyWithStatus
 	g.OnShowValue = app.showSQLCellValue
@@ -303,56 +289,53 @@ func (p *QueryStorePanel) Title() string { return "Query Store — " + p.dbName 
 
 // SetActive marks this panel focused (Activatable interface).
 func (p *QueryStorePanel) SetActive(v bool) {
+	if p.active && !v {
+		p.choices.invalidate()
+	}
 	p.active = v
-	p.applyFocus()
-	p.chartSplit.Focus(v)
-	p.planSplit.Focus(v)
+	p.regions.Focus(v)
 }
 
-// applyFocus keeps both grids' focus flags in step so only one draws a cursor.
-func (p *QueryStorePanel) applyFocus() {
-	p.grid.Focus(p.active && p.focus == qsFocusReport)
-	p.plansGrid.Focus(p.active && p.focus == qsFocusPlans)
+func (p *QueryStorePanel) initRegions() {
+	report, plans := &containers.ReportNode{Child: p.grid}, &containers.ReportNode{Child: p.plansGrid}
+	p.chartRegion = &containers.ReportNode{Paint: func(s tcell.Screen, _ core.Rect) { p.drawChart(s) }}
+	p.header.Title = true
+	p.regions = containers.NewReportRegions(&containers.ReportNode{
+		Rows: 1, First: &containers.ReportNode{Child: &p.header},
+		Second: &containers.ReportNode{
+			Rows: 1, First: &containers.ReportNode{Tools: &p.sel, Menu: p.app.contextMenu, Disabled: func() bool { return p.busy }},
+			Second: &containers.ReportNode{
+				Rows: 1, First: &containers.ReportNode{Tools: &p.acts, Menu: p.app.contextMenu, Disabled: func() bool { return p.busy }},
+				Second: &containers.ReportNode{Splitter: p.chartSplit, First: p.chartRegion,
+					Second: &containers.ReportNode{Splitter: p.planSplit, First: report, Second: plans}},
+			},
+		},
+	}, containers.ReportStop[qsFocus]{ID: qsFocusReport, Node: report},
+		containers.ReportStop[qsFocus]{ID: qsFocusPlans, Node: plans})
+	p.regions.BeforeKey = p.handleReportKey
 }
+
+func (p *QueryStorePanel) CancelMouseDrag() {
+	p.regions.CancelMouseDrag()
+}
+
+// FocusEntry implements core.FocusEntrant: Tab from Object Explorer enters the
+// first visible grid, Shift+Tab the last.
+func (p *QueryStorePanel) FocusEntry(reverse bool) { p.regions.FocusEntry(reverse) }
 
 // Close cancels any in-flight read. Called from App.closePanelAt; the connection
 // belongs to App.
 func (p *QueryStorePanel) Close() {
-	p.reportRead.Cancel()
-	p.planRead.Cancel()
-	p.seriesRead.Cancel()
+	p.choices = qsChoices{}
+	p.reportRead.Abandon()
+	p.busy = false
+	p.planRead.Abandon()
+	p.seriesRead.Abandon()
 }
 
-// SetBounds positions the panel: the two toolbar rows, then the chart and the two
+// SetBounds positions the header and two toolbar rows, then the chart and the two
 // grids either side of the splitters.
 func (p *QueryStorePanel) SetBounds(x, y, w, h int) {
-	p.rect = core.Rect{X: x, Y: y, W: w, H: h}
-	p.selRect, p.actRect = core.Rect{}, core.Rect{}
-	if h >= 1 {
-		p.selRect = core.Rect{X: x, Y: y, W: w, H: 1}
-	}
-	if h >= 2 {
-		p.actRect = core.Rect{X: x, Y: y + 1, W: w, H: 1}
-	}
-	p.layoutToolRows()
-	p.chartSplit.SetBounds(x, y+2, w, h-2)
-	p.layoutChildren()
-}
-
-// layoutToolRows places both toolbar rows, collapsing whatever does not fit
-// into each row's own "More ▾" menu.
-func (p *QueryStorePanel) layoutToolRows() {
-	p.sel.Layout(p.selRect, "")
-	p.acts.Layout(p.actRect, "")
-}
-
-// layoutChildren gives the chart and the two grids their shares of the area below
-// the toolbars, on every resize and splitter drag.
-func (p *QueryStorePanel) layoutChildren() {
-	p.chartRect = p.chartSplit.FirstRect()
-	lower := p.chartSplit.SecondRect()
-	p.planSplit.SetBounds(lower.X, lower.Y, lower.W, lower.H)
-	g, pl := p.planSplit.FirstRect(), p.planSplit.SecondRect()
-	p.grid.SetBounds(g.X, g.Y, g.W, g.H)
-	p.plansGrid.SetBounds(pl.X, pl.Y, pl.W, pl.H)
+	p.regions.SetBounds(x, y, w, h)
+	p.rect = p.regions.Bounds()
 }

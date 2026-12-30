@@ -5,8 +5,11 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/tuikit/charts"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/theme"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // detailChart is one composition bar shown under the detail grid: a title
@@ -20,21 +23,10 @@ type detailChart struct {
 	// has room for the names only, so the megabytes exist nowhere else on
 	// screen. nil formats with charts.FormatValue.
 	Format func(float64) string
-}
 
-// detailTooltip is the readout a click on a chart pins: every segment of one
-// bar, named, coloured and valued.
-//
-// Nothing moves under it — the strip is drawn at a fixed place from data that
-// only a refetch replaces — so the rows are read once, at the click, and the
-// pin is dropped outright by anything that could stale them (setCharts) or
-// move them (layout).
-type detailTooltip struct {
-	title string
-	rows  []charts.ReadoutRow
-	// x and y are the screen position of the click, which the box is placed
-	// against.
-	x, y int
+	// TotalFormat renders the bar's total, drawn after it. nil formats with
+	// charts.FormatValue, which carries no unit.
+	TotalFormat func(float64) string
 }
 
 // Chart-strip geometry. The strip is a section bar like a dashboard's, then
@@ -46,7 +38,8 @@ const (
 	detailChartTitleH   = charts.PanelTitleHeight
 	detailChartBarH     = 2
 	detailChartLegendH  = 2
-	detailChartsH       = detailChartSectionH + detailChartTitleH + detailChartBarH + detailChartLegendH
+	detailChartBodyH    = detailChartTitleH + detailChartBarH + detailChartLegendH
+	detailChartsH       = detailChartSectionH + detailChartBodyH
 
 	// detailChartMinGridH is how many rows the grid keeps for itself — a
 	// header and a few rows. Below that the strip is dropped entirely: the
@@ -55,11 +48,8 @@ const (
 	detailChartMinGridH = 6
 
 	// detailChartMinPanelW is the narrowest a single chart panel is worth
-	// drawing at. Two of them below this share the strip's width only by
-	// making both unreadable, so the strip is dropped instead.
-	detailChartMinPanelW = 24
-
-	detailChartGutter = 1
+	// drawing at: tuikit's own panel minimum. The strip is dropped below it.
+	detailChartMinPanelW = containers.ChartPanelMinWidth
 )
 
 // chartsRect is the bottom strip of the panel the charts occupy, or the zero
@@ -87,44 +77,51 @@ func (db *DetailBrowser) layout() {
 	// numbers it reports.
 	db.tooltip = nil
 	body := db.bodyRect()
+	db.grid.SetFrameEdges(true, true)
+	if db.principalPane != nil {
+		db.grid.SetBounds(body.X, body.Y, 0, 0)
+		db.syncPrincipalPane()
+		return
+	}
 	if db.objectPane != nil {
 		db.objectPane.layout(body)
 		return
 	}
-	if strip := db.chartsRect(); !strip.IsZero() {
+	strip := db.chartsRect()
+	if !strip.IsZero() {
 		body.H -= strip.H
 	}
+	// The frame's bottom is the next row down unless the chart strip, which
+	// opens with a text section bar, is.
+	db.grid.SetFrameBottom(strip.IsZero())
 	db.grid.SetBounds(body.X, body.Y, body.W, body.H)
 }
 
-func (db *DetailBrowser) bodyRect() core.Rect {
-	r := db.rect
-	if !db.embedded {
-		r.Y++
-		r.H--
-	}
-	r.W, r.H = max(r.W, 0), max(r.H, 0)
-	return r
-}
+func (db *DetailBrowser) bodyRect() core.Rect { return db.frame.Body() }
 
 // pinChartTooltip is the readout for a click at (mx, my), or nil when the
 // click missed every chart panel. The whole panel answers, not just the bar:
 // the segments of a composition bar are as small as one column each, and a
 // click that lands on the wrong side of a boundary would open nothing at
 // all.
-func (db *DetailBrowser) pinChartTooltip(mx, my int) *detailTooltip {
+//
+// The pin is a static snapshot: nothing moves under it — the strip is drawn at
+// a fixed place from data that only a refetch replaces — so its rows are read
+// once, at the click, and it is never refreshed; anything that could stale
+// them (setCharts) or move them (layout) drops it instead.
+func (db *DetailBrowser) pinChartTooltip(mx, my int) *charts.Pin {
 	r := db.chartsRect()
 	if r.IsZero() {
 		return nil
 	}
-	_, panels := detailChartPanels(r, len(db.charts))
-	for i, panel := range panels {
-		if !panel.Contains(mx, my) {
-			continue
-		}
-		return &detailTooltip{title: db.charts[i].Title, rows: db.charts[i].tooltipRows(), x: mx, y: my}
+	// Only the one section's own Panels index the charts; a side panel, were
+	// one added, answers -1.
+	section, i, ok := db.chartSections().PanelAt(r, mx, my)
+	if !ok || section != 0 || i < 0 || i >= len(db.charts) {
+		return nil
 	}
-	return nil
+	c := db.charts[i]
+	return &charts.Pin{Chart: c.Title, Caption: c.Title, Rows: c.tooltipRows(), Snapshot: true, Col: mx, Row: my}
 }
 
 // tooltipRows is one row per segment, in the order the bar stacks them, each
@@ -145,34 +142,49 @@ func (c detailChart) tooltipRows() []charts.ReadoutRow {
 			total += v
 		}
 	}
+	// DrawReadout right-aligns each Value whole, so the percentages line up
+	// on their own but the sizes in front of them end wherever the
+	// percentage starts. Both columns are padded to their widest instead.
 	rows := make([]charts.ReadoutRow, 0, len(c.Series))
+	shares := make([]string, 0, len(c.Series))
+	sizeW, shareW := 0, 0
 	for _, ser := range c.Series {
 		v := ser.At(0)
 		if v <= 0 {
 			continue
 		}
-		value := format(v)
+		size, share := format(v), ""
 		if total > 0 {
-			value = fmt.Sprintf("%s  %.1f%%", value, v/total*100)
+			share = fmt.Sprintf("%.1f%%", v/total*100)
 		}
-		rows = append(rows, charts.ReadoutRow{Label: ser.Label, Value: value, Color: ser.Color})
+		sizeW = max(sizeW, core.DisplayWidth(size))
+		shareW = max(shareW, core.DisplayWidth(share))
+		rows = append(rows, charts.ReadoutRow{Label: ser.Label, Value: size, Color: ser.Color})
+		shares = append(shares, share)
+	}
+	for i := range rows {
+		value := core.PadLeft(rows[i].Value, sizeW)
+		if shareW > 0 {
+			value += "  " + core.PadLeft(shares[i], shareW)
+		}
+		rows[i].Value = value
 	}
 	return rows
 }
 
 // drawChartTooltip renders the pinned readout over the strip. The whole
 // panel is the placement view, not the strip: the box is taller than the
-// five rows the strip has and belongs over the grid above it.
+// five rows the strip has and belongs over the grid above it. A panel
+// narrower than the box shortens its caption and labels, never its values:
+// a pin that drew nothing would leave the click looking ignored and the
+// next one spent dismissing a box nobody saw.
 func (db *DetailBrowser) drawChartTooltip(s tcell.Screen) {
 	if db.tooltip == nil {
 		return
 	}
-	w, h := charts.ReadoutSize(db.tooltip.title, db.tooltip.rows)
-	if w > db.rect.W || h > db.rect.H {
-		return // no room to show it honestly
-	}
-	charts.DrawReadout(s, charts.PlaceReadout(w, h, db.tooltip.x, db.tooltip.y, db.rect, -1),
-		db.tooltip.title, db.tooltip.rows)
+	// The pin is in screen cells: an identity viewport over the panel.
+	r := db.frame.Bounds()
+	db.tooltip.DrawFitted(s, nil, &core.Viewport{View: r, X: r.X, Y: r.Y})
 }
 
 // drawCharts renders the chart strip. Two panels share the width side by
@@ -183,29 +195,28 @@ func (db *DetailBrowser) drawCharts(s tcell.Screen) {
 	if r.IsZero() {
 		return
 	}
-	charts.DrawSectionBar(s, core.Rect{X: r.X, Y: r.Y, W: r.W, H: detailChartSectionH}, "DISK USAGE", nil)
-
-	body, panels := detailChartPanels(r, len(db.charts))
 	// The panel ground first: the gutter and the bars' margins are never
-	// drawn, and would otherwise show the screen's ground.
-	core.FillRect(s, body, ' ', theme.StylePanel())
-	for i, panel := range panels {
-		c := db.charts[i]
-		charts.StackedBar{
+	// drawn, and would otherwise show the screen's ground. The section bar
+	// paints over its own row.
+	core.FillRect(s, r, ' ', theme.StylePanel())
+	db.chartSections().Draw(s, r)
+}
+
+// chartSections is the strip as tuikit lays it out: drawCharts draws it and
+// pinChartTooltip asks it which panel a press landed on, so the click target
+// is always the panel drawn there. Two panels share the width; a strip too
+// narrow for both keeps the first, the data files.
+func (db *DetailBrowser) chartSections() containers.ChartSections {
+	panels := slicex.Map(db.charts, func(c detailChart) charts.Panel {
+		return charts.Panel{Title: c.Title, Plot: charts.StackedBar{
 			Series:     c.Series,
 			Rows:       detailChartBarH,
 			LegendRows: detailChartLegendH,
 			ShowTotal:  true,
-		}.Draw(s, charts.DrawPanelTitle(s, panel, c.Title))
-	}
-}
-
-// detailChartPanels is the chart strip r's geometry below its section bar:
-// the body, and the body divided between n charts side by side, dropping the
-// ones that would not fit rather than shrinking every panel below what its
-// legend can be read at. Drawing and the click hit-test (pinChartTooltip) both
-// take it from here, so a click always lands on the panel drawn under it.
-func detailChartPanels(r core.Rect, n int) (body core.Rect, panels []core.Rect) {
-	body = core.Rect{X: r.X, Y: r.Y + detailChartSectionH, W: r.W, H: r.H - detailChartSectionH}
-	return body, core.SplitColumns(body, n, detailChartGutter, detailChartMinPanelW)
+			Format:     c.TotalFormat,
+		}.DrawHit}
+	})
+	return containers.ChartSections{Sections: []containers.ChartSection{{
+		Title: "DISK USAGE", BodyRows: detailChartBodyH, Panels: panels,
+	}}}
 }

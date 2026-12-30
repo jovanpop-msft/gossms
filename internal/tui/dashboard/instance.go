@@ -5,12 +5,14 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/tuikit/charts"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/core"
-	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // Instance canvas size. Same width as the other dashboards so horizontal
-// scrolling behaves identically; the height is its four sections' sum.
+// scrolling behaves identically; the height is the header row plus its four
+// sections (instanceSections' Height).
 const (
 	InstanceCanvasW = 150
 	InstanceCanvasH = 59
@@ -81,104 +83,50 @@ type LimitRow struct {
 // storage, IO, limits. The returned hits describe where each chart plotted, in
 // r's coordinates — see DrawHistory.
 func DrawInstance(s tcell.Screen, r core.Rect, v InstanceView) []charts.PlotHit {
-	if r.W <= 0 || r.H <= 0 {
-		return nil
-	}
-	DrawHeader(s, core.Rect{X: r.X, Y: r.Y, W: r.W, H: instanceHeaderH}, v.Header)
-
-	hits := make([]charts.PlotHit, 0, 4)
-	y := r.Y + instanceHeaderH
-	y = instanceCPU(s, r, y, v, &hits)
-	y = instanceStorage(s, r, y, v, &hits)
-	y = instanceIO(s, r, y, v, &hits)
-	instanceLimits(s, r, y, v)
-	return hits
+	return instanceSections(v).Draw(s, r)
 }
 
-func instanceCPU(s tcell.Screen, r core.Rect, y int, v InstanceView, hits *[]charts.PlotHit) int {
-	// The shape rides on the CPU section's bar, not a strip of its own: SKU,
-	// generation and cores are what the CPU percentage is read against, and three
-	// static things don't earn a line on a scrolling canvas.
-	body, next := section(s, r, y, instanceBodyH, "INSTANCE", append(append([]charts.KPI{}, v.Shape...), v.CPUKPIs...))
-	drawChart(s, body, "CPU %", charts.HistoryChart{
-		Series:    v.CPU,
-		Scale:     charts.Scale{Min: 0, Max: 100},
-		TimeLabel: v.Header.SampleTime,
-		Interval:  v.Interval,
-	}, hits)
-	return next
-}
-
-func instanceStorage(s tcell.Screen, r core.Rect, y int, v InstanceView, hits *[]charts.PlotHit) int {
-	body, next := section(s, r, y, instanceBodyH, "INSTANCE STORAGE", v.StorageKPIs)
-	drawChart(s, body, "STORAGE USED (MB) AGAINST THE RESERVED QUOTA", charts.HistoryChart{
-		Series:    v.Storage,
-		Scale:     v.StorageScale,
-		TimeLabel: v.Header.SampleTime,
-		Interval:  v.Interval,
-	}, hits)
-	return next
-}
-
-func instanceIO(s tcell.Screen, r core.Rect, y int, v InstanceView, hits *[]charts.PlotHit) int {
-	body, next := section(s, r, y, instanceBodyH, "INSTANCE IO", v.IOKPIs)
-	cols := splitColumns(body, 2)
-
-	drawChart(s, cols[0], "IO REQUESTS/SEC", charts.HistoryChart{
-		Series:    v.IORequests,
-		TimeLabel: v.Header.SampleTime,
-		Interval:  v.Interval,
-	}, hits)
-	if len(cols) > 1 {
-		drawChart(s, cols[1], "IO BYTES/SEC", charts.HistoryChart{
-			Series:    v.IOBytes,
-			TimeLabel: v.Header.SampleTime,
-			Interval:  v.Interval,
-		}, hits)
+func instanceSections(v InstanceView) containers.ChartSections {
+	history := func(series []charts.Series, scale charts.Scale) func(tcell.Screen, core.Rect) charts.PlotHit {
+		return charts.HistoryChart{
+			Series: series, Scale: scale, TimeLabel: v.Header.SampleTime, Interval: v.Interval,
+		}.DrawHit
 	}
-	return next
-}
-
-// instanceLimitColumnW is one label/value pair's share of the grid. Fixed, not
-// measured, like the tempdb session grid: self-sizing columns make the table
-// jump between readings.
-const instanceLimitColumnW = 48
-
-func instanceLimits(s tcell.Screen, r core.Rect, y int, v InstanceView) int {
-	body, next := section(s, r, y, instanceLimitsH, "INSTANCE LIMITS", nil)
-	if body.W <= 0 || body.H <= 0 {
-		return next
+	limits := widgets.FactList{
+		Rows: len(v.Limits),
+		Row: func(i int) (string, string) {
+			return v.Limits[i].Label, v.Limits[i].Value
+		},
+		ColumnWidth: 48, LabelWidth: 30, PaddingX: 1,
+		Empty: "No limits reported yet.",
 	}
-	pal := theme.Active()
-	core.FillRect(s, body, ' ', theme.StylePanel())
-	if len(v.Limits) == 0 {
-		core.DrawTextClipped(s, body.X+1, body.Y, body.W-2,
-			theme.StylePanel().Foreground(pal.TextDim), "No limits reported yet.")
-		return next
+	return containers.ChartSections{
+		Header: headerBar(v.Header), HeaderRows: instanceHeaderH,
+		Sections: []containers.ChartSection{
+			{
+				// The shape rides on the CPU section's bar, not a strip of its own:
+				// SKU, generation and cores are what the CPU percentage is read
+				// against, and three static things don't earn a line on a
+				// scrolling canvas.
+				Title: "INSTANCE", BodyRows: instanceBodyH,
+				KPIs:   append(append([]charts.KPI{}, v.Shape...), v.CPUKPIs...),
+				Panels: []charts.Panel{{Title: "CPU %", Plot: history(v.CPU, charts.Scale{Min: 0, Max: 100})}},
+			},
+			{
+				Title: "INSTANCE STORAGE", BodyRows: instanceBodyH, KPIs: v.StorageKPIs,
+				Panels: []charts.Panel{{Title: "STORAGE USED (MB) AGAINST THE RESERVED QUOTA", Plot: history(v.Storage, v.StorageScale)}},
+			},
+			{
+				Title: "INSTANCE IO", BodyRows: instanceBodyH, KPIs: v.IOKPIs,
+				Panels: []charts.Panel{
+					{Title: "IO REQUESTS/SEC", Plot: history(v.IORequests, charts.Scale{})},
+					{Title: "IO BYTES/SEC", Plot: history(v.IOBytes, charts.Scale{})},
+				},
+			},
+			{
+				Title: "INSTANCE LIMITS", BodyRows: instanceLimitsH,
+				Panels: []charts.Panel{{Content: limits.Draw}},
+			},
+		},
 	}
-
-	// Column-major: a grid one row short drops the tail of the *last* column,
-	// not the second half of every one.
-	cols := max((body.W-2)/instanceLimitColumnW, 1)
-	rows := (len(v.Limits) + cols - 1) / cols
-	rows = min(rows, body.H)
-	if rows == 0 {
-		return next
-	}
-	labelStyle := theme.StylePanel().Foreground(pal.TextDim)
-	valueStyle := theme.StylePanel()
-	for i, lim := range v.Limits {
-		col, row := i/rows, i%rows
-		x := body.X + 1 + col*instanceLimitColumnW
-		if row >= rows || x >= body.Right() {
-			continue
-		}
-		w := min(instanceLimitColumnW-1, body.Right()-x)
-		labelW := min(30, w)
-		core.DrawTextClipped(s, x, body.Y+row, labelW, labelStyle, lim.Label)
-		if w > labelW {
-			core.DrawTextClipped(s, x+labelW, body.Y+row, w-labelW, valueStyle, lim.Value)
-		}
-	}
-	return next
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -27,21 +28,12 @@ type scopedConfigBoolRow struct {
 	row  *propsheet.SelectRow
 }
 
-func findScopedConfig(configs []*gosmo.DatabaseScopedConfig, name string) *gosmo.DatabaseScopedConfig {
-	for _, c := range configs {
-		if c.Name == name {
-			return c
-		}
-	}
-	return nil
-}
-
 // newScopedConfigIntEditor returns a builder that creates an editable Int
 // row for a named scoped configuration option, appending it to *tracked.
 // An option missing on this server/edition renders as a disabled "N/A" row.
 func newScopedConfigIntEditor(configs []*gosmo.DatabaseScopedConfig, tracked *[]scopedConfigRow) func(name, label, unit string) *propsheet.TextRow {
 	return func(name, label, unit string) *propsheet.TextRow {
-		c := findScopedConfig(configs, name)
+		c := findPtr(configs, func(c *gosmo.DatabaseScopedConfig) bool { return c.Name == name })
 		if c == nil {
 			row := propsheet.Text(label, "N/A", 12)
 			row.SetEnabled(false)
@@ -77,7 +69,7 @@ func newScopedConfigIntEditor(configs []*gosmo.DatabaseScopedConfig, tracked *[]
 // sent — the "never let a control silently do nothing" rule.
 func newScopedConfigBoolEditor(configs []*gosmo.DatabaseScopedConfig, tracked *[]scopedConfigBoolRow) func(name, label string) propsheet.Row {
 	return func(name, label string) propsheet.Row {
-		c := findScopedConfig(configs, name)
+		c := findPtr(configs, func(c *gosmo.DatabaseScopedConfig) bool { return c.Name == name })
 		if c == nil {
 			row := propsheet.Text(label, "N/A", 12)
 			row.SetEnabled(false)
@@ -141,12 +133,9 @@ func pageDatabaseScopedConfig(sc *db.ServerConn, dbName string) propPage {
 			var intRows []scopedConfigRow
 			var boolRows []scopedConfigBoolRow
 			cfgInt := newScopedConfigIntEditor(configs, &intRows)
-			cfgBool := newScopedConfigBoolEditor(configs, &boolRows)
+			scopedBool := newScopedConfigBoolEditor(configs, &boolRows)
 
-			rows := make([][]string, len(configs))
-			for i, c := range configs {
-				rows[i] = []string{c.Name, c.Value, c.ValueForSecondary}
-			}
+			rows := slicex.Map(configs, func(c *gosmo.DatabaseScopedConfig) []string { return []string{c.Name, c.Value, c.ValueForSecondary} })
 			grid := controls.NewDataGrid()
 			grid.SetData([]string{"Configuration", "Value", "Value for secondary"}, rows)
 			grid.SetCellCursor(true)
@@ -154,17 +143,17 @@ func pageDatabaseScopedConfig(sc *db.ServerConn, dbName string) propPage {
 			f := propsheet.NewForm(
 				propsheet.Section("Query optimizer"),
 				cfgInt("MAXDOP", "Max DOP", ""),
-				cfgBool("LEGACY_CARDINALITY_ESTIMATION", "Legacy cardinality estimation"),
-				cfgBool("PARAMETER_SNIFFING", "Parameter sniffing"),
-				cfgBool("QUERY_OPTIMIZER_HOTFIXES", "Query optimizer hotfixes"),
-				cfgBool("INTERLEAVED_EXECUTION_TVF", "Interleaved execution for TVFs"),
-				cfgBool("BATCH_MODE_MEMORY_GRANT_FEEDBACK", "Batch mode memory grant feedback"),
-				cfgBool("BATCH_MODE_ADAPTIVE_JOINS", "Batch mode adaptive joins"),
-				cfgBool("TSQL_SCALAR_UDF_INLINING", "TSQL scalar UDF inlining"),
-				cfgBool("ACCELERATED_PLAN_FORCING", "Accelerated plan forcing"),
-				cfgBool("OPTIMIZED_PLAN_FORCING", "Optimized plan forcing"),
+				scopedBool("LEGACY_CARDINALITY_ESTIMATION", "Legacy cardinality estimation"),
+				scopedBool("PARAMETER_SNIFFING", "Parameter sniffing"),
+				scopedBool("QUERY_OPTIMIZER_HOTFIXES", "Query optimizer hotfixes"),
+				scopedBool("INTERLEAVED_EXECUTION_TVF", "Interleaved execution for TVFs"),
+				scopedBool("BATCH_MODE_MEMORY_GRANT_FEEDBACK", "Batch mode mem. grant feedback"),
+				scopedBool("BATCH_MODE_ADAPTIVE_JOINS", "Batch mode adaptive joins"),
+				scopedBool("TSQL_SCALAR_UDF_INLINING", "TSQL scalar UDF inlining"),
+				scopedBool("ACCELERATED_PLAN_FORCING", "Accelerated plan forcing"),
+				scopedBool("OPTIMIZED_PLAN_FORCING", "Optimized plan forcing"),
 				propsheet.Section("Miscellaneous"),
-				cfgBool("GLOBAL_TEMPORARY_TABLE_AUTO_DROP", "Global temporary table auto drop"),
+				scopedBool("GLOBAL_TEMPORARY_TABLE_AUTO_DROP", "Global temp table auto drop"),
 				propsheet.Section("All database scoped configurations (sys.database_scoped_configurations)"),
 				propsheet.NewGridRow(grid, 10),
 				propsheet.Note("The grid above is read-only — edit an option from its group above if it has one. \"Value for secondary\" (Always On readable secondaries) isn't editable in this build."),

@@ -3,9 +3,11 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	dbconn "github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/core"
@@ -47,7 +49,10 @@ func (db *DetailBrowser) loadServerDetails(fetchCtx context.Context, app *App, s
 		numaRow := mustPropertyRowIndex(rows, "NUMA Nodes")
 
 		cols := propertyValueColumns
-		db.postPartial(app, seq, cols, rows)
+		// The worker keeps the final rows; only UI callbacks may change the
+		// independent partial rows retained by the grid.
+		partialRows := slicex.Map(rows, func(row []string) []string { return slices.Clone(row) })
+		db.postPartial(app, seq, cols, partialRows)
 
 		ctx, cancel := context.WithTimeout(fetchCtx, childFetchTimeout)
 		defer cancel()
@@ -62,8 +67,11 @@ func (db *DetailBrowser) loadServerDetails(fetchCtx context.Context, app *App, s
 		} else {
 			rows[numaRow][1] = "N/A"
 		}
+		availableMemory, numaNodes := rows[availMemRow][1], rows[numaRow][1]
 		app.postAndWake(func() {
 			if db.run.Current(seq) {
+				partialRows[availMemRow][1] = availableMemory
+				partialRows[numaRow][1] = numaNodes
 				db.grid.RefreshColumnWidths()
 			}
 		})
@@ -171,31 +179,43 @@ func errorLogFilesDetail(ctx context.Context, sc *dbconn.ServerConn, logType gos
 	if err != nil {
 		return nil, nil, err
 	}
-	rows := make([][]string, 0, len(files))
-	for _, f := range files {
-		rows = append(rows, []string{errorLogFileLabel(f), core.FormatBytes(f.SizeBytes)})
-	}
+	rows := slicex.Map(files, func(f *gosmo.ErrorLogFile) []string {
+		return []string{errorLogFileLabel(f), core.FormatBytes(f.SizeBytes)}
+	})
 	return []string{"Log", "Size"}, rows, nil
 }
 
 // errorLogFileDetail builds one log file leaf's detail view. The entry count
 // is what makes it worth a round trip — the size and date are already in the
 // label — so the log is read here as well as enumerated.
+//
+// An archive renumbered since the folder listed it (a cycle outside gossms) is
+// refused, as the Log Viewer does: its number now names another file, whose size
+// and entries would show under this one's label.
 func errorLogFileDetail(ctx context.Context, sc *dbconn.ServerConn, node *explorerNode) ([]string, [][]string, error) {
 	logType, logNum := node.data.LogType, node.data.LogNumber
 	rows := [][]string{
 		{"Log", logType.String()},
 		{"File", node.label},
 	}
-	if files, err := sc.Server.EnumErrorLogs(ctx, logType); err == nil {
-		for _, f := range files {
-			if f.Number == logNum {
-				rows = append(rows,
-					[]string{"Last written", formatSQLDate(f.LastWritten)},
-					[]string{"Size", core.FormatBytes(f.SizeBytes)})
-				break
-			}
+	files, err := sc.Server.EnumErrorLogs(ctx, logType)
+	listed := node.data.LogStamp
+	if err != nil && listed != "" {
+		return nil, nil, err // unchecked, the read could show another file
+	}
+	now := ""
+	for _, f := range files {
+		if f.Number == logNum {
+			now = logFileStamp(f)
+			rows = append(rows,
+				[]string{"Last written", formatSQLDate(f.LastWritten)},
+				[]string{"Size", core.FormatBytes(f.SizeBytes)})
+			break
 		}
+	}
+	if listed != "" && listed != now {
+		return nil, nil, fmt.Errorf("the logs were recycled and %s is now another file: refresh the folder and pick it again",
+			logFileShortLabel(node.data.logFileRef()))
 	}
 	entries, err := sc.Server.ReadLog(ctx, logType, logNum, gosmo.LogSearch{})
 	if err != nil {
@@ -218,17 +238,9 @@ func backupDevicesFolderDetail(ctx context.Context, sc *dbconn.ServerConn, node 
 	if err != nil {
 		return nil, nil, err
 	}
-	devices = filterObjects(node.data.Filter, devices, func(d *gosmo.BackupDevice) nodeData {
-		return nodeData{Name: d.Name}
+	rows := folderRows(node.data.Filter, devices, objs, func(d *gosmo.BackupDevice) ([]string, nodeData) {
+		return []string{d.Name, d.Type, d.PhysicalName}, nodeData{Type: NodeBackupDevice, Name: d.Name}
 	})
-
-	rows := make([][]string, 0, len(devices))
-	out := make([]nodeData, 0, len(devices))
-	for _, d := range devices {
-		rows = append(rows, []string{d.Name, d.Type, d.PhysicalName})
-		out = append(out, nodeData{Type: NodeBackupDevice, Name: d.Name})
-	}
-	*objs = out
 	return []string{"Name", "Type", "Physical Location"}, rows, nil
 }
 
@@ -257,20 +269,12 @@ func serverTriggersFolderDetail(ctx context.Context, sc *dbconn.ServerConn, node
 	if err != nil {
 		return nil, nil, err
 	}
-	triggers = filterObjects(node.data.Filter, triggers, func(t *gosmo.ServerTrigger) nodeData {
-		return nodeData{Name: t.Name, CreateDate: t.CreateDate}
-	})
-
-	rows := make([][]string, 0, len(triggers))
-	out := make([]nodeData, 0, len(triggers))
-	for _, t := range triggers {
-		rows = append(rows, []string{
+	rows := folderRows(node.data.Filter, triggers, objs, func(t *gosmo.ServerTrigger) ([]string, nodeData) {
+		return []string{
 			t.Name, enabledText(t.IsEnabled), strings.Join(t.Events, ", "),
 			formatSQLDate(t.CreateDate), formatSQLDate(t.ModifyDate),
-		})
-		out = append(out, nodeData{Type: NodeServerTrigger, Name: t.Name})
-	}
-	*objs = out
+		}, nodeData{Type: NodeServerTrigger, Name: t.Name, CreateDate: t.CreateDate}
+	})
 	return []string{"Name", "Status", "Events", "Created", "Modified"}, rows, nil
 }
 

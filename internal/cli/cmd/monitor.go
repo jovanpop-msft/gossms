@@ -32,7 +32,7 @@ func MonitorCommands(d Deps) []*spec.Command {
 	}
 }
 
-// The monitor sessions options (D2). --session-database, not --database:
+// The monitor sessions options. --session-database, not --database:
 // that is the connection's -d.
 const (
 	optActive          = "active"
@@ -42,7 +42,7 @@ const (
 )
 
 // viewServerStateDenied is a monitor read's refusal without VIEW SERVER
-// STATE. It is asked first (P7-3): without it the session DMVs return only
+// STATE. It is asked first: without it the session DMVs return only
 // the caller's own session, which ActiveSessions leaves out, so the answer
 // would be an empty list rather than a refusal. The other DMVs refuse (Msg
 // 300), but asking first gives every monitor read the one answer.
@@ -80,17 +80,39 @@ func requireServerState(ctx context.Context, s *gosmo.Server, what string) error
 	return nil
 }
 
+// connectWaitStats is connectServer for a sys.dm_os_wait_stats read: exit 9
+// before the read when the login may not read it. Unlike connectServerState
+// it lets through a login that holds only VIEW SERVER PERFORMANCE STATE on
+// SQL Server 2022 and later, which that DMV needs. The caller closes sc.
+func (d Deps) connectWaitStats(ctx context.Context, inv *spec.Invocation, res *output.Result, what string) (*db.ServerConn, error) {
+	sc, err := d.connectServer(ctx, inv, res)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := sc.Server.CanReadWaitStats(ctx)
+	if err == nil && !ok {
+		err = output.NewError(output.CodePermissionDenied, what+": the login may not read the server's wait statistics",
+			"sys.dm_os_wait_stats needs "+serverStateHint+". Use a login that has it, or have it granted.")
+	}
+	if err != nil {
+		sc.Close()
+		return nil, readError(err)
+	}
+	return sc, nil
+}
+
 // sessionText is the text a session row shows: the running request's batch,
 // or for an idle session the connection's most recent one, as sp_block shows
 // it — an idle head blocker's open transaction began there.
 func sessionText(s *gosmo.ActiveSession) string { return cmp.Or(s.CommandText, s.RecentText) }
 
-// blockerCell is blocked_by: NULL for a session nobody blocks.
-func blockerCell(id int) *string {
-	if id == 0 {
+// nonZeroCell is n, or NULL for 0: a session nobody blocks, a profile with no
+// port.
+func nonZeroCell(n int) *string {
+	if n == 0 {
 		return nil
 	}
-	return ptr(strconv.Itoa(id))
+	return ptr(strconv.Itoa(n))
 }
 
 // --- monitor sessions -------------------------------------------------------
@@ -173,7 +195,7 @@ func (d Deps) monitorSessions(ctx context.Context, inv *spec.Invocation) (*outpu
 	return res, nil
 }
 
-// sessionsSet is monitor sessions' result set: D2's columns.
+// sessionsSet is monitor sessions' result set.
 func sessionsSet(sessions []*gosmo.ActiveSession) output.Set {
 	set := output.Set{Name: "sessions", Columns: []output.Column{
 		{Name: "spid", Type: "smallint"}, {Name: "login", Type: "nvarchar(128)"},
@@ -200,7 +222,7 @@ func sessionsSet(sessions []*gosmo.ActiveSession) output.Set {
 			ptr(strconv.Itoa(s.OpenTransactionCount)), int64Cell(s.CPUTime + s.RequestCPUTime),
 			int64Cell(s.Reads + s.RequestReads), int64Cell(s.Writes + s.RequestWrites),
 			int64Cell(s.LogicalReads + s.RequestLogicalReads), elapsed,
-			blockerCell(s.BlockingSessionID), textOrNull(s.WaitType), int64Cell(s.WaitTimeMS),
+			nonZeroCell(s.BlockingSessionID), textOrNull(s.WaitType), int64Cell(s.WaitTimeMS),
 			textOrNull(s.WaitResource), textOrNull(sessionText(s)),
 		})
 	}
@@ -340,8 +362,7 @@ func blockingChains(sessions []*gosmo.ActiveSession) []chainRow {
 	return slices.Concat(chains...)
 }
 
-// blockingSet is monitor blocking's result set: D2's columns, cycle after
-// depth.
+// blockingSet is monitor blocking's result set, cycle after depth.
 func blockingSet(rows []chainRow) output.Set {
 	set := output.Set{Name: "blocking", Columns: []output.Column{
 		{Name: "head", Type: "smallint"}, {Name: "depth", Type: "int"}, {Name: "cycle", Type: "bit"},
@@ -356,7 +377,7 @@ func blockingSet(rows []chainRow) output.Set {
 		s := r.Session
 		set.Rows = append(set.Rows, []*string{
 			ptr(strconv.Itoa(r.Head)), ptr(strconv.Itoa(r.Depth)), bitCell(r.Cycle),
-			ptr(strconv.Itoa(s.SessionID)), blockerCell(s.BlockingSessionID), textOrNull(s.WaitType),
+			ptr(strconv.Itoa(s.SessionID)), nonZeroCell(s.BlockingSessionID), textOrNull(s.WaitType),
 			int64Cell(s.WaitTimeMS), textOrNull(s.WaitResource), ptr(s.LoginName), ptr(s.HostName),
 			ptr(s.ProgramName), textOrNull(s.DatabaseName), ptr(strconv.Itoa(s.OpenTransactionCount)),
 			textOrNull(sessionText(s)),

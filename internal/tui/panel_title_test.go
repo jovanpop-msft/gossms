@@ -13,14 +13,73 @@ import (
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
+	"github.com/radix29/tuikit/layout"
 	"github.com/radix29/tuikit/theme"
 )
+
+func TestQueryStoreReportHeaderMatchesTabFocusAndKeepsMenusBelow(t *testing.T) {
+	saved := *theme.Active()
+	t.Cleanup(func() { theme.SetPalette(saved) })
+	theme.SetPalette(theme.MCRetro)
+
+	a := newTestApp()
+	p := NewQueryStorePanel(a, nil, "HealthClinic", "Queries With High Variation")
+	a.panels.SetActiveIndex(a.panels.AddPanel(p))
+	a.panels.SetBounds(2, 1, 100, 30)
+	screen := core.NewBuffer(104, 33)
+
+	for _, report := range []string{"Queries With High Variation", "Top Resource Consuming Queries"} {
+		p.ShowReport(report)
+		for _, focused := range []bool{true, false} {
+			a.panels.Focus(focused)
+			a.panels.Draw(screen)
+			if got := strings.Trim(screen.Row(2), " │"); got != "Query Store — "+report {
+				t.Fatalf("report header = %q, want Query Store — %s", got, report)
+			}
+			want := theme.StyleTitleInactive()
+			if focused {
+				want = theme.StyleTitleActive()
+			}
+			_, tabStyle, _ := screen.Get(4, 1)
+			_, headerStyle, _ := screen.Get(4, 2)
+			if tabStyle != want || headerStyle != want {
+				t.Fatalf("focused=%v: tab style %v and header style %v, want %v", focused, tabStyle, headerStyle, want)
+			}
+			if !strings.Contains(screen.Row(3), "Report: "+report) ||
+				!strings.Contains(screen.Row(4), "Force Plan") ||
+				p.sel.Cells[qsToolReport].Rect.Y != 3 || p.acts.Cells[qsActForce].Rect.Y != 4 {
+				t.Fatalf("menu rows below %q missing or out of sync with hits", report)
+			}
+			for _, y := range []int{3, 4} {
+				_, style, _ := screen.Get(4, y)
+				if style.GetBackground() != theme.StyleMenuBar().GetBackground() {
+					t.Fatalf("menu row %d lost its toolbar background", y)
+				}
+			}
+		}
+	}
+
+	a.panels.Focus(true)
+	a.panels.Draw(screen)
+	cell := p.sel.Cells[qsToolReport].Rect
+	a.panels.HandleMouse(tcell.NewEventMouse(cell.X, 2, tcell.Button1, 0))
+	a.panels.HandleMouse(tcell.NewEventMouse(cell.X, cell.Y, tcell.Button1, 0))
+	a.panels.HandleMouse(tcell.NewEventMouse(cell.X, cell.Y, tcell.ButtonNone, 0))
+	if a.contextMenu.OverlayActive() {
+		t.Fatal("a drag from the report header opened the Report menu")
+	}
+	a.panels.HandleMouse(tcell.NewEventMouse(cell.X, cell.Y, tcell.Button1, 0))
+	a.panels.HandleMouse(tcell.NewEventMouse(cell.X, cell.Y, tcell.ButtonNone, 0))
+	if !a.contextMenu.OverlayActive() {
+		t.Fatal("a fresh click below the header did not open the Report menu")
+	}
+}
 
 func TestProfilerPromotionRelayoutsExistingViewerWithoutLosingSelection(t *testing.T) {
 	saved := *theme.Active()
 	t.Cleanup(func() { theme.SetPalette(saved) })
 	for name, palette := range map[string]theme.Palette{
-		"Dark": theme.Default, "Light": theme.Light, "MC": theme.MC, "Retro": theme.MCRetro,
+		"Dark": theme.Default, "Light": theme.Light, "MC": theme.MC, "Retro": theme.MCRetro, "Classic": theme.Classic, "Norton": theme.Norton,
 	} {
 		t.Run(name, func(t *testing.T) {
 			theme.SetPalette(palette)
@@ -33,25 +92,25 @@ func TestProfilerPromotionRelayoutsExistingViewerWithoutLosingSelection(t *testi
 					t.Cleanup(v.Close)
 					idx := a.panels.AddPanel(v)
 					a.panels.SetBounds(3, 2, 140, 30)
-					v.grid.SetData([]string{"Event"}, [][]string{{"first"}, {"selected"}})
-					v.grid.SetSelectedCell(1, 0)
+					v.Grid.SetData([]string{"Event"}, [][]string{{"first"}, {"selected"}})
+					v.Grid.SetSelectedCell(1, 0)
 					before := len(inst.Queries())
 					a.openXEventViewer(sc, v.scope, kind.session, "", true, true)
 					if a.panels.PanelAt(idx) != v || a.panels.ActivePanel() != v ||
 						!v.profiler || v.Title() != "XEvent("+kind.label+")" {
 						t.Fatal("Profiler did not promote and reuse the existing viewer")
 					}
-					if v.toolRect.Y != v.rect.Y+1 || v.gridRect.Y <= v.toolRect.Y {
+					if v.Tools.Cells[0].Rect.Y != v.frame.Bounds().Y+1 || v.Grid.Bounds().Y <= v.Tools.Cells[0].Rect.Y {
 						t.Fatal("Profiler promotion left commands or data under the new header")
 					}
-					if v.grid.SelectedRow() != 1 || v.grid.Row(1)[0] != "selected" ||
+					if v.Grid.SelectedRow() != 1 || v.Grid.Row(1)[0] != "selected" ||
 						len(inst.Queries()) != before {
 						t.Fatal("Profiler promotion reset the event selection or started another connection")
 					}
 					screen := core.NewBuffer(146, 36)
 					v.Draw(screen)
-					if !strings.Contains(screen.Row(v.rect.Y), "sql.example.com") ||
-						strings.Contains(screen.Row(v.rect.Y), v.tools.Cells[0].Label) {
+					if !strings.Contains(screen.Row(v.frame.Bounds().Y), "sql.example.com") ||
+						strings.Contains(screen.Row(v.frame.Bounds().Y), v.Tools.Cells[0].Label) {
 						t.Fatal("Profiler header was overpainted by the existing command row")
 					}
 				})
@@ -80,28 +139,41 @@ func TestMonitorConnectionHeadersKeepCommandsBelow(t *testing.T) {
 			defer rm.Close()
 			standard := NewXEventViewer(a, sc, xeProfilerKinds[0].session, "", true)
 			tsql := NewXEventViewer(a, sc, xeProfilerKinds[1].session, "", true)
-			standard.profiler, tsql.profiler = true, true
+			standard.setProfiler(true)
+			tsql.setProfiler(true)
 			for _, tc := range []struct {
 				title string
 				panel interface {
-					Title() string
-					SetBounds(int, int, int, int)
+					layout.Panel
 					SetActive(bool)
-					Draw(tcell.Screen)
-					HandleMouse(*tcell.EventMouse) bool
 				}
 				tools *controls.ToolRow
 			}{
 				{"Replication Monitor", rm, &rm.tools},
-				{"XEvent(Standard)", standard, &standard.tools},
-				{"XEvent(TSQL)", tsql, &tsql.tools},
+				{"XEvent(Standard)", standard, &standard.Tools},
+				{"XEvent(TSQL)", tsql, &tsql.Tools},
 			} {
 				t.Run(tc.title, func(t *testing.T) {
-					tc.panel.SetBounds(3, 2, 140, 30)
-					tc.panel.SetActive(true)
+					panels := layout.NewPanelManager()
+					panels.SetFramed(true)
+					panels.AddPanel(tc.panel)
+					panels.SetBounds(2, 1, 142, 32)
 					screen := core.NewBuffer(146, 34)
-					tc.panel.Draw(screen)
-					heading := strings.TrimSpace(screen.Row(2))
+					for _, focused := range []bool{false, true} {
+						panels.Focus(focused)
+						tc.panel.SetActive(focused)
+						panels.Draw(screen)
+						want := theme.StyleTitleInactive()
+						if focused {
+							want = theme.StyleTitleActive()
+						}
+						_, captionStyle, _ := screen.Get(4, 1)
+						_, headerStyle, _ := screen.Get(4, 2)
+						if captionStyle != want || headerStyle != want {
+							t.Fatal("monitor/profiler tab and header must share panel focus")
+						}
+					}
+					heading := strings.Trim(screen.Row(2), " │")
 					if tc.title == "Replication Monitor" {
 						heading = strings.TrimSpace(strings.TrimSuffix(heading, refreshButtonLabel))
 					}
@@ -157,7 +229,7 @@ func TestReplicationMonitorRefreshTitleMatchesActivityMonitor(t *testing.T) {
 	replication, activity := core.NewBuffer(146, 34), core.NewBuffer(146, 34)
 	rm.Draw(replication)
 	am.Draw(activity)
-	if replication.Row(2) != activity.Row(2) || rm.refreshRect != am.refreshRect {
+	if replication.Row(2) != activity.Row(2) || rm.refreshButton() != am.refreshRect {
 		t.Fatalf("headers differ:\nreplication: %s\nactivity:    %s", replication.Row(2), activity.Row(2))
 	}
 	if !strings.Contains(replication.Row(2), "Refresh time:") ||
@@ -167,7 +239,7 @@ func TestReplicationMonitorRefreshTitleMatchesActivityMonitor(t *testing.T) {
 	for _, busy := range []bool{false, true} {
 		rm.busy = busy
 		rm.Draw(replication)
-		r := rm.refreshRect
+		r := rm.refreshButton()
 		_, style, _ := replication.Get(r.X, r.Y)
 		if style.HasDim() != busy {
 			t.Fatal("Refresh must be dimmed exactly when its action is gated")
@@ -182,7 +254,7 @@ func TestPanelRefreshRenderingHasVisibleThemeHighlight(t *testing.T) {
 	defer am.Close()
 	am.act.sampleAt = time.Now()
 	db := NewDetailBrowser("Object Explorer Details")
-	for _, palette := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro} {
+	for _, palette := range []theme.Palette{theme.Default, theme.Light, theme.MC, theme.MCRetro, theme.Classic, theme.Norton} {
 		theme.SetPalette(palette)
 		for _, active := range []bool{false, true} {
 			am.SetActive(active)
@@ -200,7 +272,7 @@ func TestPanelRefreshRenderingHasVisibleThemeHighlight(t *testing.T) {
 					a, b := core.NewBuffer(w+6, 10), core.NewBuffer(w+6, 10)
 					am.Draw(a)
 					db.Draw(b)
-					if am.refreshRect != db.refreshRect {
+					if am.refreshRect != db.refreshButton() {
 						t.Fatalf("size %v: drawing and hit areas differ between panels", size)
 					}
 					if w < 9 || h == 0 {
@@ -210,22 +282,26 @@ func TestPanelRefreshRenderingHasVisibleThemeHighlight(t *testing.T) {
 						continue
 					}
 					if w == 80 && (!strings.Contains(a.Row(am.rect.Y), "SQLDEMO01") ||
-						!strings.Contains(b.Row(db.rect.Y), db.title)) {
+						!strings.Contains(b.Row(db.frame.Bounds().Y), db.title)) {
 						t.Fatal("shared rendering must preserve both panels' title labels")
 					}
 					r := am.refreshRect
 					if r.W != 5 || r.Right() != am.rect.Right()-1 {
 						t.Fatal("refresh must have symmetric padding and a one-column right inset")
 					}
-					titleStyle := theme.StyleTitleInactive()
-					if active {
-						titleStyle = theme.StyleTitleActive()
-					}
+					titleStyle := theme.StylePanelTitle(active)
 					for i, want := range []string{"[", " ", "⟳", " ", "]"} {
 						ac, as, _ := a.Get(r.X+i, r.Y)
 						bc, bs, _ := b.Get(r.X+i, r.Y)
 						if ac != want || bc != want || as != bs {
 							t.Fatalf("active %v disabled %v: column %d differs between refresh buttons", active, disabled, i)
+						}
+						// On a static info bar (Classic) the button sits plain on the bar.
+						if theme.PanelTitleIsStatic() {
+							if as.GetBackground() != titleStyle.GetBackground() || as.GetForeground() != titleStyle.GetForeground() {
+								t.Fatal("refresh on an info bar must sit plain on the bar")
+							}
+							continue
 						}
 						br, bg, bb := as.GetBackground().RGB()
 						tr, tg, tb := titleStyle.GetBackground().RGB()

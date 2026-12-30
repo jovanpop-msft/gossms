@@ -40,6 +40,37 @@ func TestSelectStatementAtCursorSemicolonSeparated(t *testing.T) {
 	}
 }
 
+// Typing a statement and its ';' leaves the caret in the blank gap before the
+// next one, which is no statement of its own.
+func TestSelectStatementAtCursorAfterSemicolon(t *testing.T) {
+	for _, tc := range []struct {
+		text     string
+		row, col int
+		want     string // "" for a no-op
+	}{
+		{"SELECT 1;", 0, 9, "SELECT 1;"},
+		{"SELECT 1;\nSELECT 2;", 0, 9, "SELECT 1;"},
+		{"SELECT 1;  \n\nSELECT 2;", 0, 11, "SELECT 1;"},
+		{"SELECT 1; SELECT 2;", 0, 9, "SELECT 1;"},
+		{"SELECT 1; SELECT 2;", 0, 10, "SELECT 2;"},
+		{"SELECT 1;SELECT 2;", 0, 9, "SELECT 2;"},
+		{"SELECT 1;\n\nSELECT 2;", 1, 0, ""},
+		{"SELECT 1;\nGO\n", 1, 0, ""},
+		{"SELECT 1; -- note", 0, 17, "SELECT 1;"},
+		{"SELECT 1; -- note\nDELETE t;", 0, 12, "SELECT 1;"},
+		{"SELECT 1; /* a */ -- b\nEXEC p", 0, 22, "SELECT 1;"},
+		{"SELECT 1;\n-- head\nSELECT 2;", 0, 9, "SELECT 1;"},
+		{"SELECT 1;\n-- head\nSELECT 2;", 1, 3, "-- head"},
+		{"SELECT 1; /* a */ SELECT 2;", 0, 20, "SELECT 2;"},
+	} {
+		e := newTestEditor(tc.text)
+		setCursor(e, tc.row, tc.col)
+		if ok := SelectStatementAtCursor(e); ok != (tc.want != "") || e.SelectedText() != tc.want {
+			t.Errorf("%q at %d,%d: selected %q (%v), want %q", tc.text, tc.row, tc.col, e.SelectedText(), ok, tc.want)
+		}
+	}
+}
+
 func TestSelectStatementAtCursorGoSeparated(t *testing.T) {
 	e := newTestEditor("SELECT 1\nGO\nSELECT 2\nGO\n")
 
@@ -250,13 +281,14 @@ func TestSelectStatementAtCursorFromFirstAfterOtherStatements(t *testing.T) {
 // A Service Broker statement's own FROM is not a FROM-first query: splitting
 // there made F5 run "FROM SERVICE ..." alone.
 func TestSelectStatementAtCursorServiceBrokerFromIsNotFromFirst(t *testing.T) {
-	for _, stmt := range []string{
-		"BEGIN DIALOG CONVERSATION @h\nFROM SERVICE [s] TO SERVICE 't'",
-		"BEGIN TRAN RECEIVE TOP (1) @m = message_body\nFROM q",
-		"IF @x = 1 GET CONVERSATION GROUP @g\nFROM q",
+	for _, tc := range []struct{ before, stmt string }{
+		{"", "BEGIN DIALOG CONVERSATION @h\nFROM SERVICE [s] TO SERVICE 't'"},
+		{"BEGIN TRAN ", "RECEIVE TOP (1) @m = message_body\nFROM q"},
+		{"IF @x = 1 ", "GET CONVERSATION GROUP @g\nFROM q"},
 	} {
-		t.Run(stmt, func(t *testing.T) {
-			e := newTestEditor(stmt + "\nFROM u SELECT b")
+		stmt := tc.stmt
+		t.Run(tc.before+stmt, func(t *testing.T) {
+			e := newTestEditor(tc.before + stmt + "\nFROM u SELECT b")
 			setCursor(e, 1, 0)
 			if !SelectStatementAtCursor(e) || e.SelectedText() != stmt {
 				t.Fatalf("selected %q, want %q", e.SelectedText(), stmt)
@@ -421,7 +453,7 @@ func statementAtMarker(t *testing.T, script string) string {
 
 func TestSelectStatementAtCursorLeaderBoundaries(t *testing.T) {
 	cases := []struct{ name, script, want string }{
-		// T2: a non-DML statement after the cursor's is no longer swept in.
+		// A non-DML statement after the cursor's is no longer swept in.
 		{"DDL and EXEC after a SELECT", "‸SELECT * FROM dbo.Orders\nDROP TABLE dbo.Staging\nEXEC dbo.Purge",
 			"SELECT * FROM dbo.Orders"},
 		{"the DROP itself", "SELECT 1\n‸DROP TABLE dbo.Staging\nEXEC dbo.Purge", "DROP TABLE dbo.Staging"},
@@ -430,7 +462,7 @@ func TestSelectStatementAtCursorLeaderBoundaries(t *testing.T) {
 		{"KILL after a SELECT", "‸SELECT 1\nKILL 55", "SELECT 1"},
 		{"IF after a DECLARE", "‸DECLARE @x int = 1\nIF @x = 1 PRINT 'a'", "DECLARE @x int = 1"},
 
-		// T3: a WITH followed by '(' is a hint or column list, never a CTE.
+		// A WITH followed by '(' is a hint or column list, never a CTE.
 		{"DELETE with a table hint", "‸DELETE FROM dbo.Orders WITH (ROWLOCK) WHERE OrderID = 42",
 			"DELETE FROM dbo.Orders WITH (ROWLOCK) WHERE OrderID = 42"},
 		{"hint on a later line", "DELETE FROM dbo.Orders\nWITH (ROWLOCK)\n‸WHERE OrderID = 42",
@@ -490,6 +522,112 @@ func TestSelectStatementAtCursorLeaderBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := statementAtMarker(t, tc.script); got != tc.want {
 				t.Fatalf("selected %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A mouse pick (triple-click, line-number click) takes the statement on the
+// clicked row; Ctrl+Enter takes the one a caret in a gap trails.
+func TestSelectStatementAtClickPicksTheRowsStatement(t *testing.T) {
+	const script = "SELECT 1 AS a\n    SELECT 2 AS b\n\nBEGIN\n    SELECT COUNT(*) AS tables FROM sys.tables\n    SELECT COUNT(*) AS views FROM sys.views\nEND\nGO"
+	views := "SELECT COUNT(*) AS views FROM sys.views"
+	cases := []struct {
+		name          string
+		row, col      int
+		click, ctrlEn string // "" = nothing selected
+	}{
+		{"block's last statement leaves END", 5, 10, views, views},
+		{"indentation picks the row's statement", 1, 2, "SELECT 2 AS b", "SELECT 1 AS a"},
+		{"indentation col 0", 1, 0, "SELECT 2 AS b", "SELECT 1 AS a"},
+		{"blank row picks nothing", 2, 0, "", "SELECT 2 AS b"},
+		{"END alone", 6, 1, "END", "END"},
+		{"GO picks nothing", 7, 0, "", "END"},
+		{"text of a row", 0, 3, "SELECT 1 AS a", "SELECT 1 AS a"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newTestEditor(script)
+			got := ""
+			if SelectStatementAt(e, c.row, c.col) {
+				got = e.SelectedText()
+			}
+			if got != c.click {
+				t.Errorf("click at (%d,%d) = %q, want %q", c.row, c.col, got, c.click)
+			}
+			e = newTestEditor(script)
+			setCursor(e, c.row, c.col)
+			got = ""
+			if SelectStatementAtCursor(e) {
+				got = e.SelectedText()
+			}
+			if got != c.ctrlEn {
+				t.Errorf("Ctrl+Enter at (%d,%d) = %q, want %q", c.row, c.col, got, c.ctrlEn)
+			}
+		})
+	}
+}
+
+func TestSelectStatementAtClickCaseEndIsNoBoundary(t *testing.T) {
+	cases := []struct{ name, script, want string }{
+		{"CASE in a SELECT", "SELECT CASE WHEN 1 = 1 THEN 1 END AS a FROM t", "SELECT CASE WHEN 1 = 1 THEN 1 END AS a FROM t"},
+		{"nested CASE", "SELECT CASE WHEN 1 = 1 THEN CASE WHEN 2 = 2 THEN 1 END END AS a FROM t",
+			"SELECT CASE WHEN 1 = 1 THEN CASE WHEN 2 = 2 THEN 1 END END AS a FROM t"},
+		{"CASE inside a block", "BEGIN\nSELECT CASE x WHEN 1 THEN 2 END FROM t\nEND",
+			"SELECT CASE x WHEN 1 THEN 2 END FROM t"},
+		{"TRY block", "BEGIN TRY\nDELETE FROM t\nEND TRY", "DELETE FROM t"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			row := strings.Count(c.script, "\n") / 2
+			e := newTestEditor(c.script)
+			if !SelectStatementAt(e, row, 0) {
+				t.Fatal("nothing selected")
+			}
+			if got := e.SelectedText(); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// An IF's body took the ELSE after it, which fails to parse.
+func TestSelectStatementLeavesOutElse(t *testing.T) {
+	cases := []struct{ name, script, want string }{ // ‸ is the caret
+		{"body before ELSE", "IF @x = 1\n    SEL‸ECT 2\nELSE\n    SELECT 3", "SELECT 2"},
+		{"body after ELSE", "IF @x = 1\n    SELECT 2\nELSE\n    SEL‸ECT 3", "SELECT 3"},
+		{"one line", "IF @x = 1 SEL‸ECT 2 ELSE SELECT 3", "SELECT 2"},
+		{"comment after ELSE", "IF @x = 1 SEL‸ECT 2 ELSE -- no\nSELECT 3", "SELECT 2"},
+		{"comment before ELSE", "IF @x = 1 SEL‸ECT 2 /* a */ ELSE SELECT 3", "SELECT 2 /* a */"},
+		{"ELSE IF", "IF @x = 1 PR‸INT 'a' ELSE IF @x = 2 PRINT 'b'", "PRINT 'a'"},
+		{"ELSE BEGIN", "IF @x = 1 DEL‸ETE t WHERE a = 1 ELSE BEGIN SELECT 3 END", "DELETE t WHERE a = 1"},
+		{"ELSE RETURN", "IF @x = 1 SEL‸ECT 2 ELSE RETURN", "SELECT 2"},
+		{"ELSE SET after UPDATE", "IF @x = 1 UPDATE t SET a = 1 ELSE SE‸T @y = 1", "SET @y = 1"},
+		{"uncut body", "IF‸ @x = 1 RETURN ELSE SELECT 3", "IF @x = 1 RETURN"},
+		{"both bodies uncut", "IF‸ @x = 1 RETURN ELSE RETURN", "IF @x = 1 RETURN ELSE RETURN"},
+		{"last of a block", "WHILE @x < 3\nBEGIN\n    SELECT 1\n    SEL‸ECT 2\nEND\nSELECT 3", "SELECT 2"},
+		{"last of a TRY", "BEGIN TRY DEL‸ETE t WHERE a = 1 END TRY BEGIN CATCH THROW END CATCH", "DELETE t WHERE a = 1"},
+		{"only one of a CATCH", "BEGIN TRY SELECT 1 END TRY BEGIN CATCH TH‸ROW END CATCH", "THROW"},
+		{"CASE last in a block", "BEGIN SEL‸ECT CASE WHEN 1 = 1 THEN 1 END END", "SELECT CASE WHEN 1 = 1 THEN 1 END"},
+		{"caret on ELSE", "IF @x = 1 SELECT 2 EL‸SE SELECT 3", "ELSE"},
+		{"CASE's ELSE", "IF @x = 1 SEL‸ECT CASE WHEN 1 = 1 THEN CASE a WHEN 1 THEN 2 ELSE 3 END ELSE 4 END ELSE SELECT 3",
+			"SELECT CASE WHEN 1 = 1 THEN CASE a WHEN 1 THEN 2 ELSE 3 END ELSE 4 END"},
+		{"CASE in parentheses", "SEL‸ECT (CASE WHEN 1 = 1 THEN 1 ELSE 2 END) FROM t WHERE a = 1",
+			"SELECT (CASE WHEN 1 = 1 THEN 1 ELSE 2 END) FROM t WHERE a = 1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			before, after, _ := strings.Cut(c.script, "‸")
+			row := strings.Count(before, "\n")
+			col := utf8.RuneCountInString(before[strings.LastIndex(before, "\n")+1:])
+			e := newTestEditor(before + after)
+			setCursor(e, row, col)
+			if !SelectStatementAtCursor(e) || e.SelectedText() != c.want {
+				t.Errorf("Ctrl+Enter = %q, want %q", e.SelectedText(), c.want)
+			}
+			e = newTestEditor(before + after)
+			if !SelectStatementAt(e, row, col) || e.SelectedText() != c.want {
+				t.Errorf("click = %q, want %q", e.SelectedText(), c.want)
 			}
 		})
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	gosmo "github.com/radix29/gosmo"
+
+	"github.com/radix29/gokit/slicex"
 )
 
 // Family is one kind of object Script As covers.
@@ -86,6 +88,8 @@ const (
 	WorkloadGroup
 	ExternalResourcePool
 	DatabaseMail
+	Policy
+	PolicyCondition
 )
 
 // Verb is what a script does with its object: one of gosmo's DDL verbs, a
@@ -143,11 +147,7 @@ func Verbs(f Family) []Verb {
 	if vs == nil {
 		return nil
 	}
-	out := make([]Verb, len(vs))
-	for i, v := range vs {
-		out[i] = v.verb
-	}
-	return out
+	return slicex.Map(vs, func(v verbGen) Verb { return v.verb })
 }
 
 // For is f's generator for v, or nil when f does not offer v.
@@ -178,9 +178,10 @@ func Script(ctx context.Context, srv *gosmo.Server, f Family, v Verb, t Target) 
 // sys.sp_executesql can only fail. A system database is the exception: its
 // CREATE script is assembled from metadata gossms can read, as a user
 // database's is. The built-in resource pools and workload groups, which gosmo
-// scripts as an ALTER and refuses to DROP, are system objects too.
+// scripts as an ALTER and refuses to DROP, are system objects too. A system
+// policy or condition is an ordinary msdb row, scripted as in SSMS.
 func Offered(f Family, isSystem bool) bool {
-	return families[f] != nil && (!isSystem || f == Database)
+	return families[f] != nil && (!isSystem || f == Database || f == Policy || f == PolicyCondition)
 }
 
 // azureRefused lists the verbs whose script an Azure engine edition refuses.
@@ -456,6 +457,12 @@ var (
 	scriptDatabaseMail serverScriptFn = func(s *gosmo.ServerScripter, ctx context.Context, t Target) (string, error) {
 		return s.ScriptDatabaseMail(ctx)
 	}
+	scriptPolicy serverScriptFn = func(s *gosmo.ServerScripter, ctx context.Context, t Target) (string, error) {
+		return s.ScriptPolicy(ctx, t.Name)
+	}
+	scriptPolicyCondition serverScriptFn = func(s *gosmo.ServerScripter, ctx context.Context, t Target) (string, error) {
+		return s.ScriptPolicyCondition(ctx, t.Name)
+	}
 )
 
 // families is the per-family table. Verb order follows SSMS: CREATE, ALTER,
@@ -597,6 +604,11 @@ var families = map[Family][]verbGen{
 	// one statement removes a configuration. Passwords are placeholders.
 	// 'Database Mail XPs' is a server option, not part of it.
 	DatabaseMail: {{Create, serverDDL(gosmo.ScriptCreate, scriptDatabaseMail)}},
+
+	// msdb.dbo.sp_syspolicy_* calls. A policy's script does not include its
+	// conditions, category or schedule. No ALTER, as in SSMS.
+	Policy:          serverDDLVerbs(scriptPolicy),
+	PolicyCondition: serverDDLVerbs(scriptPolicyCondition),
 }
 
 // indexMaintenanceVerbs are the three maintenance statements an index offers
@@ -740,7 +752,8 @@ func serverDDL(v gosmo.ScriptVerb, f serverScriptFn) Generator {
 	}
 }
 
-// DatabaseObjectsResult is what DatabaseObjects returns.
+// DatabaseObjectsResult is what DatabaseObjects, WriteDatabase and
+// WriteTableData return.
 type DatabaseObjectsResult struct {
 	// Text is the script: the database context, a header naming what is not
 	// scripted, the warnings as comments, then the objects in creation order.
@@ -751,7 +764,11 @@ type DatabaseObjectsResult struct {
 	// lists.
 	Objects int
 	Notes   []string
-	// Warnings is gosmo's DatabaseObjectScript.Warnings — a degraded
+	// Rows counts the rows scripted, and DataTables the tables they are of.
+	Rows       int64
+	DataTables int
+	// Warnings is gosmo's DatabaseObjectScript.Warnings, then its
+	// DataScript.Warnings — a degraded
 	// dependency source, each dependency cycle broken, each module naming an
 	// object the script leaves out — also in Text's header.
 	Warnings []string
@@ -819,5 +836,7 @@ func countScripted(objs []gosmo.ScriptedObject) (objects int, notes []string) {
 // DatabaseObjectsHeader states what a database-objects script leaves out, so
 // a reader of the file does not take it for a complete copy.
 const DatabaseObjectsHeader = "-- Not scripted: data, server-level objects, system objects, CLR assemblies,\n" +
-	"-- full-text and Service Broker objects, external objects, credentials,\n" +
+	notScriptedTail
+
+const notScriptedTail = "-- full-text and Service Broker objects, external objects, credentials,\n" +
 	"-- certificates and keys, and dependencies across databases.\n"

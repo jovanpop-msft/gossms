@@ -200,7 +200,7 @@ func TestMailScriptChangesHidesThePassword(t *testing.T) {
 	}
 }
 
-// TestMailAccountKeepsOrReplacesItsCredential pins W8's rule: blank password
+// TestMailAccountKeepsOrReplacesItsCredential pins the rule: blank password
 // and unchanged user name keep the stored credential; a changed user name
 // needs the password again; switching to anonymous drops it.
 func TestMailAccountKeepsOrReplacesItsCredential(t *testing.T) {
@@ -254,7 +254,7 @@ func TestMailAccountKeepsOrReplacesItsCredential(t *testing.T) {
 }
 
 // TestMailCredentialFieldsNeedAlterAnyCredential: msdb db_owner configures
-// accounts, but a Basic credential is a server credential (W8, Msg 15247).
+// accounts, but a Basic credential is a server credential (Msg 15247).
 func TestMailCredentialFieldsNeedAlterAnyCredential(t *testing.T) {
 	responses := append(capabilityResponses(true, nil, []string{"ALTER ANY CREDENTIAL", "CONTROL SERVER"}, nil, nil),
 		mailPageReads()...)
@@ -289,7 +289,7 @@ func TestMailCredentialFieldsNeedAlterAnyCredential(t *testing.T) {
 // TestMailBasicAccountUntouchableWithoutAlterAnyCredential: without ALTER ANY
 // CREDENTIAL the sysmail procedures see no credential, so deleting a Basic
 // account orphans it and any update — even with @no_credential_change = 1 —
-// unlinks it (W14, live on 17). Neither may reach the server.
+// unlinks it (live on 17). Neither may reach the server.
 func TestMailBasicAccountUntouchableWithoutAlterAnyCredential(t *testing.T) {
 	responses := append(capabilityResponses(true, nil, []string{"ALTER ANY CREDENTIAL", "CONTROL SERVER"}, nil, nil),
 		mailPageReads()...)
@@ -356,6 +356,46 @@ func TestMailRenamesRunAfterWhatNamesTheOldName(t *testing.T) {
 	if len(stmts) != 2 || strings.Contains(stmts[0], "operations") || !strings.Contains(stmts[0], "@profile_name = N'ops'") {
 		t.Errorf("the account order is not written under the stored name, before the rename:\n%s", strings.Join(stmts, "\n"))
 	}
+}
+
+func TestMailAccountMoveCommitsProfileAndRetainsSelection(t *testing.T) {
+	sc, inst := newGConn(t, mailPageReads()...)
+	forms, _ := mailPages(t, sc, inst)
+	f := forms[mailPageProfiles]
+	selectGridRow(t, mailGrid(t, f, 0), 0, "ops")
+	accounts := mailGrid(t, f, 1)
+	selectGridRow(t, accounts, 1, "relay1")
+	accounts.SetColumnWidth(1, 25)
+	editText(t, f, "Description", "edited before moving")
+	clickButton(t, f, "Move Up")
+	if accounts.SelectedRow() != 0 || accounts.Row(0)[1] != "relay1" || accounts.ColumnWidth(1) != 25 {
+		t.Fatalf("moved account/view: row %d, cells %v, width %d",
+			accounts.SelectedRow(), accounts.Row(0), accounts.ColumnWidth(1))
+	}
+	profiles := mailGrid(t, f, 0)
+	if got := profiles.Row(profiles.SelectedRow())[2]; got != "edited before moving" {
+		t.Fatalf("profile detail was not committed/redrawn: %q", got)
+	}
+	editText(t, f, "Description", "edited at first boundary")
+	clickButton(t, f, "Move Up")
+	if got := profiles.Row(profiles.SelectedRow())[2]; got != "edited at first boundary" {
+		t.Fatalf("refused account move left the committed profile description stale: %q", got)
+	}
+	clickButton(t, f, "Move Down")
+	if accounts.SelectedRow() != 1 || accounts.Row(1)[1] != "relay1" || accounts.ColumnWidth(1) != 25 {
+		t.Fatal("account move down lost its identity or width")
+	}
+	editText(t, f, "Description", "edited at last boundary")
+	clickButton(t, f, "Move Down")
+	if profiles.Row(profiles.SelectedRow())[2] != "edited at last boundary" ||
+		accounts.SelectedRow() != 1 || accounts.Row(0)[1] != "relay2" || accounts.Row(1)[1] != "relay1" {
+		t.Fatal("refused last account move lost the committed profile edit, account order or selection")
+	}
+	f.Revert()
+	if accounts.Row(0)[1] != "relay2" || accounts.Row(1)[1] != "relay1" {
+		t.Fatalf("reverted account order: %v / %v", accounts.Row(0), accounts.Row(1))
+	}
+	assertNoMailWrites(t, inst)
 }
 
 // TestMailRemovedAccountLeavesTheProfilesPage: an account removed on the
@@ -443,7 +483,7 @@ func TestMailGeneralTurnsOnXPs(t *testing.T) {
 	}
 }
 
-// TestMailFailureMidPlanRollsBack: the msdb writes are one transaction (N2),
+// TestMailFailureMidPlanRollsBack: the msdb writes are one transaction,
 // so a procedure failing after another has run rolls both back, the failure
 // is not a committed one — the pages keep their edits — and 'Database Mail
 // XPs', which follows the COMMIT, never runs.

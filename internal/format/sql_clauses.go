@@ -245,26 +245,41 @@ func (l *sqlLayout) expands(j int, ends map[string]bool, cases bool) bool {
 }
 
 // selectItems is the first select-list item after SELECT at i, past ALL,
-// DISTINCT and TOP (n) [PERCENT] [WITH TIES].
+// DISTINCT and TOP (n) [PERCENT] [WITH TIES]; -1 at none. A part of a dotted
+// name is none of these, as the guard's firstItem reads it too. TOP $(n), a
+// sqlcmd variable, is one operand; any other punctuation there is malformed SQL
+// with no items to find: the guard, which reads "::" as two tokens, would place
+// the first one elsewhere.
 func (l *sqlLayout) selectItems(i int) int {
+	keyword := func(k int) string {
+		if k < 0 || l.qualified(k) {
+			return ""
+		}
+		return l.t[k].up
+	}
 	j := l.nextC[i]
 	for j >= 0 {
-		switch l.t[j].up {
+		switch keyword(j) {
 		case "ALL", "DISTINCT":
 			j = l.nextC[j]
 			continue
 		case "TOP":
 			j = l.nextC[j]
+			if j >= 0 && l.t[j].isPunct("$") && l.tok(l.nextC[j]).isPunct("(") {
+				j = l.nextC[j]
+			}
 			if j >= 0 && l.t[j].isPunct("(") && l.match[j] >= 0 {
 				j = l.match[j]
+			} else if l.tok(j).kind == sqltext.KindPunct {
+				return -1
 			}
 			if j >= 0 {
 				j = l.nextC[j]
 			}
-			if l.tok(j).up == "PERCENT" {
+			if keyword(j) == "PERCENT" {
 				j = l.nextC[j]
 			}
-			if l.tok(j).up == "WITH" && l.nextUp(j) == "TIES" {
+			if keyword(j) == "WITH" && keyword(l.nextC[j]) == "TIES" {
 				j = l.nextC[l.nextC[j]]
 			}
 			continue

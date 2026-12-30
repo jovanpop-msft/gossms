@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/radix29/tuikit/layout"
 	"github.com/radix29/tuikit/loop"
 	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/widgets"
 )
 
 // App is the root application struct, owning the screen and every UI panel —
@@ -34,6 +36,7 @@ type App struct {
 	explorerSplit *layout.Splitter
 
 	explorer *ObjectExplorer
+	listings explorerListings
 	panels   *layout.PanelManager
 
 	// detailBrowser is the always-present Object Explorer Details panel (see
@@ -67,11 +70,21 @@ type App struct {
 	// once a dialog, context menu or menu dropdown has opened or closed since.
 	gestureOverlay core.OverlayGuard[overlayStack]
 
-	menuBar       *controls.MenuBar
-	toolbar       *controls.Toolbar
-	contextMenu   *controls.ContextMenu
-	statusText    string
-	queryPanelCnt int
+	// A press crossing the undersize screen must end before it can activate
+	// newly visible controls.
+	discardMouseGesture bool
+
+	menuBar             *controls.MenuBar
+	toolbar             *controls.Toolbar
+	contextMenu         *controls.ContextMenu
+	schemaMoveRun       latest // owns the pending OE schema picker, through confirmation
+	clipboardMenuTarget clipboardTarget
+	clipboardMenuItems  []controls.MenuItem
+	statusText          string
+	queryPanelCnt       int
+	statusRect          core.Rect
+	statusMenuRect      core.Rect
+	statusMenu          *controls.ToolRow
 
 	// actualPlanEnabled is the "Include Actual Execution Plan" toolbar toggle,
 	// off by default. QueryPanel.runQuery reads it to choose between
@@ -135,12 +148,11 @@ type App struct {
 	// completionCaches).
 	completion completionCaches
 
-	// focus is which half of the window has the keyboard.
-	focus appFocus
-
-	// lastButtons is the button state of the previous mouse event, which
-	// tells pointer motion (coalesced in Run) from a press or release.
-	lastButtons tcell.ButtonMask
+	// events is the event loop (tuikit's loop.EventLoop, wired by
+	// eventLoop): it drains wake, coalesces pointer motion and draws. Its
+	// LastButtons is the previous mouse event's button state, which tells a
+	// resent held button from a fresh press.
+	events loop.EventLoop
 
 	// clipDispatcher moves text between the widgets and the system clipboard;
 	// reach it through App.clip, which builds it.
@@ -167,8 +179,7 @@ type App struct {
 // NewApp constructs the application.
 func NewApp() *App {
 	a := new(App{
-		focus:      focusOnExplorer,
-		statusText: "Ready  |  F1 Help  |  Ctrl+N New Query  |  F9 Connect  |  Ctrl+Q Quit",
+		statusText: "Ready",
 		cfg:        config.Load(),
 	})
 	a.wireTasks()
@@ -190,7 +201,7 @@ func (a *App) Run() error {
 		return fmt.Errorf("init screen: %w", err)
 	}
 	a.setScreen(s)
-	defer s.Fini()
+	defer a.quit()
 
 	applyColorTheme(s, a.cfg.Theme)
 	a.buildUI()
@@ -208,92 +219,52 @@ func (a *App) Run() error {
 	a.draw()
 
 	// tcell v3 has no PollEvent/PostEvent; events come from the EventQ()
-	// channel, which Fini() closes, so the range exits on quit without a
-	// sentinel.
-	for ev := range s.EventQ() {
-		quit, need := a.handleEvent(ev)
-		if quit {
-			return nil
-		}
-		// All-motion tracking sends an event per cell the pointer crosses, and
-		// a frame costs ~6 ms over a results grid: a 400-event drag drew 406
-		// frames and left the screen 2.2 s behind the pointer. A motion event
-		// with more already queued is not drawn — the queued one will be, and
-		// the last of a burst always is. Presses, releases and wheel notches
-		// still draw each, so a widget that lays itself out in Draw (a menu
-		// just opened by the press) is on screen before the next event is
-		// hit-tested against it.
-		if need == skipFrame || need == frameUnlessQueued && len(s.EventQ()) > 0 {
-			continue
-		}
-		a.draw()
-	}
+	// channel, which Fini() closes, so the loop exits on quit without a
+	// sentinel. loop.EventLoop owns the frame skipping: a motion event with
+	// more already queued is not drawn (a 400-event drag drew 406 frames and
+	// left the screen 2.2 s behind the pointer).
+	a.eventLoop().Run()
 	return nil
 }
 
-// frameNeed is whether the event handleEvent just dispatched needs a frame.
-type frameNeed int
-
-const (
-	drawFrame         frameNeed = iota
-	frameUnlessQueued           // pointer motion: skippable while more is queued
-	skipFrame                   // nothing on screen changed
-)
-
-// handleEvent dispatches one event from the queue and reports whether the
-// event loop should quit and whether the event needs a frame. Run owns the
-// drawing, so a test can count frames across an event sequence.
-func (a *App) handleEvent(ev tcell.Event) (quit bool, need frameNeed) {
-	// Every iteration, whatever woke it: Drain clears the wake coalescing
-	// flag before taking the queue, so a post racing this instant still gets
-	// its own wake (loop.Poster.Drain).
-	a.drainPending()
-	a.modals.Sync()
-
-	// The clipboard's share first: a bracketed paste's markers and, between
-	// them, every key — pasted content, not typing, or each pasted newline
-	// arrives as KeyEnter and IntelliSense's commit binding eats it — and the
-	// terminal's OSC 52 reply to a Ctrl+V. A buffered key changes nothing on
-	// screen, and a frame per key made a 10,001-line, 170 KB paste take ~6
-	// minutes; only keys skip it, so a lost end marker never freezes the screen.
-	if consumed, skip := a.clip().HandleEvent(ev); skip {
-		return false, skipFrame
-	} else if !consumed {
-		switch e := ev.(type) {
-		case *tcell.EventResize:
-			a.screen.Sync()
-			a.layoutAll()
-		case *tcell.EventInterrupt:
-			// triggered after background goroutine posts result
-		case *tcell.EventKey:
-			if a.handleKey(e) {
-				return true, skipFrame
-			}
-		case *tcell.EventMouse:
-			a.handleMouse(e)
-			// A press, a release and every wheel notch change the button
-			// state; motion alone repeats it. Only motion is coalesced.
-			btns := e.Buttons()
-			if btns == a.lastButtons && btns&wheelButtons == 0 {
-				need = frameUnlessQueued
-			}
-			a.lastButtons = btns
-		}
+// eventLoop returns a's event loop, wiring its handlers on first use, so a
+// test App that never ran Run dispatches through the same path.
+//
+// Every Dispatch, whatever woke it, drains wake first (loop.Poster.Drain) and
+// syncs the modal stack so input routing sees what the drained callbacks
+// changed. The clipboard's share comes next: a bracketed paste's markers and,
+// between them, every key — pasted content, not typing, or each pasted newline
+// arrives as KeyEnter and IntelliSense's commit binding eats it — and the
+// terminal's OSC 52 reply to a Ctrl+V. After the event, the stack is synced
+// again before drawing: the event may have opened or closed a dialog, and
+// draw() renders straight from modals.Open().
+func (a *App) eventLoop() *loop.EventLoop {
+	l := &a.events
+	if l.Key != nil {
+		return l
 	}
-
-	// Re-sync before drawing: the event just handled may have opened or
-	// closed a dialog, and draw() renders straight from modals.Open(). The
-	// top-of-loop sync still runs so input routing sees drainPending's
-	// changes.
-	a.modals.Sync()
-	a.abandonStaleFormat()
-	a.explorer.syncActiveDatabase()
-	return false, need
+	l.Screen = a.screen
+	l.Poster = &a.wake
+	l.Before = a.modals.Sync
+	l.Filter = func(ev tcell.Event) (bool, bool) { return a.clip().HandleEvent(ev) }
+	l.Resize = a.layoutAll
+	l.Key = a.handleKey
+	l.Mouse = a.handleMouse
+	l.After = func() {
+		a.modals.Sync()
+		a.abandonStaleFormat()
+		a.explorer.syncActiveDatabase()
+	}
+	l.Draw = a.draw
+	return l
 }
 
-// wheelButtons is every wheel direction in a tcell.ButtonMask — wheel notches
-// arrive as repeated identical masks, but each is a discrete scroll, not motion.
-const wheelButtons = tcell.WheelUp | tcell.WheelDown | tcell.WheelLeft | tcell.WheelRight
+// handleEvent dispatches one event and reports whether the event loop should
+// quit and whether the event needs a frame. Run owns the drawing, so a test
+// can count frames across an event sequence.
+func (a *App) handleEvent(ev tcell.Event) (quit bool, need loop.Frame) {
+	return a.eventLoop().Dispatch(ev)
+}
 
 // postAndWake queues fn to run on the UI goroutine and immediately wakes the
 // event loop, without waiting for an unrelated key or mouse event. Call it from
@@ -306,9 +277,9 @@ const wheelButtons = tcell.WheelUp | tcell.WheelDown | tcell.WheelLeft | tcell.W
 // New*Dialog.post.
 func (a *App) postAndWake(fn func()) { a.wake.Post(fn) }
 
-// drainPending runs the callbacks background goroutines have posted. handleEvent
-// calls it at the top of every iteration; tests without an event loop call it
-// by hand.
+// drainPending runs the callbacks background goroutines have posted. The event
+// loop drains wake at the top of every Dispatch itself (eventLoop); tests
+// without an event loop call this by hand.
 func (a *App) drainPending() { a.wake.Drain() }
 
 // wakeEventLoop nudges the event loop to run one more iteration, draining
@@ -339,19 +310,17 @@ func (a *App) buildUI() {
 	a.explorerSplit = newVerticalSplitter()
 
 	a.panels = layout.NewPanelManager()
+	a.panels.SetFramed(true)
 	a.panels.EmptyText = "(no panels open — Ctrl+N for a new query)"
 	a.detailBrowser = a.newDetailBrowser()
 	a.panels.AddPanel(a.detailBrowser)
 	a.panels.OnCloseTab = a.requestClosePanel
 
-	a.menuBar = controls.NewMenuBar()
-	a.menuBar.SetMenus(a.buildMenus())
-	// Rebuilt on every open, for Query > Compare with ▸: its submenu lists the
-	// plans open right now, which no toggle's rebuild would keep current.
-	a.menuBar.OnBeforeOpen = func() { a.menuBar.SetMenus(a.buildMenus()) }
+	a.menuBar = a.newMenuBar()
 
 	a.toolbar = controls.NewToolbar()
 	a.toolbar.SetButtons(a.buildToolbar())
+	a.menuBar.SetToolbar(a.toolbar)
 
 	a.contextMenu = new(controls.ContextMenu{})
 
@@ -363,9 +332,18 @@ func (a *App) buildUI() {
 // newVerticalSplitter is the app's explorer | panels split: the explorer
 // starts at 30% and can take at most 80%. Every top/bottom split (an editor
 // or grid over results/details) is a layout.NewStackSplitter.
+//
+// The bar is the one border the explorer's frame and the panels' frame share
+// (SetJoinedFrames), not a line between two borders of their own, which cost
+// three columns. Focus marks it as always belonging to the focused frame:
+// keyboard focus is always on one side or the other, and each draws it as
+// part of its box. draw makes its ends that frame's corners (SetActiveSide),
+// so a focused ┬/┴ does not paint the other frame's border.
 func newVerticalSplitter() *layout.Splitter {
-	sp := layout.NewSplitter(layout.SplitterVertical, 0.3)
+	sp := layout.NewSplitter(layout.SplitterVertical, 0.25)
 	sp.SetLimits(0.1, 0.8)
+	sp.SetJoinedFrames(true)
+	sp.Focus(true)
 	return sp
 }
 
@@ -389,24 +367,60 @@ func (a *App) layoutAll() {
 	// every key, so the smallest sizes are where re-fitting matters most.
 	a.modals.Relayout()
 
-	w, h := a.screen.Size()
-	if w < 20 || h < 5 {
+	a.statusRect, a.statusMenuRect = core.Rect{}, core.Rect{}
+	if a.statusMenu != nil {
+		a.statusMenu.Layout(core.Rect{}, "")
+	}
+	if a.screenTooSmall() {
+		a.menuBar.Close()
+		if a.events.LastButtons()&^loop.WheelButtons != tcell.ButtonNone {
+			a.discardMouseGesture = true
+			a.drag.Release()
+			a.gestureOwner.Release()
+			a.routeRelease(core.ReleaseNowhere(tcell.NewEventMouse(0, 0, tcell.ButtonNone, 0)))
+		}
 		return
 	}
-	const menuH, statusH = 1, 1
-	contentH := h - menuH - statusH
+	w, h := a.screen.Size()
+	const menuH, footerH = 1, 2
+	contentH := h - menuH - footerH
+	a.statusRect = core.Rect{Y: h - 2, W: w, H: 1}
+	a.statusMenuRect = core.Rect{Y: h - 1, W: w, H: 1}
 
 	a.menuBar.SetBounds(0, 0, w)
-	labelsEnd := a.menuBar.LabelsEnd() + 1 // one blank column after Help
-	a.toolbar.SetBounds(labelsEnd, 0, w-labelsEnd)
 	a.explorerSplit.SetBounds(0, menuH, w, contentH)
 
 	// A hidden explorer is a collapsed first pane: an empty FirstRect, and
-	// the panels get the whole width.
+	// the panels get the whole width. Otherwise both rects take the bar's
+	// column, where the two frames share a border.
 	left := a.explorerSplit.FirstRect()
 	right := a.explorerSplit.SecondRect()
 	a.explorer.SetBounds(left.X, left.Y, left.W, left.H)
 	a.panels.SetBounds(right.X, right.Y, right.W, right.H)
+}
+
+// screenTooSmall reports a terminal below the 20x5 minimum, where draw shows
+// only the resize hint and input is limited to Escape and Ctrl+Q.
+func (a *App) screenTooSmall() bool {
+	if a.screen == nil {
+		return false
+	}
+	w, h := a.screen.Size()
+	return w < 20 || h < 5
+}
+
+// undersizeHint is the text draw shows instead of the UI below the minimum
+// size. An open dialog is not drawn there and gets only Escape (handleKey), so
+// the hint says one is waiting: Ctrl+Q with unsaved work otherwise opened its
+// Save prompt invisibly and looked like it had done nothing. Escape is the one
+// answer offered because it is always the safe one (cancel, keep everything);
+// Tab/Enter stay blocked rather than acting on buttons nobody can see.
+func (a *App) undersizeHint() string {
+	const hint = "Resize terminal (min 20x5)."
+	if a.modals.Top() != nil {
+		return hint + " A dialog is waiting: Esc cancels it."
+	}
+	return hint
 }
 
 func (a *App) draw() {
@@ -419,37 +433,78 @@ func (a *App) draw() {
 	// editor after Ctrl+Tab, Connect's Custom Properties after Tab) on every
 	// later frame. Whatever is active this frame shows it again below.
 	s.HideCursor()
+	if a.screenTooSmall() {
+		hint := widgets.StateRegion{
+			Rect: core.Rect{W: w, H: h},
+			StateOptions: widgets.StateOptions{
+				State: widgets.StateFrame{Text: a.undersizeHint()},
+				Style: func(widgets.StateFrame) tcell.Style { return theme.StyleStatusBar() },
+				Wrap:  true,
+			},
+		}
+		hint.Draw(s)
+		s.Show()
+		return
+	}
 
 	a.menuBar.Draw(s)
-	a.toolbar.Draw(s)
-	a.explorerSplit.Draw(s)
 	if !a.explorerHidden() {
 		a.explorer.Draw(s)
 	}
-	a.panels.Draw(s)
-
 	// Status bar
-	const statusH = 1
 	statusStyle := theme.StyleStatusBar()
-	core.FillRect(s, core.Rect{X: 0, Y: h - statusH, W: w, H: statusH}, ' ', statusStyle)
-	connInfo := ""
+	core.FillRect(s, a.statusRect, ' ', statusStyle)
+	textW := w - 2
+	if pos := a.caretPosition(); pos != "" {
+		// On a narrow terminal the message needs the row more.
+		if posW := core.DisplayWidth(pos); posW*3 <= textW {
+			core.DrawTextRight(s, 1, a.statusRect.Y, textW, statusStyle, pos)
+			textW -= posW + 2
+		}
+	}
+	const separator = "  |  "
+	var status []string
+	if qp := a.activeQueryPanel(); qp != nil {
+		target := "Query: " + qp.statusConnection()
+		message := core.TruncateLine(a.statusText, textW)
+		if message == "" || core.DisplayWidth(target+separator+message) <= textW {
+			status = append(status, target)
+		}
+	}
+	if a.statusText != "" {
+		status = append(status, a.statusText)
+	}
 	if n := len(a.connections); n > 0 {
-		connInfo = fmt.Sprintf("  |  %d server%s connected", n, pluralSuffix(n))
+		status = append(status, fmt.Sprintf("%d server%s connected", n, pluralSuffix(n)))
 	}
 	if n := a.tasks.Running(); n > 0 {
-		connInfo += fmt.Sprintf("  |  %d task%s running", n, pluralSuffix(n))
+		status = append(status, fmt.Sprintf("%d task%s running", n, pluralSuffix(n)))
 	}
 	// DrawTextLine, not DrawTextClipped: a status can carry an error joined
 	// from several (a write's, then the failed repair after it — see
 	// taskRepairNote), and DrawTextClipped drops the line break, running the
 	// second message into the first without a space.
-	core.DrawTextLine(s, 1, h-statusH, w-2, statusStyle, a.statusText+connInfo)
+	core.DrawTextLine(s, 1, a.statusRect.Y, textW, statusStyle, strings.Join(status, separator))
+	a.drawStatusMenu(s)
+	a.panels.DrawContent(s)
+	// After both frames: the bar joins the edges they each drew on it, its
+	// ends as the focused frame's corners.
+	side := layout.SideFirst
+	if a.panels.Focused() {
+		side = layout.SideSecond
+	}
+	a.explorerSplit.SetActiveSide(side)
+	a.explorerSplit.Draw(s)
+	// Floating panels dim and cover the completed workspace, exactly once.
+	a.panels.DrawOverlay(s)
 
 	// Overlays last, so the panels and status bar don't paint over the rows the
 	// menu dropdown and context menu extend into.
-	a.menuBar.DrawOverlay(s)
-	a.toolbar.DrawOverlay(s)
-	if !a.explorerHidden() {
+	overlays := a.overlaySnapshot()
+	if overlays.menuBar || overlays == (overlayStack{}) {
+		a.menuBar.DrawOverlay(s)
+	}
+	if !a.explorerHidden() && overlays == (overlayStack{}) {
 		a.explorer.DrawOverlay(s)
 	}
 	a.drawDragGhost(s, w)
@@ -469,6 +524,19 @@ func (a *App) draw() {
 	s.Show()
 }
 
+// caretPosition is the active query editor's caret for the right end of the
+// status bar, "" when the active panel has no query editor. Both numbers are
+// 1-based; the column is the drawn one, as SSMS's Col is (a tab counts as its
+// width).
+func (a *App) caretPosition() string {
+	qp := a.activeQueryPanel()
+	if qp == nil {
+		return ""
+	}
+	row, _ := qp.editor.CursorPos()
+	return fmt.Sprintf("Ln %d, Col %d", row+1, qp.editor.CursorColumn()+1)
+}
+
 // quit tears the screen down unconditionally — Fini closes EventQ(), ending
 // Run's loop and making the channel unusable. User actions want requestQuit
 // instead, which offers to save unsaved query panels first.
@@ -481,6 +549,8 @@ func (a *App) draw() {
 // Run, and quitting (a.wake.Closed) is what everything else keys off, so it
 // must be set either way. Same reasoning as setStatus's nil check.
 func (a *App) quit() {
+	a.closeListings(nil)
+	a.detailBrowser.Close()
 	a.wake.Close(func() {
 		if a.screen != nil {
 			a.screen.Fini()

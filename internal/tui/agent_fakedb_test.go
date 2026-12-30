@@ -2,6 +2,7 @@ package tui
 
 import (
 	"database/sql/driver"
+	"fmt"
 	"strconv"
 	"time"
 )
@@ -47,8 +48,8 @@ func jobRow(name, category, owner string, enabled bool, deleteLevel, notifyLevel
 // added with no row, so AddStep hands back its name-only handle — the pages
 // discard it. It has to come before any job by-name response: both queries
 // say "WHERE  j.name = @p1", and the job's jobCols columns do not scan into
-// a step's 23.
-var jobStepReadBack = fakeResponse{match: "AND s.step_name = @p2", cols: 23}
+// a step's 24.
+var jobStepReadBack = fakeResponse{match: "AND s.step_name = @p2", cols: 24}
 
 // agentJobResponses answers job reads. The by-name read is scripted before the
 // list read: they differ only by WHERE, so otherwise every by-name lookup would
@@ -64,6 +65,7 @@ func agentJobResponses(job []driver.Value) []fakeResponse {
 		// The Agent state read (gosmo's xp_sqlagent_enum_jobs): no job running.
 		// fakedb answered it empty unscripted; gosmotest fails on it.
 		{match: "xp_sqlagent_enum_jobs", cols: 2},
+		{match: "sysproxysubsystem", cols: 4}, // no proxies
 	}
 }
 
@@ -129,14 +131,14 @@ func agentAlertResponses() []fakeResponse {
 	}
 }
 
-// scheduleRow is one row of the 16-column schedule SELECT.
+// scheduleRow is one row of the 17-column schedule SELECT.
 func scheduleRow(id int64, name string, freqType, freqInterval, recurrence int64, owner string) []driver.Value {
 	return []driver.Value{
 		id, name, true, freqType, freqInterval,
 		int64(1), int64(1), int64(0), recurrence,
 		int64(20260101), int64(99991231),
 		int64(10000), int64(235959),
-		agentEpoch, agentEpoch, owner,
+		agentEpoch, agentEpoch, owner, fmt.Sprintf("00000000-0000-0000-0000-%012d", id),
 	}
 }
 
@@ -149,9 +151,9 @@ func agentScheduleResponses() []fakeResponse {
 		scheduleRow(9, "Weekly Sunday", 8, 1, 1, "appuser"),
 	}
 	return append(scheduleByIDResponses(all),
-		fakeResponse{match: "WHERE sch.name = @p1", cols: 16, rows: [][]driver.Value{all[1]}},
-		fakeResponse{match: "sysjobschedules js ON js.schedule_id", cols: 16, rows: all[:1]},
-		fakeResponse{match: "FROM   msdb.dbo.sysschedules sch", cols: 16, rows: all},
+		fakeResponse{match: "WHERE sch.name = @p1", cols: 17, rows: [][]driver.Value{all[1]}},
+		fakeResponse{match: "sysjobschedules js ON js.schedule_id", cols: 17, rows: all[:1]},
+		fakeResponse{match: "FROM   msdb.dbo.sysschedules sch", cols: 17, rows: all},
 	)
 }
 
@@ -161,7 +163,7 @@ func scheduleByIDResponses(rows [][]driver.Value) []fakeResponse {
 	out := make([]fakeResponse, len(rows))
 	for i, r := range rows {
 		out[i] = fakeResponse{match: "WHERE sch.schedule_id = @p1", arg: strconv.FormatInt(r[0].(int64), 10),
-			cols: 16, rows: [][]driver.Value{r}}
+			cols: 17, rows: [][]driver.Value{r}}
 	}
 	return out
 }

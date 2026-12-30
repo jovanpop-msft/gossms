@@ -1,18 +1,113 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/vt"
 	gosmo "github.com/radix29/gosmo"
+	"github.com/radix29/tuikit/tuikittest"
 	"github.com/radix29/tuikit/widgets"
 )
+
+func TestRestoreNativeRecoveryRemainsVisibleOnShortScreen(t *testing.T) {
+	a := newTestApp()
+	s := tuikittest.NewScreen(100, 20)
+	d := withScreen(NewRestoreDialog(a), s)
+	d.show(nil, "AppDB")
+	d.FocusField(d.rbRecovery)
+	d.HandleKey(key(tcell.KeyDown))
+	d.HandleKey(tuikittest.Rune(' ')) // the arrow moves the cursor; Space chooses
+	d.Draw(s)
+	if _, _, ok := s.Find("(o) WITH NORECOVERY"); !ok || d.selectedRecovery() != gosmo.RestoreWithNoRecovery {
+		t.Fatal("the native form did not reveal the selected recovery option")
+	}
+}
+
+func TestRestoreNativeFormRetainsConditionalChildrenAndFocus(t *testing.T) {
+	a := newTestApp()
+	s := tuikittest.NewScreen(100, 40)
+	d := withScreen(NewRestoreDialog(a), s)
+	d.show(nil, "AppDB")
+	d.histLoaded = true
+	d.fFile.SetValue("retained-native-backup")
+	d.Draw(s)
+	file, target := d.fFile, d.fTarget
+	wide := file.Width()
+	d.FocusField(target)
+	d.rbSource.SetSelected(1)
+	d.syncSourceState()
+	d.Draw(s)
+	if d.Form.FocusedField() != target || !target.Focused() ||
+		d.Form.FocusField(file) {
+		t.Fatal("history mode lost the retained target or exposed its hidden file input")
+	}
+	if _, _, ok := s.Find("Backup Set:"); !ok {
+		t.Fatal("the actual history controls were not rendered")
+	}
+	d.mode = restoreModeInspect
+	d.setModeButtons()
+	if target.Focused() || d.FocusedClipboardTarget() != nil {
+		t.Fatal("the hidden form retained an active input or clipboard target")
+	}
+	d.backToForm()
+	if !target.Focused() || d.ButtonGroup().Focused() || d.Form.FocusedField() != target {
+		t.Fatal("returning from inspection did not restore one actual focus owner")
+	}
+	s.SetSize(35, 18)
+	d.Relayout()
+	d.FocusField(d.rbSource)
+	d.rbSource.SetSelected(0)
+	d.syncSourceState()
+	d.Draw(s)
+	d.rbSource.SetSelected(1)
+	d.syncSourceState()
+	d.Draw(s)
+	d.rbSource.SetSelected(0)
+	d.syncSourceState()
+	d.Draw(s)
+	s.SetSize(100, 40)
+	d.Relayout()
+	d.Draw(s)
+	if d.fFile != file || file.Value() != "retained-native-backup" || file.Width() != wide {
+		t.Fatal("source changes during narrow layout lost the actual field or its preferred width")
+	}
+}
 
 // hdr builds a backup header at a given device position.
 func hdr(pos int, db string) *gosmo.BackupHeader {
 	return &gosmo.BackupHeader{Position: pos, DatabaseName: db}
+}
+
+func TestRestoreInspectReverseTabPreservesHeaderNavigation(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("advanced=%v", advanced), func(t *testing.T) {
+			d := NewRestoreDialog(nil)
+			d.headers = []*gosmo.BackupHeader{hdr(1, "AppDB"), hdr(2, "AppDB")}
+			d.mode = restoreModeInspect
+			d.setModeButtons()
+			d.ModalDialog.Show()
+			d.ButtonGroup().SetFocusedID("restore")
+			ev := tcell.NewEventKey(tcell.KeyTab, "", tcell.ModShift)
+			if advanced {
+				ev = tcell.NewEventKeyEx(tcell.KeyTab, "", tcell.ModShift, true, 0, 1)
+			}
+			d.HandleKey(ev)
+			if d.ButtonGroup().FocusedID() != "files" {
+				t.Fatalf("reverse Tab selected button %s, want files", d.ButtonGroup().FocusedID())
+			}
+			d.HandleKey(tcell.NewEventKey(tcell.KeyLeft, "", 0))
+			if d.headerIdx != 0 || d.ButtonGroup().FocusedID() != "files" {
+				t.Fatal("Left at the first header moved button focus or escaped the boundary")
+			}
+			d.HandleKey(tcell.NewEventKey(tcell.KeyRight, "", 0))
+			if d.headerIdx != 1 || d.ButtonGroup().FocusedID() != "files" {
+				t.Fatal("Right must select the next backup header, not the next button")
+			}
+		})
+	}
 }
 
 // TestRestoreFileNumberSingleSet pins that a device holding one backup set
@@ -129,19 +224,23 @@ func TestAnalyzeAndSelectionAgreeOnTheFirstSet(t *testing.T) {
 
 // filesDialog builds just enough of a RestoreDialog for the Files view's
 // focus ring — its four widgets, with the folder fields enabled to match
-// relocFolder.
+// the custom-folder choice.
 func filesDialog() *RestoreDialog {
-	d := &RestoreDialog{}
-	d.rbReloc = widgets.NewRadioBox("File Locations:", []string{"auto", "original", "folder"})
+	d := NewRestoreDialog(nil)
+	d.mode = restoreModeFiles
+	d.setModeButtons()
+	d.rbReloc = widgets.NewRadioBox("File Locations:", nil)
+	d.relocationChoice = widgets.BindRadioBox(d.rbReloc,
+		[]gosmo.RelocationMode{gosmo.RelocateIfRenamed, gosmo.RelocateNone, gosmo.RelocateToFolders}, restoreRelocationLabel)
 	d.fDataDir = widgets.NewInputField("Data folder:", 40, false)
 	d.fLogDir = widgets.NewInputField("Log folder: ", 40, false)
 	d.btnDefLoc = widgets.NewButton("Default Location", func() {})
-	d.rbReloc.SetSelected(relocFolder)
+	d.relocationChoice.Select(gosmo.RelocateToFolders)
 	d.syncRelocState()
 	return d
 }
 
-// TestFilesFocusLeavesAControlGreyedUnderIt pins that leaving relocFolder
+// TestFilesFocusLeavesAControlGreyedUnderIt pins that leaving custom folders
 // while focus sits on Default Location lands back on the radio: the folder
 // fields and the button grey out the moment the mode changes, and focus left
 // on one would sit on a control that refuses every key.
@@ -152,7 +251,7 @@ func TestFilesFocusLeavesAControlGreyedUnderIt(t *testing.T) {
 		t.Fatalf("setFilesFocus(3) = %d, want 3", got)
 	}
 
-	d.rbReloc.SetSelected(relocOriginal)
+	d.relocationChoice.Select(gosmo.RelocateNone)
 	d.syncRelocState()
 
 	if d.filesFocus != 0 || !d.rbReloc.Focused() {
@@ -160,11 +259,11 @@ func TestFilesFocusLeavesAControlGreyedUnderIt(t *testing.T) {
 	}
 }
 
-// Outside relocFolder Tab passes over the greyed folder fields and Default
+// Outside custom-folder mode Tab passes over the greyed folder fields and Default
 // Location (dialogs.RingStep): the radio and the button row are the only stops.
 func TestFilesTabSkipsTheGreyedFolderControls(t *testing.T) {
 	d := filesDialog()
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 	d.syncRelocState()
 	d.setFilesFocus(0)
 	tab := tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone)
@@ -183,13 +282,17 @@ func TestFilesTabSkipsTheGreyedFolderControls(t *testing.T) {
 // answers "", "" for a nil connection, which is what makes the whole preview
 // path reachable without one.
 func restoreForm() *RestoreDialog {
-	d := &RestoreDialog{}
-	d.rbSource = widgets.NewRadioBox("Restore From:", []string{"Backup File", "Backup History"})
+	d := NewRestoreDialog(nil)
+	d.rbSource = widgets.NewRadioBox("Restore From:", nil)
+	d.sourceChoice = widgets.BindRadioBox(d.rbSource, []bool{false, true}, restoreSourceLabel)
 	d.fFile = widgets.NewInputField("", 40, false)
 	d.btnBrowse = widgets.NewButton("Browse", nil)
 	d.ddHistSet = widgets.NewDropDown("Backup Set: ", nil, 48)
+	d.historyChoice = widgets.BindDropDown(d.ddHistSet, nil, restoreHistoryLabel)
 	d.fTarget = widgets.NewInputField("", 40, false)
-	d.rbReloc = widgets.NewRadioBox("File Locations:", []string{"Auto", "Original", "Folder"})
+	d.rbReloc = widgets.NewRadioBox("File Locations:", nil)
+	d.relocationChoice = widgets.BindRadioBox(d.rbReloc,
+		[]gosmo.RelocationMode{gosmo.RelocateIfRenamed, gosmo.RelocateNone, gosmo.RelocateToFolders}, restoreRelocationLabel)
 	d.fDataDir = widgets.NewInputField("Data folder:", 30, false)
 	d.fLogDir = widgets.NewInputField("Log folder: ", 30, false)
 	return d
@@ -202,7 +305,7 @@ func restoreForm() *RestoreDialog {
 func TestDeviceForRestoreFollowsTheSourceRadio(t *testing.T) {
 	d := restoreForm()
 	d.fFile.SetValue(`  C:\backups\AppDB.bak  `)
-	d.history = []*gosmo.BackupInfo{
+	history := []*gosmo.BackupInfo{
 		{DeviceName: `E:\hist\one.bak`},
 		{DeviceName: `E:\hist\two.bak`},
 	}
@@ -214,7 +317,7 @@ func TestDeviceForRestoreFollowsTheSourceRadio(t *testing.T) {
 
 	// The dropdown has to carry items for a selection to stick — it is
 	// populated from the same history slice in loadHistory.
-	d.ddHistSet = widgets.NewDropDown("Backup Set: ", []string{"set 1", "set 2"}, 48)
+	d.historyChoice.SetValues(history)
 	d.rbSource.SetSelected(1)
 	d.ddHistSet.SetSelected(1)
 	if got := d.deviceForRestore(); got != `E:\hist\two.bak` {
@@ -223,7 +326,7 @@ func TestDeviceForRestoreFollowsTheSourceRadio(t *testing.T) {
 
 	// An empty history with the radio on it must yield nothing rather than
 	// index into it — the callers gate on "" to refuse the restore.
-	d.history = nil
+	d.historyChoice.SetValues(nil)
 	if got := d.deviceForRestore(); got != "" {
 		t.Errorf("empty history gave %q, want empty", got)
 	}
@@ -264,7 +367,7 @@ func TestRestorableHistoryDropsDevicelessEntries(t *testing.T) {
 // ignores a folder the user typed.
 func TestRelocationSnapshotsTheFilesView(t *testing.T) {
 	d := restoreForm()
-	d.rbReloc.SetSelected(relocFolder)
+	d.relocationChoice.Select(gosmo.RelocateToFolders)
 	d.fDataDir.SetValue(`  F:\NewData  `)
 	d.fLogDir.SetValue(`  G:\NewLog  `)
 
@@ -281,12 +384,12 @@ func TestRelocationSnapshotsTheFilesView(t *testing.T) {
 // paths, so a change to the relocation rules updates both sides at once and
 // only a genuine divergence fails.
 func TestPlannedPathsAgreeWithTheRelocationTheRestoreWillUse(t *testing.T) {
-	for _, mode := range []int{relocAuto, relocOriginal, relocFolder} {
+	for _, mode := range []gosmo.RelocationMode{gosmo.RelocateIfRenamed, gosmo.RelocateNone, gosmo.RelocateToFolders} {
 		d := restoreForm()
 		d.files = backupSetFiles()
 		d.headers = []*gosmo.BackupHeader{hdr(1, "AppDB")}
 		d.fTarget.SetValue("  AppDB_Copy  ")
-		d.rbReloc.SetSelected(mode)
+		d.relocationChoice.Select(mode)
 		d.fDataDir.SetValue(`F:\NewData`)
 		d.fLogDir.SetValue(`G:\NewLog`)
 
@@ -313,7 +416,7 @@ func TestPlannedPathsTrimsTheTargetName(t *testing.T) {
 	d := restoreForm()
 	d.files = backupSetFiles()
 	d.headers = []*gosmo.BackupHeader{hdr(1, "AppDB")}
-	d.rbReloc.SetSelected(relocAuto)
+	d.relocationChoice.Select(gosmo.RelocateIfRenamed)
 	d.fTarget.SetValue("   AppDB_Copy   ")
 
 	for logical, path := range d.plannedPaths() {
@@ -346,20 +449,6 @@ func TestAutoFillTargetKeepsAUserTypedName(t *testing.T) {
 	d.autoFillTarget("ThirdDB")
 	if got := d.fTarget.Value(); got != "MyOwnName" {
 		t.Errorf("auto-fill overwrote a typed name with %q", got)
-	}
-}
-
-// Same contract as Backup's: a running restore can be hidden or cancelled, a
-// finished one only closed. Offering Cancel on a finished task cancels a
-// context nothing is listening to.
-func TestRestoreProgressButtonsFollowTheTask(t *testing.T) {
-	d := &RestoreDialog{}
-	if got, want := strings.Join(d.progressButtons(), ","), "Hide,Cancel"; got != want {
-		t.Errorf("no task: %q, want %q", got, want)
-	}
-	d.task = &Task{Done: true}
-	if got, want := strings.Join(d.progressButtons(), ","), "Close"; got != want {
-		t.Errorf("finished task: %q, want %q", got, want)
 	}
 }
 

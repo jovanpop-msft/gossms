@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/radix29/gokit/textutil"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
@@ -240,7 +241,7 @@ func (d Deps) objectList(ctx context.Context, inv *spec.Invocation) (*output.Res
 		{Name: "type", Type: "nvarchar(60)"}, {Name: "is_system", Type: "bit"},
 	}}
 	for _, r := range rows {
-		set.Rows = append(set.Rows, []*string{nonEmpty(r.schema), ptr(r.name), ptr(r.kind), bitCell(r.system)})
+		set.Rows = append(set.Rows, []*string{textutil.Nullable(r.schema), ptr(r.name), ptr(r.kind), bitCell(r.system)})
 	}
 	set.TotalRowCount = len(set.Rows)
 	res.Sets = []output.Set{set}
@@ -436,14 +437,14 @@ func (d Deps) objectSearch(ctx context.Context, inv *spec.Invocation) (*output.R
 }
 
 // lookupObject is the start of every command naming one object: connect to
-// the connection's database and resolve inv's object argument there (D2).
+// the connection's database and resolve inv's object argument there.
 // The caller closes the connection through the returned func.
 func (d Deps) lookupObject(ctx context.Context, inv *spec.Invocation, res *output.Result) (*gosmo.Database, *gosmo.ObjectInfo, func(), error) {
 	sc, dbase, err := d.connectDatabase(ctx, inv, res)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	n, err := parseObjectName(inv.Args[0], dbase.Name)
+	n, err := parseObjectName(inv.Args[0], dbase.Name, serverCollation(dbase.Server()))
 	if err == nil {
 		var o *gosmo.ObjectInfo
 		if o, err = resolveObject(ctx, dbase, n); err == nil {

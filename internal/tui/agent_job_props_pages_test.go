@@ -261,6 +261,35 @@ func TestJobAlertsUnlinkingClearsTheJob(t *testing.T) {
 	assertOneStatement(t, inst, "sp_update_alert @name = N'Sev 20 errors', @job_name = N''")
 }
 
+func TestJobAlertsResponseFollowsPendingLinkAndRevert(t *testing.T) {
+	for _, tc := range []struct {
+		name, original, changed string
+	}{
+		{"Sev 17 errors", "Backup log", agentJobName + " (this job)"},
+		{agentAlertName, agentJobName + " (this job)", "(none)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst, _, form := loadJobAlertsPage(t)
+			grid := plainGrid(t, form)
+			selectGridRow(t, grid, alertNameCol, tc.name)
+			if got := staticValue(t, form, "Response"); got != tc.original {
+				t.Fatalf("initial response = %q, want %q", got, tc.original)
+			}
+			activateGridCell(t, grid, alertNameCol, tc.name, alertLinkCol)
+			if got := staticValue(t, form, "Response"); got != tc.changed {
+				t.Fatalf("pending response = %q, want %q", got, tc.changed)
+			}
+			form.Revert()
+			if got := staticValue(t, form, "Response"); got != tc.original || form.Dirty() {
+				t.Fatalf("reverted response = %q, dirty=%v", got, form.Dirty())
+			}
+			if len(inst.Statements()) != 0 {
+				t.Fatal("local link/Revert wrote to the server")
+			}
+		})
+	}
+}
+
 // Two schedules named Daily, the job attached to the first (id 7). Attached
 // is decided by id: by name, the job's second namesake showed as attached
 // too, so ticking it did nothing and unticking it detached a schedule the
@@ -271,8 +300,8 @@ func TestJobSchedulesTellsTwinNamesApartByID(t *testing.T) {
 		scheduleRow(8, "Daily", 4, 1, 0, "appuser"),
 	}
 	inst, apply, form, _ := loadJobPage(t, []fakeResponse{
-		{match: "sysjobschedules js ON js.schedule_id", cols: 16, rows: twins[:1]},
-		{match: "FROM   msdb.dbo.sysschedules sch", cols: 16, rows: twins},
+		{match: "sysjobschedules js ON js.schedule_id", cols: 17, rows: twins[:1]},
+		{match: "FROM   msdb.dbo.sysschedules sch", cols: 17, rows: twins},
 	}, func(sc *db.ServerConn, n *string) propPage { return pageJobSchedules(sc, n) })
 
 	g := plainGrid(t, form)

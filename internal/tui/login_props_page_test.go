@@ -225,7 +225,7 @@ func serverRolesResponse() fakeResponse {
 // showing the user a tick next to something else. That is why this toggles by
 // name and asserts on the role in the statement.
 func TestServerRolesGrantsTheRoleTheRowIsNamedFor(t *testing.T) {
-	for _, role := range []string{"sysadmin", "securityadmin", "bulkadmin", "public"} {
+	for _, role := range []string{"sysadmin", "securityadmin", "bulkadmin"} {
 		t.Run(role, func(t *testing.T) {
 			name := "appuser"
 			sc, inst := newGConn(t, append(loginResponses(), serverRolesResponse(), noServerPermissions())...)
@@ -294,7 +294,8 @@ func TestServerRolesMembershipIsNotSubstringMatched(t *testing.T) {
 
 	grid := toggleGrid(t, form)
 	for i, row := range grid.Text() {
-		if grid.Values()[i][0] {
+		// public holds every login; it is no row of the members column.
+		if row[0] != "public" && grid.Values()[i][0] {
 			t.Errorf("login %q is shown as a member of %q, but is not one", name, row[0])
 		}
 	}
@@ -340,7 +341,7 @@ func TestLoginAuthLabelNamesEachLoginType(t *testing.T) {
 	}
 }
 
-// TestLoginStatusCountsSessionsUnderTheServerCollation pins B2: a Windows
+// TestLoginStatusCountsSessionsUnderTheServerCollation: a Windows
 // session can report its login in a different case from the one
 // sys.server_principals holds, and on a case-insensitive server it is still
 // that login's session; on a case-sensitive one it is not.

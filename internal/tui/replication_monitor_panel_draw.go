@@ -1,8 +1,12 @@
 package tui
 
 import (
+	"slices"
+
 	"github.com/gdamore/tcell/v3"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
+	"github.com/radix29/tuikit/core"
 )
 
 // replication_monitor_panel_draw.go is Replication Monitor's toolbar and
@@ -18,68 +22,51 @@ const (
 // buildTools makes the toolbar cells. Labels carry the selection, so they are
 // refreshed every draw (refreshToolLabels).
 func (p *ReplicationMonitorPanel) buildTools() {
+	p.rateChoice.SetConfig(containers.ChoiceConfig[rmRate]{
+		Values:  func() []rmRate { return rmRates },
+		Current: func() (rmRate, bool) { return rmRates[p.rateIdx], true },
+		Label:   func(rate rmRate) string { return rate.label },
+		Choose: func(rate rmRate) {
+			p.rateIdx = slices.Index(rmRates, rate)
+			p.startTicker()
+			if !p.busy && p.snap.note == "" && len(p.snap.pubs) > 0 {
+				p.pubsGrid.SetStatus(p.summary())
+			}
+		},
+		Prefix:  "Auto refresh:",
+		Context: func() any { return p.conn },
+	})
+	p.windowChoice.SetConfig(containers.ChoiceConfig[rmWindow]{
+		Values:  func() []rmWindow { return rmWindows },
+		Current: func() (rmWindow, bool) { return rmWindows[p.windowIdx], true },
+		Label:   func(window rmWindow) string { return window.label },
+		Choose: func(window rmWindow) {
+			p.windowIdx = slices.Index(rmWindows, window)
+			p.loadSessions(false)
+		},
+		Prefix:  "History:",
+		Context: func() any { return p.conn },
+	})
 	// A Refresh already running is simply grey; the selectors stay live.
 	p.refreshTools.Cells = []controls.ToolCell{{Label: "Refresh", Action: p.Refresh}}
 	p.refreshTools.Disabled = func(int) bool { return p.busy }
 	p.tools.Cells = []controls.ToolCell{
-		rmToolAuto:    {Action: p.showRateMenu},
-		rmToolHistory: {Action: p.showWindowMenu},
+		rmToolAuto:    {},
+		rmToolHistory: {},
 		rmToolErrors:  {Action: p.toggleErrorsOnly},
 	}
 	p.refreshToolLabels()
 }
 
 func (p *ReplicationMonitorPanel) refreshToolLabels() {
-	p.tools.Cells[rmToolAuto].Label = "Auto refresh: " + rmRates[p.rateIdx].label + " ▾"
-	p.tools.Cells[rmToolHistory].Label = "History: " + rmWindows[p.windowIdx].label + " ▾"
+	p.tools.Cells[rmToolAuto] = p.rateChoice.Button(&p.tools, rmToolAuto, p.app.contextMenu, func() core.Rect { return p.rect })
+	p.tools.Cells[rmToolHistory] = p.windowChoice.Button(&p.tools, rmToolHistory, p.app.contextMenu, func() core.Rect { return p.rect })
 	if p.errorsOnly {
 		p.tools.Cells[rmToolErrors].Label = "Failed sessions only: on"
 	} else {
 		p.tools.Cells[rmToolErrors].Label = "Failed sessions only: off"
 	}
 	p.tools.Cells[rmToolErrors].Selected = p.errorsOnly
-}
-
-func (p *ReplicationMonitorPanel) layoutTools() {
-	p.toolEnd = p.tools.Layout(p.toolRect, "")
-	p.refreshRect = panelRefreshRect(p.rect, true)
-	p.refreshTools.Cells[0].Rect = p.refreshRect
-}
-
-// popMenuAt shows items under tool cell i (i < 0: More), or at the panel's
-// top-left if that cell didn't fit.
-func (p *ReplicationMonitorPanel) popMenuAt(i int, items []controls.MenuItem) {
-	x, y := p.tools.MenuAnchor(i, p.rect)
-	p.app.contextMenu.Show(x, y, items)
-}
-
-func (p *ReplicationMonitorPanel) showRateMenu() {
-	p.popMenuAt(rmToolAuto, controls.ChoiceItems(rmRates, rmRates[p.rateIdx],
-		func(r rmRate) string { return r.label },
-		func(r rmRate) {
-			for i := range rmRates {
-				if rmRates[i] == r {
-					p.rateIdx = i
-				}
-			}
-			p.startTicker()
-			if !p.busy && p.snap.note == "" && len(p.snap.pubs) > 0 {
-				p.pubsGrid.SetStatus(p.summary())
-			}
-		}))
-}
-
-func (p *ReplicationMonitorPanel) showWindowMenu() {
-	p.popMenuAt(rmToolHistory, controls.ChoiceItems(rmWindows, rmWindows[p.windowIdx],
-		func(w rmWindow) string { return w.label },
-		func(w rmWindow) {
-			for i := range rmWindows {
-				if rmWindows[i] == w {
-					p.windowIdx = i
-				}
-			}
-			p.loadSessions(false)
-		}))
 }
 
 func (p *ReplicationMonitorPanel) toggleErrorsOnly() {
@@ -89,27 +76,17 @@ func (p *ReplicationMonitorPanel) toggleErrorsOnly() {
 
 // Draw renders the panel (Panel interface).
 func (p *ReplicationMonitorPanel) Draw(s tcell.Screen) {
-	p.refreshToolLabels()
-	p.layoutTools()
-	h := connectionHeader(p.app, p.conn)
-	h.SampleAt = p.updated
-	drawPanelTitle(s, p.rect, h, p.active, !p.refreshRect.IsZero(), p.busy)
-	p.drawToolRow(s)
-	for _, sp := range p.splits {
-		sp.Draw(s)
-	}
-	grids := p.grids()
-	for _, g := range grids {
-		g.Draw(s)
-	}
-	// Last, over every grid: a cell's menu or value popup draws outside its grid, and
-	// undrawn it still eats every key until Escape.
-	for _, g := range grids {
-		g.DrawOverlay(s)
-	}
+	p.DrawContent(s)
+	p.DrawOverlay(s)
 }
 
-// drawToolRow paints the selectors below the connection header.
-func (p *ReplicationMonitorPanel) drawToolRow(s tcell.Screen) {
-	p.tools.Draw(s, p.toolRect, nil, false)
+func (p *ReplicationMonitorPanel) DrawContent(s tcell.Screen) {
+	p.refreshToolLabels()
+	p.regions.DrawContent(s)
+}
+
+func (p *ReplicationMonitorPanel) DrawOverlay(s tcell.Screen) {
+	// Last, over every grid: a cell's menu or value popup draws outside its grid, and
+	// undrawn it still eats every key until Escape.
+	p.regions.DrawOverlay(s)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
 	"github.com/radix29/tuikit/controls"
@@ -48,13 +49,20 @@ type DetachDatabaseDialog struct {
 func NewDetachDatabaseDialog(app *App) *DetachDatabaseDialog {
 	d := &DetachDatabaseDialog{}
 	d.init(app, newObjectConfig[detachPrefetch]{
-		title:   "Detach Database",
-		noun:    "Database",
-		verb:    "detached",
-		pages:   []string{"General"},
-		fetch:   d.fetchPrefetch,
-		build:   d.buildPages,
-		refresh: app.reloadDatabasesFolder,
+		title: "Detach Database",
+		noun:  "Database",
+		verb:  "detached",
+		pages: []string{"General"},
+		fetch: d.fetchPrefetch,
+		build: d.buildPages,
+		refresh: func(sc *db.ServerConn) {
+			// created is unset when a cancelled or failed detach may not have
+			// happened: the database may still be there, filters and all.
+			if d.created {
+				app.forgetFilters(sc, nodeData{Type: NodeDatabase, Name: d.dbName})
+			}
+			app.reloadDatabasesFolder(sc)
+		},
 	})
 	return d
 }
@@ -189,11 +197,7 @@ func (d *DetachDatabaseDialog) buildPages(pf *detachPrefetch) {
 
 // detachFileRows renders the file list as grid rows.
 func detachFileRows(files []*gosmo.DatabaseFileInfo) [][]string {
-	rows := make([][]string, len(files))
-	for i, f := range files {
-		rows[i] = []string{f.Name, string(f.Type), f.PhysicalName}
-	}
-	return rows
+	return slicex.Map(files, func(f *gosmo.DatabaseFileInfo) []string { return []string{f.Name, string(f.Type), f.PhysicalName} })
 }
 
 // showDetachDatabaseDialog opens Detach Database for one database — the Object

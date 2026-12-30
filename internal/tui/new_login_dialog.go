@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/propsheet"
 )
 
@@ -16,6 +18,10 @@ import (
 type nloginDBRoles struct {
 	dbName    string
 	roleNames []string
+
+	// roleLocked marks, parallel to roleNames, the roles whose members this
+	// connection may not change (gate.MayChangeDatabaseRoleMembers).
+	roleLocked []bool
 
 	// schemaNames is the database's schemas, for the User Mapping page's Default
 	// schema picker: a nonexistent schema fails CREATE USER at apply, which free text
@@ -60,12 +66,10 @@ func fetchNewLoginPrefetch(ctx context.Context, sc *db.ServerConn) (*nloginPrefe
 	if err != nil {
 		return nil, err
 	}
-	dbNames := make([]string, 0, len(dbs))
-	for _, d := range dbs {
-		dbNames = append(dbNames, d.Name)
-	}
-	// Two round trips per ONLINE database, so serially this is 2N latencies inside
-	// one propFetchTimeout before any page shows. A database that drops out here
+	dbNames := slicex.Map(dbs, func(d *gosmo.Database) string { return d.Name })
+	// Two round trips per ONLINE database, plus two for a capability probe not yet
+	// cached, so serially this is up to 4N latencies inside one propFetchTimeout
+	// before any page shows. A database that drops out here
 	// (offline or unreadable) has no roles or schemas to offer, as the User Mapping
 	// page already shows for an offline one.
 	dbRoles, err := eachDatabase(ctx, onlineDatabases(dbs), func(ctx context.Context, d *gosmo.Database) (nloginDBRoles, error) {
@@ -73,22 +77,22 @@ func fetchNewLoginPrefetch(ctx context.Context, sc *db.ServerConn) (*nloginPrefe
 		if err != nil {
 			return nloginDBRoles{}, err
 		}
+		caps := sc.DatabaseCapabilities(ctx, d.Name)
 		var roleNames []string
+		var roleLocked []bool
 		for _, r := range roles {
 			if r.Name == "public" {
 				continue
 			}
 			roleNames = append(roleNames, r.Name)
+			roleLocked = append(roleLocked, !gate.MayChangeDatabaseRoleMembers(sc.Capabilities(), caps, d.Name, r))
 		}
 		schemas, err := d.Schemas(ctx)
 		if err != nil {
 			return nloginDBRoles{}, err
 		}
-		schemaNames := make([]string, len(schemas))
-		for i, sch := range schemas {
-			schemaNames[i] = sch.Name
-		}
-		return nloginDBRoles{dbName: d.Name, roleNames: roleNames, schemaNames: schemaNames}, nil
+		schemaNames := slicex.Map(schemas, func(sch *gosmo.Schema) string { return sch.Name })
+		return nloginDBRoles{dbName: d.Name, roleNames: roleNames, roleLocked: roleLocked, schemaNames: schemaNames}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -98,10 +102,7 @@ func fetchNewLoginPrefetch(ctx context.Context, sc *db.ServerConn) (*nloginPrefe
 	if err != nil {
 		return nil, err
 	}
-	langNames := make([]string, len(langs))
-	for i, lg := range langs {
-		langNames[i] = lg.Name
-	}
+	langNames := slicex.Map(langs, func(lg *gosmo.Language) string { return lg.Name })
 
 	roles, err := sc.Server.ServerRoles(ctx)
 	if err != nil {

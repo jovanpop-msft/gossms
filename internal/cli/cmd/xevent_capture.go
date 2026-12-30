@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/cli/output"
 	"github.com/radix29/gossms/internal/cli/spec"
@@ -22,7 +23,7 @@ import (
 
 // --- xevent capture ---------------------------------------------------------
 
-// The xevent capture options (D9). --session-database, --login and --program
+// The xevent capture options. --session-database, --login and --program
 // are monitor sessions' names: -d/--database is the connection's.
 const (
 	optTemplate      = "template"
@@ -91,11 +92,7 @@ func errorsTemplate() gosmo.EventSessionDefinition {
 }
 
 func captureTemplateNames() []string {
-	out := make([]string, len(captureTemplates))
-	for i, t := range captureTemplates {
-		out[i] = t.name
-	}
-	return out
+	return slicex.Map(captureTemplates, func(t captureTemplate) string { return t.name })
 }
 
 // definition is the template's events and options; ok is false when gosmo

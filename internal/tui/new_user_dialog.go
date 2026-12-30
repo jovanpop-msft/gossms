@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/radix29/gokit/slicex"
 	gosmo "github.com/radix29/gosmo"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/gossms/internal/tui/gate"
 	"github.com/radix29/tuikit/propsheet"
 )
 
@@ -46,9 +48,14 @@ type nuserPrefetch struct {
 	logins        []string
 	windowsLogins []string
 	schemas       []*gosmo.Schema
-	roles         []string
+	roles         []*gosmo.DatabaseRole
 	certNames     []string
 	asymKeyNames  []string
+
+	// dbCaps is what the login may do in the database, for the roles Membership
+	// locks. Probed with the rest of the prefetch: buildPages runs on the UI
+	// goroutine.
+	dbCaps *gosmo.DatabaseCapabilities
 
 	// containment is the database's CONTAINMENT, or "" when unread; then gosmo's own
 	// check is the one that refuses.
@@ -79,9 +86,10 @@ func fetchNewUserPrefetch(ctx context.Context, sc *db.ServerConn, dbName string)
 		// public's membership is implicit and ALTER ROLE public ADD MEMBER is a syntax
 		// error: the exclusion every membership page makes.
 		if r.Name != "public" {
-			pf.roles = append(pf.roles, r.Name)
+			pf.roles = append(pf.roles, r)
 		}
 	}
+	pf.dbCaps = sc.DatabaseCapabilities(ctx, dbName)
 	if pf.schemas, err = d.Schemas(ctx); err != nil {
 		return nil, err
 	}
@@ -193,10 +201,7 @@ func nuserKindLabel(k gosmo.UserKind) string {
 // too; the gating is honesty about what is sent.
 func buildNewUserGeneralPage(sc *db.ServerConn, dbName string, pf *nuserPrefetch) *nuserGeneral {
 	kinds := nuserKindsFor(pf)
-	labels := make([]string, len(kinds))
-	for i, k := range kinds {
-		labels[i] = nuserKindLabel(k)
-	}
+	labels := slicex.Map(kinds, nuserKindLabel)
 	g := &nuserGeneral{
 		kinds:    kinds,
 		name:     propsheet.Text("User name", "", 30),
@@ -406,29 +411,35 @@ func buildNewPrincipalOwnedSchemasPage(all []*gosmo.Schema, noun string, name fu
 }
 
 // buildNewUserMembershipPage is a tick list of the database's roles, public
-// excluded; every ticked role gets an ADD MEMBER.
+// excluded; every ticked role gets an ADD MEMBER. A role the login may not
+// change is locked, as on User Properties' Membership page: its refusal would
+// arrive after the user was created.
 func buildNewUserMembershipPage(sc *db.ServerConn, dbName string, pf *nuserPrefetch, userName func() string) (*propsheet.Form, propApply) {
 	text := make([][]string, len(pf.roles))
 	values := make([][]bool, len(pf.roles))
 	for i, r := range pf.roles {
-		text[i] = []string{r}
+		text[i] = []string{r.Name}
 		values[i] = []bool{false}
 	}
 	grid := propsheet.NewToggleGrid([]string{"Member", "Role"}, []int{0}, 12)
 	grid.SetRows(text, values)
+	locked := lockRoleRows(grid, len(pf.roles), func(i int) bool {
+		return gate.MayChangeDatabaseRoleMembers(sc.Capabilities(), pf.dbCaps, dbName, pf.roles[i])
+	})
 
-	f := propsheet.NewForm(
-		propsheet.Section("Database role membership"),
-		grid,
-		propsheet.Note("public is granted to every user automatically and cannot be removed."),
-	)
+	rows := []propsheet.Row{propsheet.Section("Database role membership"), grid}
+	if len(locked) > 0 {
+		rows = append(rows, propsheet.Note(databaseRolesLockedNote))
+	}
+	rows = append(rows, propsheet.Note("public is granted to every user automatically and cannot be removed."))
+	f := propsheet.NewForm(rows...)
 	apply := func(ctx context.Context) error {
 		d := sc.Server.DatabaseRef(dbName)
 		for i, v := range grid.Values() {
 			if !v[0] {
 				continue
 			}
-			if err := d.RoleRef(pf.roles[i]).AddMember(ctx, userName()); err != nil {
+			if err := d.RoleRef(pf.roles[i].Name).AddMember(ctx, userName()); err != nil {
 				return err
 			}
 		}

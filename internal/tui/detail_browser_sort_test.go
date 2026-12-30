@@ -1,14 +1,155 @@
 package tui
 
 import (
+	"cmp"
+	"database/sql/driver"
+	"fmt"
 	"slices"
 	"strconv"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
 	dbconn "github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/theme"
+	"github.com/radix29/tuikit/tuikittest"
 )
+
+func TestDetailsItemForegroundUsesTypedIdentityAcrossThemesAndSorting(t *testing.T) {
+	saved := *theme.Active()
+	t.Cleanup(func() { theme.SetPalette(saved) })
+	pane := NewDetailBrowser("Details")
+	pane.SetBounds(0, 0, 100, 20)
+	pane.currentNode = &explorerNode{data: nodeData{Type: NodeDatabase}}
+	rows := [][]string{
+		{"Tables", detailFolderValue}, {"Tables", detailFolderValue}, {"dbo", "Schema"},
+		{"Views", detailFolderValue}, {"Server", "Server"}, {"Size", "Object"},
+	}
+	objs := []nodeData{
+		{Type: NodeTables}, {Type: NodeTable, Name: "Tables", IsSystem: true},
+		{Type: NodeSchemaGroup, Schema: "dbo"}, {Type: NodeViews}, {},
+		{Type: NodeTable, Name: "Size"},
+	}
+	pane.showRows([]string{"Name", "Type"}, rows, objs)
+	custom := theme.MCRetro
+	custom.GridItemText = tcell.NewRGBColor(180, 190, 200)
+	custom.GridFolderPrefix = ""
+	s := tuikittest.NewMockScreen(t, 100, 20)
+	for _, tc := range []struct {
+		p            theme.Palette
+		item, folder tcell.Color
+	}{
+		{theme.MCRetro, tcell.NewRGBColor(204, 204, 204), tcell.NewRGBColor(255, 255, 255)},
+		{theme.Light, theme.Light.Text, theme.Light.Text},
+		{theme.MC, theme.MC.Text, theme.MC.Text},
+		{theme.Default, theme.Default.Text, theme.Default.Text},
+		{theme.Classic, theme.Classic.Text, theme.Classic.Text},
+		{custom, custom.GridItemText, tcell.NewRGBColor(255, 255, 255)},
+		{theme.MCRetro, tcell.NewRGBColor(204, 204, 204), tcell.NewRGBColor(255, 255, 255)},
+	} {
+		theme.SetPalette(tc.p)
+		for pass := range 3 {
+			pane.grid.SetSelectedCell(0, 0)
+			pane.Draw(s)
+			b := pane.grid.Bounds()
+			for i := range len(pane.rowObjs) {
+				obj, ok := pane.rowObject(i)
+				if !ok {
+					t.Fatal("displayed row lost its source object")
+				}
+				want := tc.item
+				if obj.Type == NodeTables || obj.Type == NodeViews {
+					want = tc.folder
+				}
+				for col, x := range []int{b.X + 1, b.X + pane.grid.ColumnWidth(0) + 1} {
+					if i == 0 && col == 0 {
+						continue
+					}
+					if _, style, _ := s.Get(x, b.Y+2+i); style.GetForeground() != want {
+						t.Errorf("pass %d type %v col %d foreground = %v, want %v", pass, obj.Type, col, style.GetForeground(), want)
+					}
+				}
+			}
+			switch pass {
+			case 0:
+				pane.grid.SetSort(controls.GridSort{Column: "Name"})
+			case 1:
+				pane.reload = pane.currentNode
+				pane.showRows([]string{"Name", "Type"}, rows, objs)
+			}
+		}
+	}
+}
+
+func TestReviewGroupedFamilyRefreshIsolation(t *testing.T) {
+	responses := []fakeResponse{dbByNameResp(idxDatabase, 5),
+		{match: "FROM   sys.views o", cols: 6, rows: [][]driver.Value{
+			{int64(1), "sales", "vOrders", treeFamilyCreated, treeFamilyCreated, false},
+		}},
+		{match: "FROM   sys.procedures o", cols: 5, rows: [][]driver.Value{
+			{int64(2), "sales", "pOrders", treeFamilyCreated, treeFamilyCreated},
+			{int64(3), "other", "pOther", treeFamilyCreated, treeFamilyCreated},
+		}},
+	}
+	sc, inst := newGConn(t, responses...)
+	peer, _ := newGConn(t, responses...)
+	a := newTestApp()
+	a.groupBySchema = true
+	var viewFolder, procFolder, peerFolder *explorerNode
+	for _, conn := range []*dbconn.ServerConn{sc, peer} {
+		root := a.explorer.AddRoot("server", conn)
+		root.Expanded = true
+		views := &explorerNode{label: "Views", data: nodeData{Type: NodeViews, DBName: idxDatabase, conn: conn}}
+		procs := &explorerNode{label: "Stored Procedures", data: nodeData{Type: NodeStoredProcedures, DBName: idxDatabase, conn: conn}}
+		views.Expanded, procs.Expanded = true, true
+		a.explorer.SetChildren(root, []*explorerNode{views, procs})
+		a.explorer.SetChildren(views, []*explorerNode{{label: "sales.vOrders", data: nodeData{
+			Type: NodeView, DBName: idxDatabase, Schema: "sales", Name: "vOrders",
+		}}})
+		a.explorer.SetChildren(procs, []*explorerNode{
+			{label: "sales.pOrders", data: nodeData{Type: NodeStoredProcedure, DBName: idxDatabase, Schema: "sales", Name: "pOrders"}},
+			{label: "other.pOther", data: nodeData{Type: NodeStoredProcedure, DBName: idxDatabase, Schema: "other", Name: "pOther"}},
+		})
+		if conn == sc {
+			viewFolder, procFolder = views, procs
+		} else {
+			peerFolder = procs
+		}
+	}
+	browser := a.newDetailBrowser()
+	a.detailBrowser = browser
+	defer browser.Close()
+	browser.SetBounds(0, 0, 100, 35)
+	selectGroup := func(folder *explorerNode, schema string) *explorerNode {
+		t.Helper()
+		index := slices.IndexFunc(folder.Children, func(n *explorerNode) bool { return n.data.Schema == schema })
+		if index < 0 {
+			t.Fatalf("no %s schema group in %s", schema, folder.label)
+		}
+		group := folder.Children[index]
+		a.explorer.tree.Select(group)
+		drainUntil(t, a, func() bool { return browser.run.Idle() }, "group Details")
+		if browser.currentNode != group || len(browser.base.rows) != 1 {
+			t.Fatal("group transition did not load the expected collection")
+		}
+		return group
+	}
+	peerGroup := selectGroup(peerFolder, "sales")
+	procSales := selectGroup(procFolder, "sales")
+	procOther := selectGroup(procFolder, "other")
+	savedPeer, savedSales, savedOther := browser.cache[peerGroup], browser.cache[procSales], browser.cache[procOther]
+	selectGroup(viewFolder, "sales")
+	before := len(inst.Reads("FROM   sys.procedures o"))
+	browser.OnRefresh()
+	drainUntil(t, a, func() bool { return browser.run.Idle() }, "Views group Refresh")
+	if browser.cache[peerGroup] != savedPeer || browser.cache[procSales] != savedSales || browser.cache[procOther] != savedOther {
+		t.Fatal("Views refresh evicted an unrelated grouped family, schema or connection")
+	}
+	selectGroup(procFolder, "sales")
+	if len(inst.Reads("FROM   sys.procedures o")) != before {
+		t.Fatal("returning to unrelated group reread healthy metadata")
+	}
+}
 
 // sortTestPane shows a Tables-folder-shaped list on a fresh pane: rows in the
 // loader's order, each with its row object.
@@ -68,7 +209,11 @@ func TestDetailBrowserHeaderClickSortsRowsAndObjects(t *testing.T) {
 	if got, want := gridColumn(db, 0), []string{"dbo.delta", "dbo.beta", "dbo.Alpha", "dbo.gamma"}; !slices.Equal(got, want) {
 		t.Fatalf("Row Count descending = %v, want %v", got, want)
 	}
-	for i, o := range db.rowObjs {
+	for i := range len(db.rowObjs) {
+		o, ok := db.rowObject(i)
+		if !ok {
+			t.Fatal("displayed row lost its source object")
+		}
 		if "dbo."+o.Name != db.grid.Row(i)[0] {
 			t.Errorf("row %d shows %q but its object is %q", i, db.grid.Row(i)[0], o.Name)
 		}
@@ -104,12 +249,56 @@ func TestDetailBrowserReloadSeparatesSameNamedFolderAndSchema(t *testing.T) {
 	db.showRows(groupedFolderColumns, [][]string{{"System Views", "1"}, {"System Views", ""}},
 		[]nodeData{group, folder})
 	db.grid.SetSelectedCell(0, 1)
-	db.reload = db.cursorForReload()
+	db.reload = db.currentNode
 	db.showRows(groupedFolderColumns, [][]string{{"System Views", ""}, {"System Views", "2"}},
 		[]nodeData{folder, group})
 	row, col := db.grid.SelectedCell()
-	if row != 1 || col != 1 || db.rowObjs[row].key() != group.key() {
+	obj, ok := db.rowObject(row)
+	if row != 1 || col != 1 || !ok || obj.key() != group.key() {
 		t.Fatalf("reload selected (%d,%d), want the schema group at (1,1)", row, col)
+	}
+}
+
+func TestDetailBrowserNativeViewBorrowsObjectsAndRestoresLatestLoadingCursor(t *testing.T) {
+	a := newTestApp()
+	node, _ := newConnectedNode("Tables")
+	result := func(names ...string) *detailResult {
+		r := &detailResult{cols: []string{"Name", "Rank"}}
+		for i, name := range names {
+			r.rows = append(r.rows, []string{name, strconv.Itoa(i)})
+			r.objs = append(r.objs, nodeData{Type: NodeTable, Schema: "dbo", Name: name})
+		}
+		return r
+	}
+	pane := NewDetailBrowser("Details")
+	defer pane.Close()
+	pane.SetBounds(0, 0, 100, 20)
+	original := result("Beta", "Alpha", "Gamma")
+	pane.cache[node] = original
+	pane.ShowNodeDetails(a, node)
+	pane.grid.SortByColumn(0)
+	if pane.grid.Row(0)[0] != "Alpha" || &pane.rowObjs[0] != &original.objs[0] {
+		t.Fatal("native presentation did not sort borrowed source objects")
+	}
+	pane.grid.SetColumnWidth(0, 30)
+	pane.grid.SetSelectedCell(0, 1)
+	menu := pane.grid.SortMenuItems()
+	pane.RefreshCurrent(a)
+	pane.grid.SetSelectedCell(1, 1) // Beta, selected after loading started.
+	pane.RefreshCurrent(a)
+	menu[1].Action()
+	pane.grid.SortByColumn(0)
+	if pane.grid.Sort().Descending || len(pane.grid.SortMenuItems()) != 0 || len(pane.selectedRowObjects()) != 0 {
+		t.Fatal("retained loading rows remained sortable or actionable")
+	}
+	pane.applyResult(result("Gamma", "Aardvark", "Beta", "Alpha"))
+	row, col := pane.grid.SelectedCell()
+	if row != 2 || col != 1 || pane.grid.Row(row)[0] != "Beta" || pane.grid.ColumnWidth(0) != 30 {
+		t.Fatalf("reload lost latest logical cursor/width: row=%d col=%d", row, col)
+	}
+	pane.grid.SortByColumn(0)
+	if objects := pane.selectedRowObjects(); len(objects) != 1 || objects[0].Name != "Beta" {
+		t.Fatal("native reorder lost the selected SQL object")
 	}
 }
 
@@ -122,9 +311,31 @@ func TestDetailBrowserSortReappliesWhenTheBackfillLands(t *testing.T) {
 	if r := slices.IndexFunc(db.base.rows, func(r []string) bool { return r[0] == "dbo.gamma" }); db.base.rows[r][1] != "5" {
 		t.Fatal("an in-place cell write did not reach the pane's rows")
 	}
-	db.resort()
+	db.grid.SetSort(db.grid.Sort())
 	if got, want := gridColumn(db, 0), []string{"dbo.gamma", "dbo.Alpha", "dbo.beta", "dbo.delta"}; !slices.Equal(got, want) {
 		t.Errorf("after the backfill = %v, want %v", got, want)
+	}
+}
+
+func TestReviewProgressiveResortDiscardsHeldGridPress(t *testing.T) {
+	a := newTestApp()
+	db, rows := sortTestPane(t)
+	defer db.Close()
+	clickHeader(db, 1)
+	_, seq := db.run.begin(t.Context(), db.currentNode)
+	r := db.grid.Bounds()
+	db.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y+2, tcell.Button1, 0))
+	rows[2][1] = "5"
+	db.cacheOnlyObjects(a, db.currentNode, seq, db.base.cols, rows, db.base.objs, nil)
+	a.drainPending()
+	db.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y, tcell.Button1, 0))
+	if db.grid.Sort().Column != "Row Count" {
+		t.Fatal("held motion became a header click after progressive resort")
+	}
+	db.HandleMouse(tcell.NewEventMouse(r.X+2, r.Y, tcell.ButtonNone, 0))
+	clickHeader(db, 0)
+	if db.grid.Sort().Column != "Name" {
+		t.Fatal("fresh header click stopped sorting after release")
 	}
 }
 
@@ -154,8 +365,8 @@ func TestDetailBrowserSortScope(t *testing.T) {
 	dead := &dbconn.ServerConn{}
 	dead.Close() // not connected, so showing the node starts no fetch
 	db.ShowNodeDetails(newTestApp(), &explorerNode{label: "Views", data: nodeData{Type: NodeViews, conn: dead}})
-	if db.sort != (detailSort{}) {
-		t.Errorf("sort = %+v after showing another node, want none", db.sort)
+	if db.grid.Sort() != (controls.GridSort{}) {
+		t.Errorf("sort = %+v after showing another node, want none", db.grid.Sort())
 	}
 }
 
@@ -328,5 +539,121 @@ func TestDetailBrowserRefreshKeepsViewWhileParentFocused(t *testing.T) {
 	}
 	if a, b := db.grid.ColumnWidth(0), db.grid.ColumnWidth(1); a != 27 || b != 19 {
 		t.Errorf("reload widths=%d/%d, want 27/19", a, b)
+	}
+}
+
+func TestDetailBrowserEmptyRefreshKeepsColumnWidths(t *testing.T) {
+	for _, initiallyEmpty := range []bool{false, true} {
+		for _, refreshes := range []int{1, 2} {
+			t.Run(fmt.Sprintf("initiallyEmpty=%t/refreshes=%d", initiallyEmpty, refreshes), func(t *testing.T) {
+				a := newTestApp()
+				node, _ := newConnectedNode("Tables")
+				result := func(names ...string) *detailResult {
+					r := &detailResult{cols: []string{"Name", "Row Count"}}
+					for _, name := range names {
+						r.rows = append(r.rows, []string{name, "1"})
+					}
+					return r
+				}
+				db := NewDetailBrowser("test")
+				defer db.Close()
+				db.SetBounds(0, 0, 100, 30)
+				db.cache[node] = result()
+				if !initiallyEmpty {
+					db.cache[node] = result("before")
+				}
+				db.ShowNodeDetails(a, node)
+				db.grid.SetColumnWidth(0, 37)
+				db.grid.SetColumnWidth(1, 19)
+				if !initiallyEmpty {
+					db.RefreshCurrent(a)
+					db.applyResult(result())
+				}
+				for range refreshes {
+					db.RefreshCurrent(a)
+				}
+				db.applyResult(result("after"))
+				if got := db.grid.ColumnWidthOverrides(); !slices.Equal(got, []int{37, 19}) {
+					t.Errorf("repopulated widths=%v, want [37 19]", got)
+				}
+				if row, _ := db.grid.CursorCell(); row != 0 || db.grid.Row(row)[0] != "after" {
+					t.Errorf("repopulated cursor row=%d, want first new row", row)
+				}
+			})
+		}
+	}
+}
+
+func TestCompareVersionText(t *testing.T) {
+	ordered := []string{"1.0", "1.0-1", "1.0.1", "1.5", "1.5dev", "1.10", "1.13", "3.4.2", "3.10",
+		"99999999999999999999.1", "100000000000000000000.0", "unpackaged"}
+	for i, a := range ordered {
+		for j, b := range ordered {
+			if got, want := compareVersionText(a, b), cmp.Compare(i, j); got != want {
+				t.Errorf("compareVersionText(%q, %q) = %d, want %d", a, b, got, want)
+			}
+		}
+	}
+	for _, p := range [][2]string{{"1.01", "1.1"}, {"1.0-RC1", "1.0-rc1"}, {" 1.0 ", "1.0"}} {
+		if got := compareVersionText(p[0], p[1]); got != 0 {
+			t.Errorf("compareVersionText(%q, %q) = %d, want 0", p[0], p[1], got)
+		}
+	}
+}
+
+// Cryptographic Providers' Version sorts as versions, not text or decimals,
+// both ways and across a Refresh, and draws left-aligned even when it reads as
+// a number; the same header on another list keeps the defaults.
+func TestDetailBrowserVersionColumnSortsAsVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		node     NodeType
+		versions []string
+		asc      []string
+		left     bool
+	}{
+		{"four parts", NodeCryptographicProviders, []string{"1.10.0.0", "2.1.0.0", "", "1.5.0.0"},
+			[]string{"1.5.0.0", "1.10.0.0", "2.1.0.0", ""}, true},
+		{"two parts", NodeCryptographicProviders, []string{"1.13", "2.1", "", "1.5"},
+			[]string{"1.5", "1.13", "2.1", ""}, true},
+		{"another list", NodeTables, []string{"1.13", "2.1", "", "1.5"},
+			[]string{"1.13", "1.5", "2.1", ""}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := NewDetailBrowser("test")
+			db.SetBounds(0, 0, 100, 30)
+			db.currentNode = &explorerNode{data: nodeData{Type: tc.node, conn: &dbconn.ServerConn{}}}
+			show := func() {
+				var rows [][]string
+				for i, v := range tc.versions {
+					rows = append(rows, []string{"n" + strconv.Itoa(i), "Enabled", v, "p.dll"})
+				}
+				db.applyResult(&detailResult{cols: []string{"Name", "State", "Version", "DLL path"}, rows: rows})
+			}
+			show()
+			clickHeader(db, 2)
+			if got := gridColumn(db, 2); !slices.Equal(got, tc.asc) {
+				t.Fatalf("ascending = %q, want %q", got, tc.asc)
+			}
+			s := tuikittest.NewMockScreen(t, 100, 30)
+			db.Draw(s)
+			b := db.grid.Bounds()
+			x := b.X + db.grid.ColumnWidth(0) + db.grid.ColumnWidth(1) + 1
+			cell, _, _ := s.Get(x, b.Y+2)
+			if left := cell == tc.asc[0][:1]; left != tc.left {
+				t.Errorf("first cell of the Version column = %q, want left-aligned %v", cell, tc.left)
+			}
+			db.reload = db.currentNode
+			show()
+			if got := gridColumn(db, 2); !slices.Equal(got, tc.asc) {
+				t.Errorf("after a Refresh = %q, want %q", got, tc.asc)
+			}
+			clickHeader(db, 2)
+			desc := slices.Clone(tc.asc[:3])
+			slices.Reverse(desc)
+			if got, want := gridColumn(db, 2), append(desc, ""); !slices.Equal(got, want) {
+				t.Errorf("descending = %q, want %q", got, want)
+			}
+		})
 	}
 }

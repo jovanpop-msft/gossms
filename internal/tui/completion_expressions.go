@@ -14,8 +14,11 @@ type completionFrame struct {
 	tokens                      []sqlparse.Token
 	start                       int
 	window, predicate, subquery bool
+	partitionOnly               bool // the window of a PERCENTILE_CONT, MEDIAN or kin: no ORDER BY
+	framed                      bool // an aggregate's, FIRST_VALUE's or LAST_VALUE's: a ROWS or RANGE frame
 	having                      bool
 	aggregate, analytic         bool
+	columns                     bool // a TABLE's column definitions
 }
 
 type completionContext struct {
@@ -29,13 +32,17 @@ type completionContext struct {
 	apply                        bool
 	datatype                     bool
 	choices                      []string
+	caseNext                     []string         // what follows a finished value inside a CASE
+	output                       *sqlparse.Output // the OUTPUT clause the cursor is in
 }
 
 // completionCaseArm is one open CASE in clauseScan: when is where the
-// current searched WHEN's condition starts (-1 outside a condition).
+// current searched WHEN's condition starts (-1 outside a condition),
+// and last its latest keyword.
 type completionCaseArm struct {
 	when     int
 	searched bool
+	last     string
 }
 
 // analyzeCompletionContext classifies the cursor position at from. Its
@@ -49,17 +56,25 @@ type completionCaseArm struct {
 // Keep the existing structural parser; inspect raw spans only where its
 // reduced tokens omit expression operands, literals or operators.
 func (p *QueryPanel) analyzeCompletionContext(buf []rune, tokens []sqlparse.Token, query *sqlparse.Query, from int) (c completionContext) {
+	defer func() {
+		if choices := c.timeZoneChoices(buf, from); len(choices) > 0 {
+			c.choices, c.only, c.scalar, c.condition, c.aggregate, c.analytic = choices, true, false, false, false, false
+		}
+	}()
 	if choices, datatype, handled := p.completionTypeChoices(buf, tokens, from); handled {
 		c.choices, c.datatype, c.only = choices, datatype, true
 		return
 	}
 	start := 0
 	if query != nil {
-		start = query.Start
+		start = query.StartAt(from)
 	}
 	fabric := p.conn.IsFabricDW()
 	stack, queryDepth := completionFrames(buf, tokens, start, from, fabric)
 	c.frame, c.selectStart, c.queryDepth = stack[len(stack)-1], -1, queryDepth
+	if out, ok := sqlparse.OutputAt(buf, tokens, query, from); ok {
+		c.output = &out
+	}
 	f := c.frame
 	if len(stack) > 1 && !f.window && !f.predicate && !f.subquery && p.parenthesizedPosition(buf, stack, from, fabric, &c) {
 		return
@@ -72,6 +87,10 @@ func (p *QueryPanel) analyzeCompletionContext(buf []rune, tokens []sqlparse.Toke
 		return
 	}
 	cases := c.clauseScan(buf)
+	if c.output != nil && len(stack) == 1 {
+		// No keyword to clauseScan: OUTPUT is a legal name.
+		c.clause, c.clauseStart, c.apply = "OUTPUT", c.output.Start, false
+	}
 	if c.caseArmPosition(buf, from, cases) || c.parenthesized {
 		return
 	}
@@ -89,6 +108,13 @@ func (p *QueryPanel) completionTypeChoices(buf []rune, tokens []sqlparse.Token, 
 		if choices, datatype, handled := ddlRoutineChoices(buf, tail, objectType, from, types); handled {
 			return choices, datatype, true
 		}
+	}
+	if action != "DROP" && objectType == "VIEW" && len(tail) > 1 &&
+		slices.IndexFunc(tail, func(t sqlparse.Token) bool { return keywordIs(t, "AS") }) == len(tail)-1 {
+		if p.conn.IsFabricDW() {
+			return []string{"SELECT", "WITH", "FROM"}, false, true // and Fabric DW's FROM-first query
+		}
+		return []string{"SELECT", "WITH"}, false, true // the view's query, maybe with a CTE
 	}
 	return dataTypeChoices(buf, tokens, from, types)
 }
@@ -119,6 +145,7 @@ func completionFrames(buf []rune, tokens []sqlparse.Token, start, from int, fabr
 		case sqlparse.TokenParenOpen:
 			child := completionFrame{start: tok.Start + 1, predicate: f.predicate && len(f.tokens) == 0, aggregate: f.aggregate, analytic: f.analytic, having: f.having}
 			child.subquery = predicateSubquery(buf, f.tokens, f.start, tok.Start)
+			child.columns = opensTableColumns(f.tokens)
 			if len(f.tokens) > 0 {
 				last := f.tokens[len(f.tokens)-1]
 				child.window = keywordIs(last, "OVER")
@@ -142,6 +169,13 @@ func completionFrames(buf []rune, tokens []sqlparse.Token, start, from int, fabr
 				}
 				if child.window {
 					child.analytic, child.having = false, false
+					name := overFunction(f.tokens)
+					kind := completionBuiltins[name].kind
+					child.partitionOnly = kind&builtinPartitionOnly != 0
+					// ROW_NUMBER, RANK, LAG and kin take no frame: Msg 10752. A
+					// WINDOW clause's definition serves functions not known here.
+					child.framed = !keywordIs(last, "OVER") || !child.partitionOnly &&
+						(kind&(builtinAggregate|builtinFabricAggregate) != 0 || name == "FIRST_VALUE" || name == "LAST_VALUE")
 				}
 			}
 			stack = append(stack, child)
@@ -186,6 +220,12 @@ func completionFrames(buf []rune, tokens []sqlparse.Token, start, from int, fabr
 func (p *QueryPanel) parenthesizedPosition(buf []rune, stack []completionFrame, from int, fabric bool, c *completionContext) (done bool) {
 	f := c.frame
 	parent := stack[len(stack)-2].tokens
+	if p.conn.IsFabricDW() {
+		if mod := starModifierCall(buf, stack); mod != "" {
+			starModifierArgument(buf, mod, f, from, c)
+			return c.only
+		}
+	}
 	if len(parent) > 0 && (len(parent) < 2 || parent[len(parent)-2].Kind != sqlparse.TokenDot) {
 		fn := parent[len(parent)-1]
 		if keywordIs(fn, "JSON_VALUE") || keywordIs(fn, "JSON_QUERY") || keywordIs(fn, "JSON_MODIFY") {
@@ -239,25 +279,38 @@ func (c *completionContext) clauseScan(buf []rune) []completionCaseArm {
 		c.clause, c.clauseStart = "WHERE", f.start
 	}
 	var cases []completionCaseArm
+	var joins sqlparse.JoinComma
 	for i, tok := range f.tokens {
-		if tok.Quoted || sqlparse.IsDistinctFrom(f.tokens, i) {
+		if joins.At(f.tokens, i) && len(cases) == 0 {
+			// The next FROM item, not more of the join's condition.
+			c.clause, c.clauseStart, c.apply = "FROM", tok.Start+1, false
+			continue
+		}
+		if tok.Quoted || sqlparse.IsDistinctFrom(f.tokens, i) || sqlparse.IsWithinGroup(f.tokens, i) {
 			continue
 		}
 		word := strings.ToUpper(tok.Text)
 		switch word {
 		case "CASE":
-			cases = append(cases, completionCaseArm{-1, keywordNextIs(buf, tok.Start+len("CASE"), "WHEN")})
+			cases = append(cases, completionCaseArm{-1, keywordNextIs(buf, tok.Start+len("CASE"), "WHEN"), word})
 		case "END":
 			if len(cases) > 0 {
 				cases = cases[:len(cases)-1]
+			} else if controlClause(c.clause) {
+				c.clause = ""
 			}
 		case "WHEN":
-			if len(cases) > 0 && cases[len(cases)-1].searched {
-				cases[len(cases)-1].when = tok.Start + len("WHEN")
+			if len(cases) > 0 {
+				cases[len(cases)-1].last = word
+				if cases[len(cases)-1].searched {
+					cases[len(cases)-1].when = tok.Start + len("WHEN")
+				}
 			}
 		case "THEN", "ELSE":
 			if len(cases) > 0 {
-				cases[len(cases)-1].when = -1
+				cases[len(cases)-1].when, cases[len(cases)-1].last = -1, word
+			} else if controlClause(c.clause) {
+				c.clause = ""
 			}
 		default:
 			if len(cases) > 0 {
@@ -265,6 +318,14 @@ func (c *completionContext) clauseScan(buf []rune) []completionCaseArm {
 			}
 			if tok.Kind == sqlparse.TokenComma && c.clause == "FROM" {
 				c.apply = false
+			}
+			if i > 0 && f.tokens[i-1].Kind == sqlparse.TokenDot {
+				// "dbo.Open" names an object.
+			} else if word == "DECLARE" || controlLeader(f.tokens, i) {
+				c.clause, c.clauseStart = word, tok.Start+len(word)
+				continue
+			} else if controlClause(c.clause) && sqltext.StartsStatement(word) {
+				c.clause = "" // the statement an IF or WHILE runs, or the next one
 			}
 			switch word {
 			case "SELECT", "FROM", "JOIN", "WHERE", "ON", "GROUP", "HAVING", "QUALIFY", "ORDER", "PARTITION", "FOR", "SET":
@@ -296,8 +357,8 @@ func (c *completionContext) clauseScan(buf []rune) []completionCaseArm {
 
 // caseArmPosition applies the innermost open CASE: inside a searched WHEN's
 // condition the clause becomes WHEN (a condition, even within parentheses);
-// in any other arm the position is a scalar value unless one is already
-// complete, and that answers (done).
+// in any other arm the position is a scalar value or, after a complete one,
+// the CASE's next keyword (caseNext), and that answers (done).
 func (c *completionContext) caseArmPosition(buf []rune, from int, cases []completionCaseArm) (done bool) {
 	c.caseDepth = len(cases)
 	if len(cases) == 0 {
@@ -310,6 +371,18 @@ func (c *completionContext) caseArmPosition(buf []rune, from int, cases []comple
 		return false
 	}
 	complete, _ := keywordExpressionComplete(buf, f.tokens[len(f.tokens)-1].Start, from, "VALUE")
+	if complete && !keywordIs(f.tokens[len(f.tokens)-1], "CASE") {
+		switch cases[len(cases)-1].last {
+		case "CASE":
+			c.caseNext = []string{"WHEN"}
+		case "WHEN":
+			c.caseNext = []string{"THEN"}
+		case "THEN":
+			c.caseNext = []string{"WHEN", "ELSE", "END"}
+		case "ELSE":
+			c.caseNext = []string{"END"}
+		}
+	}
 	c.scalar = !complete
 	c.aggregate = c.scalar && f.aggregate
 	c.analytic = c.scalar && f.analytic
@@ -332,15 +405,33 @@ func (c *completionContext) classifyPosition(buf []rune, from int, fabric bool) 
 		if c.clause == "SELECT" && last.Kind == sqlparse.TokenStar {
 			expressionStart = c.clauseStart
 		}
+		if c.clause == "OUTPUT" {
+			expressionStart = max(expressionStart, c.clauseStart)
+		}
 		complete, _ := keywordExpressionComplete(buf, expressionStart, from, c.clause)
 		switch c.clause {
 		case "SELECT":
+			if fabric && c.selectStart >= 0 && c.selectStart <= len(f.tokens) {
+				// A star's NOT takes LIKE, and its LIKE a pattern, which nothing completes.
+				if star, pending := starModifierTail(keywordProjection(f.tokens[c.selectStart:])); star && (pending == "NOT" || pending == "LIKE" && !complete) {
+					if pending == "NOT" {
+						c.choices = []string{"LIKE"}
+					}
+					c.only = true
+					return
+				}
+			}
 			c.scalar, c.aggregate = !complete && !keywordIs(last, "TOP"), !complete && !keywordIs(last, "TOP")
 		case "GROUP", "ORDER", "PARTITION":
 			c.scalar = !complete && (c.clause != "GROUP" || !fabric)
 			c.aggregate = c.scalar && f.aggregate
 		case "SET":
 			c.scalar = scalarAssignmentPosition(buf, f.tokens, from)
+		case "DECLARE":
+			value, done := assignmentValue(buf, c.clauseStart, from)
+			c.scalar = value && !done
+		case "PRINT", "OUTPUT":
+			c.scalar = !complete
 		}
 	}
 	if predicateClause(c.clause) && (c.clause != "QUALIFY" || fabric) {
@@ -348,6 +439,141 @@ func (c *completionContext) classifyPosition(buf []rune, from int, fabric bool) 
 		c.aggregate = c.scalar && (c.clause == "HAVING" || f.aggregate)
 	}
 	c.analytic = c.scalar && f.analytic
+}
+
+// timeZoneChoices finishes AT TIME ZONE after an expression ("OrderDate AT ‸").
+// It leaves a table's alias and a column definition's type alone.
+func (c *completionContext) timeZoneChoices(buf []rune, from int) []string {
+	if c.only || !c.parenthesized && c.caseDepth == 0 && !c.expressionClause() {
+		return nil
+	}
+	toks := c.frame.tokens
+	phrase, at := timeZonePhrase(buf, toks, c.frame.start, from)
+	if phrase == "" {
+		return nil
+	}
+	if c.frame.columns && (at == 1 || at > 1 && toks[at-2].Kind == sqlparse.TokenComma) {
+		return nil // "(Id AT": a column and its type
+	}
+	if c.clause == "SELECT" && at > 0 && len(keywordProjection(toks[c.selectStart:at+1])) == 1 {
+		// AT starts the projection ("TOP (5) AT"), unless a literal, which the
+		// tokens omit, does.
+		if _, operand := keywordExpressionComplete(buf, toks[at-1].Start, toks[at].Start, "VALUE"); operand.Kind != sqltext.KindString {
+			return nil
+		}
+	}
+	return []string{phrase}
+}
+
+// timeZonePhrase returns what is left of AT TIME ZONE at from, "" where toks
+// (from offset start) do not end in an operand and AT [TIME], and AT's index.
+// AT is a legal alias too ("SELECT Id AT FROM t"), so a word begun at from
+// that is not the phrase's is "" as well.
+func timeZonePhrase(buf []rune, toks []sqlparse.Token, start, from int) (phrase string, at int) {
+	phrase, at = "TIME ZONE", len(toks)-1
+	if at > 0 && keywordIs(toks[at], "TIME") {
+		phrase, at = "ZONE", at-1
+	}
+	if at < 0 || !keywordIs(toks[at], "AT") {
+		return "", 0
+	}
+	end := from
+	for end < len(buf) && sqltext.IsWordContinue(buf[end]) {
+		end++
+	}
+	if !strings.HasPrefix(phrase, strings.ToUpper(string(buf[from:end]))) {
+		return "", 0
+	}
+	// The reduced tokens omit a string operand and an operator before AT.
+	if at > 0 {
+		start = toks[at-1].Start
+	}
+	complete, operand := keywordExpressionComplete(buf, start, toks[at].Start, "VALUE")
+	// A number is no date: "TOP 5 AT" names a column.
+	if !complete || operand.Kind == sqltext.KindNumber {
+		return "", 0
+	}
+	if operand.Kind == sqltext.KindWord {
+		switch strings.ToUpper(string(buf[operand.Start:operand.End])) {
+		case "ALL", "CASE", "DECLARE", "RETURN", "SET":
+			return "", 0
+		}
+	}
+	return phrase, at
+}
+
+// expressionClause reports a clause whose operands are expressions, not the
+// table references of FROM and JOIN.
+func (c *completionContext) expressionClause() bool {
+	switch c.clause {
+	case "SELECT", "SET", "GROUP", "ORDER", "PARTITION", "DECLARE", "PRINT", "OUTPUT":
+		return true
+	}
+	// RETURN is no clause to clauseScan.
+	return predicateClause(c.clause) || c.clause == "" &&
+		slices.ContainsFunc(c.frame.tokens, func(tok sqlparse.Token) bool { return keywordIs(tok, "RETURN") })
+}
+
+// opensTableColumns reports whether a '(' after tokens opens the column list
+// of CREATE TABLE name, DECLARE @t TABLE or RETURNS @t TABLE.
+func opensTableColumns(tokens []sqlparse.Token) bool {
+	for i := len(tokens) - 1; i >= 0; i-- {
+		if keywordIs(tokens[i], "TABLE") {
+			return true
+		}
+		if tokens[i].Kind != sqlparse.TokenIdent && tokens[i].Kind != sqlparse.TokenDot {
+			return false
+		}
+	}
+	return false
+}
+
+// controlLeader reports whether tokens[i] is the IF, WHILE or PRINT of a
+// statement. The IF of DROP ... IF EXISTS is an option.
+func controlLeader(tokens []sqlparse.Token, i int) bool {
+	if i > 0 && tokens[i-1].Kind == sqlparse.TokenDot {
+		return false
+	}
+	if keywordIs(tokens[i], "WHILE") || keywordIs(tokens[i], "PRINT") {
+		return true
+	}
+	if !keywordIs(tokens[i], "IF") {
+		return false
+	}
+	if i > 0 && (keywordIs(tokens[i-1], "DROP") || keywordIs(tokens[i-1], "COLUMN") || keywordIs(tokens[i-1], "CONSTRAINT")) {
+		return false
+	}
+	return !(i > 1 && keywordIs(tokens[i-2], "DROP") ||
+		i > 2 && keywordIs(tokens[i-3], "DROP") && keywordIs(tokens[i-2], "SECURITY"))
+}
+
+// controlClause reports a clause (completionContext.clause) that is a
+// statement's own expression, which the next statement verb ends.
+func controlClause(clause string) bool {
+	return clause == "DECLARE" || clause == "IF" || clause == "WHILE" || clause == "PRINT"
+}
+
+// controlStatementStart returns the offset of the last top-level IF, WHILE or
+// PRINT before at. The DML splitter knows none of them, so without this cut
+// the FROM sources of the query above stay in scope.
+func controlStatementStart(tokens []sqlparse.Token, at int) (start int, ok bool) {
+	depth := 0
+	for i, tok := range tokens {
+		if tok.Start >= at {
+			break
+		}
+		switch tok.Kind {
+		case sqlparse.TokenParenOpen:
+			depth++
+		case sqlparse.TokenParenClose:
+			depth--
+		default:
+			if depth == 0 && controlLeader(tokens, i) {
+				start, ok = tok.Start, true
+			}
+		}
+	}
+	return start, ok
 }
 
 func (p *QueryPanel) sourceFunctionKnown(tokens []sqlparse.Token) bool {
@@ -448,7 +674,7 @@ func expressionCompletionItems(buf []rune, cursor int, prefix string, cc complet
 			return
 		}
 		seen[label] = true
-		items = append(items, completionCallItem(buf, cursor, label, detail, window))
+		items = append(items, fabricExists(completionCallItem(buf, cursor, label, detail, window), fabric))
 	}
 	if cc.scalar {
 		for _, function := range scalarCompletions {
@@ -472,6 +698,16 @@ func expressionCompletionItems(buf []rune, cursor int, prefix string, cc complet
 	if cc.condition {
 		for _, function := range predicateCompletions {
 			add(strings.TrimSuffix(function, "("), "predicate", false)
+		}
+	}
+	if cc.scalar && (cc.caseDepth > 0 || cc.clause != "ORDER" && cc.clause != "GROUP") {
+		// A string literal to start, the cursor between its quotes: after the
+		// columns, ahead of the functions (completionGroup). Not as a sort or
+		// grouping key: a constant there is Msg 408, 164 or 5309.
+		for _, literal := range []string{"''", "N''"} {
+			if !seen[literal] && strings.HasPrefix(literal, strings.ToUpper(prefix)) {
+				items = append(items, editor.CompletionItem{Text: literal, Label: literal, Detail: "string", CursorOffset: -1})
+			}
 		}
 	}
 	return items
@@ -764,12 +1000,38 @@ func keywordExpressionTailComplete(buf []rune, last sqltext.Token, clause string
 		switch strings.ToUpper(string(buf[last.Start:last.End])) {
 		case "SELECT", "FROM", "JOIN", "APPLY", "WHERE", "ON", "BY", "HAVING", "QUALIFY", "FOR", "AND", "OR", "NOT",
 			"AS", "IS", "LIKE", "ESCAPE", "IN", "BETWEEN", "DISTINCT", "TOP", "WHEN", "THEN", "ELSE", "WITH",
-			"OVER", "PARTITION", "ORDER", "GROUP", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "ASC", "DESC":
+			"OVER", "PARTITION", "ORDER", "GROUP", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "ASC", "DESC",
+			"IF", "WHILE", "PRINT":
 			return false
+		case "ZONE":
+			return !endsAtTimeZone(buf, last.End)
 		}
 		return true
 	}
 	return false
+}
+
+// endsAtTimeZone reports whether AT TIME ZONE ends at end: its zone is still
+// due. It reads backward, since callers lex from the last word only; a comment
+// between the words is not seen through.
+func endsAtTimeZone(buf []rune, end int) bool {
+	for i, word := range []string{"ZONE", "TIME", "AT"} {
+		if i > 0 {
+			gap := end
+			for end > 0 && keywordWhitespace(buf[end-1]) {
+				end--
+			}
+			if end == gap {
+				return false
+			}
+		}
+		start := end - len(word)
+		if start < 0 || !strings.EqualFold(string(buf[start:end]), word) {
+			return false
+		}
+		end = start
+	}
+	return end == 0 || !sqltext.IsWordContinue(buf[end-1]) && !strings.ContainsRune(".[\"", buf[end-1])
 }
 
 func keywordWhitespace(r rune) bool {
@@ -799,4 +1061,17 @@ func keywordNextToken(buf []rune, cursor int) sqltext.Token {
 		}
 	}
 	return sqltext.Token{Kind: sqltext.KindEnd, Start: cursor, End: cursor}
+}
+
+// overFunction is the builtin whose OVER ends tokens, upper-cased, or "": a
+// call's arguments are a closed group, so "f ) [WITHIN GROUP )] OVER".
+func overFunction(tokens []sqlparse.Token) string {
+	i := len(tokens) - 3
+	if i >= 3 && keywordIs(tokens[i], "GROUP") && keywordIs(tokens[i-1], "WITHIN") {
+		i -= 3
+	}
+	if i < 0 || tokens[i+1].Kind != sqlparse.TokenParenClose || tokens[i].Quoted || i > 0 && tokens[i-1].Kind == sqlparse.TokenDot {
+		return ""
+	}
+	return strings.ToUpper(tokens[i].Text)
 }

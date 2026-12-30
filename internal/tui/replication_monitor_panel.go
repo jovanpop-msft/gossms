@@ -4,7 +4,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gossms/internal/db"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/layout"
@@ -75,19 +77,6 @@ const (
 	rmFocusCount
 )
 
-// rmDragZone names the sub-region owning a mouse gesture; see
-// QueryPanel.dragZone.
-type rmDragZone int
-
-const (
-	rmZoneSplit rmDragZone = iota
-	rmZoneGrid
-	rmZoneToolbar
-	// rmZoneUnclaimed is a press nothing wanted; it still owns the gesture so the
-	// repeats while the button is held land nowhere.
-	rmZoneUnclaimed
-)
-
 // ReplicationMonitorPanel is one server's Replication Monitor.
 //
 // Reads run on the server's shared pool: each is a short procedure call, bounded
@@ -118,6 +107,10 @@ type ReplicationMonitorPanel struct {
 	// Launch Replication Monitor), applied to the first read and then cleared.
 	wantPubDB, wantPub string
 
+	// lastPub is the key of the publication last selected. A failed read empties the
+	// grid, and the next good one goes back to it.
+	lastPub string
+
 	pubsGrid     *controls.DataGrid
 	agentsGrid   *controls.DataGrid
 	sessionsGrid *controls.DataGrid
@@ -127,12 +120,14 @@ type ReplicationMonitorPanel struct {
 	splits [3]*layout.Splitter
 
 	tools        controls.ToolRow
-	toolRect     core.Rect
-	toolEnd      int
+	rateChoice   containers.ChoiceSelector[rmRate]
+	windowChoice containers.ChoiceSelector[rmWindow]
 	refreshTools controls.ToolRow
-	refreshRect  core.Rect
+	// header is the connection title with the refresh button; it owns the
+	// button's geometry and click.
+	header *controls.HeaderBar
 
-	focus rmFocus
+	regions *containers.ReportRegions[rmFocus]
 
 	// busy latches Refresh while a snapshot read is out; released by the callback the
 	// read posts, so every launch goes through safegoRepair. The session and action
@@ -147,10 +142,6 @@ type ReplicationMonitorPanel struct {
 	actionRead  latest
 	// ticker is the refresh timer's run; Abandon stops it.
 	ticker latest
-
-	dragZone  core.Gesture[rmDragZone]
-	dragSplit int
-	dragGrid  *controls.DataGrid
 }
 
 // showReplicationMonitorFor opens Replication Monitor on sc (the Tools menu and
@@ -210,7 +201,8 @@ func NewReplicationMonitorPanel(app *App, sc *db.ServerConn) *ReplicationMonitor
 	p.agentsGrid.OnSelectRow = func(int) { p.loadSessions(false) }
 	p.sessionsGrid.OnSelectRow = func(int) { p.loadActions(false) }
 	p.buildTools()
-	p.setFocus(rmFocusPubs)
+	p.initRegions()
+	p.regions.Select(rmFocusPubs)
 	return p
 }
 
@@ -221,11 +213,12 @@ func (p *ReplicationMonitorPanel) Title() string {
 
 // SetActive marks this panel focused (Activatable interface).
 func (p *ReplicationMonitorPanel) SetActive(v bool) {
-	p.active = v
-	p.applyFocus()
-	for _, s := range p.splits {
-		s.Focus(v)
+	if p.active && !v {
+		p.rateChoice.Invalidate()
+		p.windowChoice.Invalidate()
 	}
+	p.active = v
+	p.regions.Focus(v)
 }
 
 // grids lists the four grids in Tab order — rmFocus indexes it.
@@ -233,22 +226,60 @@ func (p *ReplicationMonitorPanel) grids() [rmFocusCount]*controls.DataGrid {
 	return [rmFocusCount]*controls.DataGrid{p.pubsGrid, p.agentsGrid, p.sessionsGrid, p.actionsGrid}
 }
 
-// applyFocus keeps the grids' focus flags in step so only one draws a cursor.
-func (p *ReplicationMonitorPanel) applyFocus() {
+func (p *ReplicationMonitorPanel) initRegions() {
+	var nodes [rmFocusCount]*containers.ReportNode
+	var stops []containers.ReportStop[rmFocus]
 	for i, g := range p.grids() {
-		g.Focus(p.active && rmFocus(i) == p.focus)
+		nodes[i] = &containers.ReportNode{Child: g}
+		stops = append(stops, containers.ReportStop[rmFocus]{ID: rmFocus(i), Node: nodes[i]})
+	}
+	p.header = newRefreshHeader(func() { p.refreshTools.RunCell(0) })
+	header := &containers.ReportNode{
+		Place: func(r core.Rect) {
+			p.header.SetBounds(r.X, r.Y, r.W, min(r.H, 1))
+			p.refreshTools.Cells[0].Rect = p.header.ActionRect()
+		},
+		Paint: func(s tcell.Screen, _ core.Rect) {
+			h := connectionHeader(p.app, p.conn)
+			h.SampleAt = p.updated
+			setRefreshHeader(p.header, h, p.active, p.busy)
+			p.header.Draw(s)
+		},
+		Mouse: func(ev *tcell.EventMouse, _ core.Rect) bool {
+			// ReportRegions gives this node fresh presses only.
+			return p.header.HandleMouseWithFresh(ev, true) || ev.Buttons() == tcell.Button1
+		},
+	}
+	p.regions = containers.NewReportRegions(&containers.ReportNode{Rows: 1, First: header,
+		Second: &containers.ReportNode{Rows: 1, First: &containers.ReportNode{Tools: &p.tools, Menu: p.app.contextMenu},
+			Second: &containers.ReportNode{Splitter: p.splits[0], First: nodes[0],
+				Second: &containers.ReportNode{Splitter: p.splits[1], First: nodes[1],
+					Second: &containers.ReportNode{Splitter: p.splits[2], First: nodes[2], Second: nodes[3]}}}},
+	}, stops...)
+	p.regions.BeforeKey = func(ev *tcell.EventKey) bool {
+		if ev.Key() != tcell.KeyF5 {
+			return false
+		}
+		p.refreshTools.RunCell(0)
+		return true
 	}
 }
 
-func (p *ReplicationMonitorPanel) setFocus(f rmFocus) {
-	p.focus = f
-	p.applyFocus()
-}
+// refreshButton is the header's refresh button as last placed.
+func (p *ReplicationMonitorPanel) refreshButton() core.Rect { return p.header.ActionRect() }
 
-func (p *ReplicationMonitorPanel) focusedGrid() *controls.DataGrid { return p.grids()[p.focus] }
+// FocusEntry implements core.FocusEntrant: Tab from Object Explorer enters the
+// publications grid, Shift+Tab the last visible grid.
+func (p *ReplicationMonitorPanel) FocusEntry(reverse bool) { p.regions.FocusEntry(reverse) }
+
+func (p *ReplicationMonitorPanel) CancelMouseDrag() {
+	p.regions.CancelMouseDrag()
+}
 
 // Close stops the timer and every read (layout.Disposable).
 func (p *ReplicationMonitorPanel) Close() {
+	p.rateChoice.SetConfig(containers.ChoiceConfig[rmRate]{})
+	p.windowChoice.SetConfig(containers.ChoiceConfig[rmWindow]{})
 	p.ticker.Abandon()
 	p.snapRead.Abandon()
 	p.sessionRead.Abandon()
@@ -258,28 +289,8 @@ func (p *ReplicationMonitorPanel) Close() {
 // SetBounds positions the panel: the connection header, toolbar, then the four grids either side
 // of the three splitters.
 func (p *ReplicationMonitorPanel) SetBounds(x, y, w, h int) {
-	p.rect = core.Rect{X: x, Y: y, W: w, H: h}
-	p.toolRect = core.Rect{}
-	if h >= 2 {
-		p.toolRect = core.Rect{X: x, Y: y + 1, W: w, H: 1}
-	}
-	p.layoutTools()
-	p.splits[0].SetBounds(x, y+2, w, max(0, h-2))
-	p.layoutChildren()
-}
-
-// layoutChildren gives each grid its share below the toolbar, on every resize and
-// splitter drag.
-func (p *ReplicationMonitorPanel) layoutChildren() {
-	place := func(g *controls.DataGrid, r core.Rect) { g.SetBounds(r.X, r.Y, r.W, r.H) }
-	place(p.pubsGrid, p.splits[0].FirstRect())
-	for i := 1; i < len(p.splits); i++ {
-		r := p.splits[i-1].SecondRect()
-		p.splits[i].SetBounds(r.X, r.Y, r.W, r.H)
-	}
-	place(p.agentsGrid, p.splits[1].FirstRect())
-	place(p.sessionsGrid, p.splits[2].FirstRect())
-	place(p.actionsGrid, p.splits[2].SecondRect())
+	p.regions.SetBounds(x, y, w, h)
+	p.rect = p.regions.Bounds()
 }
 
 // rmKey folds a replication name for matching: replication stores one

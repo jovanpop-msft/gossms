@@ -37,16 +37,17 @@ func serverWriteContext(sc *db.ServerConn) (context.Context, context.CancelFunc)
 	return context.WithTimeout(sc.Server.Context(), serverWriteTimeout)
 }
 
-// loadChildren loads an explorer node's children in the background. A load
-// already in flight (double expand, Refresh during load) is cancelled by the
-// node's latest, which also discards its late result.
+// loadChildren shows known database folders immediately and reads metadata in
+// the background. A load already in flight (double expand, Refresh during load)
+// is cancelled by the node's latest, which also discards its late result.
 //
 // A retired node (replaced by a Reload, expanded from its stale row) isn't
 // loaded; SetChildren would refuse it.
 func (a *App) loadChildren(node *explorerNode) {
-	if node.Retired() {
+	if !listingNodeLive(node) || a.listings.closed || a.wake.Closed() {
 		return
 	}
+	node.detailsStale = false
 	sc := resolveConn(node)
 	if sc == nil {
 		// What fetchChildren answers too; nothing to read, so no goroutine.
@@ -58,21 +59,16 @@ func (a *App) loadChildren(node *explorerNode) {
 	// the UI goroutine meanwhile. node itself is used only by the posted
 	// callback on the UI goroutine.
 	snap := node.snapshot()
-	// safegoRepair, not safego: the node is latched at "Loading..." and only
-	// SetChildren below clears it. A panic skips the posted callback, so
-	// without repair the node spins silently until re-expanded.
-	a.safegoRepair("loading Object Explorer children", func() { a.childFetchPanicked(node, seq) }, func() {
-		children := a.fetchChildren(ctx, snap)
-		a.postAndWake(func() {
-			if !node.load.Done(seq) {
-				return // superseded by a newer fetch for this node
-			}
-			a.explorer.SetChildren(node, children)
-			if node.data.Type == NodeServer {
-				a.refreshAgentRootLabel(node)
-			}
-		})
-	})
+	snap.data = captureListingScope(sc, snap.data).query
+	keepFolders := false
+	if snap.data.Type == NodeDatabase {
+		accessible := sc.CachedDatabaseCapabilities(snap.data.DBName).Accessible
+		children := databaseChildren(loaderCtx{ctx: ctx, sc: sc}, snap, accessible)
+		a.restoreFilters(sc, children)
+		a.explorer.SetChildren(node, filterChildren(snap.data.Filter, children))
+		keepFolders = accessible && !snap.data.IsOffline
+	}
+	a.loadListingChildren(node, snap, ctx, seq, keepFolders)
 }
 
 // errChildFetchPanicked is shown when a loader panicked; the stack is already
@@ -126,7 +122,8 @@ func (a *App) refreshAgentRootLabel(serverNode *explorerNode) {
 }
 
 // stateApplier is a node state read off the server — the Resource Governor
-// node's rgState, the Database Mail node's mailNodeState — that writes its
+// node's rgState, the Database Mail node's mailNodeState, the Policy Management
+// node's policyNodeState — that writes its
 // label and menu flags onto the node.
 type stateApplier interface {
 	applyTo(n *explorerNode)
@@ -147,18 +144,17 @@ func (a *App) stateNodeOf(sc *db.ServerConn, t NodeType) *explorerNode {
 // applies it in place, so an expanded subtree stays open (reloading the
 // parent folder would collapse it). fetch never fails: a read it cannot make
 // comes back as the state the loader shows for one. A node retired while the
-// read was out is left alone.
+// read was out is left alone; a newer state read supersedes its predecessor.
 func refreshStateLabel[S stateApplier](a *App, sc *db.ServerConn, t NodeType, what string, fetch func(context.Context, *db.ServerConn) S) {
 	node := a.stateNodeOf(sc, t)
 	if node == nil {
 		return
 	}
-	a.safego(what, func() {
-		ctx, cancel := context.WithTimeout(sc.Server.Context(), childFetchTimeout)
-		defer cancel()
+	ctx, seq := node.stateLoad.BeginTimeout(sc.Server.Context(), childFetchTimeout)
+	a.safegoRepair(what, func() { node.stateLoad.Done(seq) }, func() {
 		st := fetch(ctx, sc)
 		a.postAndWake(func() {
-			if node.Retired() {
+			if !node.stateLoad.Done(seq) || node.Retired() {
 				return
 			}
 			st.applyTo(node)
@@ -173,7 +169,7 @@ func (a *App) onNodeSelected(node *explorerNode) {
 	if am, ok := a.panels.ActivePanel().(*ActivityMonitor); ok && am.bindFabricWarehouse(node) {
 		a.connectForActivityMonitor(am, am.conn)
 	}
-	if node.data.Type == NodeStatistic {
+	if node.data.Type == NodeStatistic && !a.explorer.suppressDetailActivation {
 		if sc := resolveConn(node); sc != nil && sc.IsFabricDW() {
 			a.activateObjectExplorerDetails()
 		}
@@ -204,13 +200,17 @@ func (a *App) primeDatabaseCapabilities(node *explorerNode) {
 	sc, dbName := resolveConn(node), node.data.DBName
 	// Agent nodes have no DBName, but their New-X actions need msdb roles, so
 	// their menu asks about msdb; otherwise the Agent gates read an unprobed
-	// msdb and fail open. Database Mail's rights are msdb roles too (W8), and
-	// the Log Viewer's mail log Delete reads the same cache.
-	if isAgentNode(node.data.Type) || node.data.Type == NodeDatabaseMail {
+	// msdb and fail open. Policy Management's and Database Mail's rights are
+	// msdb roles too, and the Log Viewer's mail log Delete reads the same
+	// cache.
+	if isAgentNode(node.data.Type) || isPolicyNode(node.data.Type) || node.data.Type == NodeDatabaseMail {
 		dbName = "msdb"
 	}
-	// Already cached (the common case): no goroutine.
-	if sc == nil || dbName == "" || sc.HasDatabaseCapabilities(dbName) {
+	// Already cached (the common case): no goroutine. An offline database is
+	// not probed: HAS_DBACCESS says 0 there, which would be cached as a
+	// denial that outlives Bring Online.
+	if sc == nil || dbName == "" || node.data.IsOffline && (node.data.Type == NodeDatabase ||
+		node.data.Type == NodeDatabaseSnapshot) || sc.HasDatabaseCapabilities(dbName) {
 		return
 	}
 	a.safego("priming database capabilities", func() {
@@ -219,7 +219,9 @@ func (a *App) primeDatabaseCapabilities(node *explorerNode) {
 }
 
 func (a *App) showContextMenu(node *explorerNode, x, y int) {
+	a.schemaMoveRun.Abandon()
 	a.contextMenu.Show(x, y, a.contextMenuItemsForNode(node))
+	a.contextMenu.MarkContext()
 }
 
 // contextMenuItemsForNode is the node's menu plus three shared groups: Script
@@ -238,6 +240,9 @@ func (a *App) contextMenuItemsForNode(node *explorerNode) []controls.MenuItem {
 		scripts = append(scripts, controls.MenuItem{Label: "Script Database Security", Action: func() {
 			a.scriptDatabaseSecurity(sc, node.data.DBName)
 		}})
+	}
+	if sc := resolveConn(node); node.data.Type == NodeTable && !node.data.IsSystem && !sc.IsFabricDW() {
+		scripts = append(scripts, a.scriptTableDataItem(sc, node.data))
 	}
 	items = insertBeforeRefresh(items, scripts)
 	items = insertBeforeRefresh(items, a.objectOpsMenuItems(node))
@@ -358,16 +363,15 @@ func (a *App) toggleDatabaseTrigger(sc *db.ServerConn, node *explorerNode) {
 
 // toggleTrigger enables or disables a DML trigger on a table or view.
 // Disabling (confirmed) stops it firing on that object's writes. State is in
-// the label (loadTriggersChildren), so the parent is refreshed. The handle
-// looks up the parent the statement names.
+// the label (loadTriggersChildren), so the parent is refreshed.
 func (a *App) toggleTrigger(sc *db.ServerConn, node *explorerNode) {
-	dbName, schema := node.data.DBName, node.data.Schema
+	dbName, schema, parent := node.data.DBName, node.data.Schema, node.data.TableName
 	display := gosmo.QualifiedName(schema, node.data.Name)
 	a.toggleEnabledState(sc, node, "trigger", display,
 		"Disable Trigger",
-		fmt.Sprintf("Disable %s? It stops firing on writes to %s.", display, gosmo.QualifiedName(schema, node.data.TableName)),
+		fmt.Sprintf("Disable %s? It stops firing on writes to %s.", display, gosmo.QualifiedName(schema, parent)),
 		func(ctx context.Context, name string, on bool) error {
-			return sc.Server.DatabaseRef(dbName).TriggerRef(schema, name).SetEnabled(ctx, on)
+			return sc.Server.DatabaseRef(dbName).TriggerRef(schema, name).SetEnabledOn(ctx, parent, on)
 		})
 }
 
@@ -416,7 +420,7 @@ func (a *App) toggleDatabaseAuditSpecification(sc *db.ServerConn, node *explorer
 		})
 }
 
-// toggleEnabledState is the shared Enable/Disable toggle for security policies,
+// toggleEnabledState is the shared Enable/Disable toggle for policies, security policies,
 // triggers (all three scopes), audits, audit specifications and plan guides, which
 // differ only in wording and gosmo call. display is the name as shown
 // (schema-qualified for policies); prompt is the formatted confirmation.
@@ -453,11 +457,13 @@ func (a *App) toggleEnabledState(sc *db.ServerConn, node *explorerNode, noun, di
 				// after the commit.
 				a.setStatus(fmt.Sprintf("%s %q cancelled", doing, display))
 				a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
+				a.stalePolicyDetails(sc, node.data)
 			case err != nil:
 				a.setStatus(fmt.Sprintf("Failed to %s %q: %v", word, display, err))
 			default:
 				node.data.IsEnabled = enable
 				a.explorer.ReloadFolders(sc, sameNodeAs(node.listingParent()))
+				a.stalePolicyDetails(sc, node.data)
 				a.detailBrowser.Invalidate(a, node)
 				a.setStatus(fmt.Sprintf("%s %q is now %sd", strings.ToUpper(noun[:1])+noun[1:], display, word))
 			}

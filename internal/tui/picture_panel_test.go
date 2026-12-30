@@ -16,8 +16,11 @@ import (
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 
+	"github.com/gdamore/tcell/v3"
 	"github.com/radix29/gotuipic"
+	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/dialogs"
+	"github.com/radix29/tuikit/tuikittest"
 )
 
 // testPicture is a 120x80 gradient: wider than tall, so fit and zoom
@@ -140,11 +143,84 @@ func readyPicturePanel(t *testing.T, a *App, w, h int) *PicturePanel {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp := new(PicturePanel{app: a, title: "Data.png"})
-	pp.buildTools()
+	pp := newPicturePanelShell(a, "Data.png")
 	pp.setDecoded(pic, nil)
 	pp.SetBounds(0, 0, w, h)
 	return pp
+}
+
+// The toolbar and the view are regions (ReportRegions): a held press on a tool
+// runs it once, a pan drag keeps panning over the toolbar, and the wheel
+// scrolls the picture over the toolbar too.
+func TestPicturePanelMouseFollowsItsRegions(t *testing.T) {
+	pp := readyPicturePanel(t, newTestApp(), 30, 12)
+	mouse := func(x, y int, b tcell.ButtonMask) bool { return pp.HandleMouse(tcell.NewEventMouse(x, y, b, 0)) }
+	zooms := 0
+	pp.tools.Cells[picToolZoomIn].Action = func() { zooms++; pp.zoomActual() }
+	tool := pp.tools.Cells[picToolZoomIn].Rect
+	if tool.IsZero() || tool.Y != pp.toolRect.Y {
+		t.Fatalf("zoom tool at %+v, toolbar %+v", tool, pp.toolRect)
+	}
+	mouse(tool.X, tool.Y, tcell.Button1)
+	mouse(tool.X, tool.Y, tcell.Button1)
+	mouse(tool.X, tool.Y, tcell.ButtonNone)
+	if zooms != 1 || !pp.zoomed() {
+		t.Fatalf("a held tool press ran %d times", zooms)
+	}
+	pp.render()
+	pp.scrollBy(-1000, -1000)
+	v := pp.viewRect
+	mouse(v.X+10, v.Y+6, tcell.Button1)
+	mouse(v.X+7, v.Y+4, tcell.Button1)
+	if pp.vp.X != 3 || pp.vp.Y != 2 {
+		t.Fatalf("pan drag scrolled to %d,%d, want 3,2", pp.vp.X, pp.vp.Y)
+	}
+	mouse(tool.X, tool.Y, tcell.Button1)
+	mouse(tool.X, tool.Y, tcell.ButtonNone)
+	if zooms != 1 || pp.vp.Y <= 2 {
+		t.Fatalf("a pan dragged onto the toolbar pressed a tool (%d) or stopped (%d)", zooms, pp.vp.Y)
+	}
+	y := pp.vp.Y
+	if !mouse(tool.X, tool.Y, tcell.WheelUp) || pp.vp.Y >= y {
+		t.Fatalf("the wheel over the toolbar left the picture at row %d", pp.vp.Y)
+	}
+	if !mouse(2, 0, tcell.Button1) {
+		t.Fatal("a title-row press escaped the panel")
+	}
+	mouse(2, 0, tcell.ButtonNone)
+}
+
+// The picture's facts sit right-aligned in the room the tool cells leave, and
+// a toolbar too narrow for them drops them whole rather than a clipped stub.
+func TestPicturePanelInfoFollowsTheTools(t *testing.T) {
+	for _, tc := range []struct {
+		w     int
+		shown bool
+	}{{160, true}, {100, false}} {
+		pp := readyPicturePanel(t, newTestApp(), tc.w, 20)
+		s := tuikittest.NewScreen(tc.w, 20)
+		pp.Draw(s)
+		info := pp.infoText()
+		r := pp.toolRect
+		row := strings.TrimRight(screenRow(s, r.Y, r.X, r.Right()), " ")
+		var last core.Rect
+		for _, c := range pp.tools.Cells {
+			if !c.Rect.IsZero() && c.Rect.Right() > last.Right() {
+				last = c.Rect
+			}
+		}
+		if last.IsZero() {
+			t.Fatalf("width %d: no tool cell was laid out", tc.w)
+		}
+		after := screenRow(s, r.Y, last.Right(), r.Right())
+		if tc.shown {
+			if !strings.HasSuffix(row, info) || !strings.Contains(after, info) {
+				t.Errorf("width %d: toolbar %q does not end with the info %q after the cells", tc.w, row, info)
+			}
+		} else if strings.Contains(row, "PNG") {
+			t.Errorf("width %d: toolbar %q shows a clipped info", tc.w, row)
+		}
+	}
 }
 
 func TestPicturePanelFitsTheView(t *testing.T) {
@@ -164,6 +240,45 @@ func TestPicturePanelFitsTheView(t *testing.T) {
 	pp.SetBounds(0, 0, 40, 30)
 	if again := pp.render(); again == art || again.Cols > 40 {
 		t.Errorf("resized art %dx%d, want a new rendering at most 40 wide", again.Cols, again.Rows)
+	}
+}
+
+// Zooming in never narrows the art, nor zooming out widens it: an icon Fit has
+// already enlarged past the cap, one zoomed before the mode or the panel's size
+// changed, and a picture so tall that Fit is narrower than a zoom goes.
+func TestPicturePanelZoomKeepsItsDirection(t *testing.T) {
+	for _, size := range []image.Point{{16, 16}, {8, 8}, {10, 400}} {
+		var b bytes.Buffer
+		if err := png.Encode(&b, image.NewNRGBA(image.Rectangle{Max: size})); err != nil {
+			t.Fatal(err)
+		}
+		pp := newPicturePanelShell(newTestApp(), "icon.png")
+		pp.setDecoded(decodePictureBytes(b.Bytes()))
+		pp.SetBounds(0, 0, 120, 45)
+		step := func(what string, dir int) {
+			t.Helper()
+			before := pp.currentCols()
+			pp.zoomBy(dir)
+			if after := pp.currentCols(); (after-before)*dir < 0 {
+				t.Errorf("%v, %s: from %d columns to %d", size, what, before, after)
+			}
+		}
+		fit := pp.currentCols()
+		step("zoom in from Fit", 1)
+		if pp.currentCols() <= fit {
+			t.Errorf("%v: zoom in from Fit stayed at %d columns", size, fit)
+		}
+		pp.setZoom(0)
+		step("zoom out from Fit", -1)
+
+		pp.ascii = true
+		for range 20 {
+			pp.zoomBy(1)
+		}
+		pp.ascii = false
+		step("zoom in after the mode changed", 1)
+		pp.SetBounds(0, 0, 30, 45)
+		step("zoom in on a narrower panel", 1)
 	}
 }
 

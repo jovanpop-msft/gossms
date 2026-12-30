@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/radix29/gokit/slicex"
+	"github.com/radix29/gokit/textenc"
 	"github.com/radix29/gossms/internal/config"
 	"github.com/radix29/gossms/internal/query"
 	"github.com/radix29/tuikit/controls"
@@ -27,16 +29,9 @@ func (p *QueryPanel) messagesHighlighter(doc *editor.Document, idx int) []editor
 }
 
 // onMessagesTab reports whether the active tab is Messages rather than a
-// result-set grid or execution plan. results, messages, resultsText and planView
-// occupy the same rect (layoutChildren), so exactly one is drawn and routed
-// keys/mouse at a time.
-//
-// Built on tabCount/messagesTabIndex rather than resultTabs: this runs several
-// times per key/mouse event and every Draw, and resultTabs formats a label string
-// per tab just to count them.
+// result-set grid or execution plan.
 func (p *QueryPanel) onMessagesTab() bool {
-	idx := p.messagesTabIndex()
-	return idx >= 0 && p.activeTab == idx
+	return p.tabs.ActiveContent() == p.messages
 }
 
 // tabCount returns how many result tabs there are (the count resultTabs would
@@ -65,11 +60,10 @@ func (p *QueryPanel) messagesTabIndex() int {
 	return -1
 }
 
-// textTabActive reports whether the active tab is a result set rendered as plain
-// text (Query > Results To Text) rather than the grid. See onMessagesTab for why
-// only one panel is live.
+// textTabActive reports whether the active child renders a result set as plain
+// text (Query > Results To Text) rather than the grid.
 func (p *QueryPanel) textTabActive() bool {
-	return !p.onMessagesTab() && !p.planTabActive() && p.resultsMode == ResultsModeText && p.result != nil
+	return p.result != nil && p.tabs.ActiveContent() == p.resultsText
 }
 
 // planTabActive reports whether the active tab is the graphical Execution Plan
@@ -77,31 +71,44 @@ func (p *QueryPanel) textTabActive() bool {
 // Estimated mode (p.result == nil) puts it first; Actual mode (p.result and
 // p.planView both set, see setResultPlan) puts it right after the Results tab(s).
 func (p *QueryPanel) planTabActive() bool {
-	if p.planView == nil {
-		return false
-	}
-	if p.result == nil {
-		return p.activeTab == 0
-	}
-	return p.activeTab == len(p.result.Sets)
+	return p.planView != nil && p.tabs.ActiveContent() == p.planView
 }
 
-// tabBar returns the result-set/Messages tab bar for the current result,
-// built fresh each call so the labels and active tab are never stale; draw and
-// hit-test share it, so hits line up with what's on screen.
-func (p *QueryPanel) tabBar() *controls.TabBar {
-	b := &controls.TabBar{Labels: p.resultTabs(), Active: p.activeTab, Inset: 1, OnSelect: p.setActiveTab}
-	b.SetBounds(p.tabRect.X, p.tabRect.Y, p.tabRect.W)
-	return b
-}
-
-// drawTabBar renders the result-set/Messages tabs, styled like the
-// PanelManager's panel tabs.
-func (p *QueryPanel) drawTabBar(s tcell.Screen) {
-	if p.tabRect.H != 1 {
-		return
+// bindResultTabs replaces the page bindings when results, plans or mode change.
+// Result pages borrow one control; Messages and PlanView are explicit children.
+func (p *QueryPanel) bindResultTabs(selected int) {
+	labels := p.resultTabs()
+	pages := make([]controls.TabPage, len(labels))
+	planIndex := len(labels) - 2
+	for i, label := range labels {
+		pages[i] = controls.TabPage{Label: label}
+		switch {
+		case i == p.messagesTabIndex():
+			pages[i].Content = p.messages
+		case p.planView != nil && i == planIndex:
+			pages[i].Content = p.planView
+		default:
+			pages[i].HideFooter = p.resultsMode != ResultsModeText
+		}
 	}
-	p.tabBar().Draw(s)
+	var shared controls.TabContent = p.results
+	if p.resultsMode == ResultsModeText && p.result != nil {
+		shared = p.resultsText
+	}
+	if len(pages) == 0 {
+		// Before a result exists the grid still displays execution/connection notices.
+		pages = []controls.TabPage{{HideFooter: true}}
+	}
+	p.tabs.Layout.Hidden = len(labels) == 0
+	p.tabs.Navigation.Paging = len(labels) > 0
+	p.tabs.SetSharedContent(shared)
+	p.tabs.SetPages(pages)
+	p.layoutChildren()
+	if p.tabs.ActiveIndex() == selected {
+		p.renderActiveTab()
+	} else {
+		p.tabs.SetActiveIndex(selected)
+	}
 }
 
 // resultTabs returns the tab labels for the last result: one per result set
@@ -143,15 +150,6 @@ func (p *QueryPanel) planTabLabel() string {
 	return "Execution Plan"
 }
 
-// setActiveTab switches the results area to tab i, if it exists.
-func (p *QueryPanel) setActiveTab(i int) {
-	if i < 0 || i >= p.tabCount() || i == p.activeTab {
-		return
-	}
-	p.activeTab = i
-	p.renderActiveTab()
-}
-
 // renderActiveTab loads the active tab's content into the results grid or
 // resultsText editor, honouring the panel's Grid/Text results mode.
 func (p *QueryPanel) renderActiveTab() {
@@ -183,8 +181,9 @@ func (p *QueryPanel) renderActiveTab() {
 
 // setMessages installs msgs into the Messages tab's read-only editor. A message's
 // Text may itself span lines (a detailed SQL Server error), so each is split
-// first, keeping messageErrorLines per rendered line in step with what SetText
-// produces (it splits on "\n" the same way). Shared by a normal query's Messages
+// first, keeping messageErrorLines and messageLines per rendered line in step with
+// what SetText produces: it ends a line at a CRLF and a lone CR too, so those are
+// folded to "\n" before the split. Shared by a normal query's Messages
 // tab (renderActiveTab) and the execution-plan paths, which report a compile
 // failure the same way.
 func (p *QueryPanel) setMessages(msgs []query.Message) {
@@ -192,7 +191,7 @@ func (p *QueryPanel) setMessages(msgs []query.Message) {
 	var errLines []bool
 	var lineNos []int
 	for _, m := range msgs {
-		for l := range strings.SplitSeq(m.Text, "\n") {
+		for l := range strings.SplitSeq(textenc.NormalizeEOL(m.Text), "\n") {
 			textLines = append(textLines, l)
 			errLines = append(errLines, m.IsError)
 			lineNos = append(lineNos, m.Line)
@@ -236,7 +235,7 @@ func (p *QueryPanel) textKeyNow() textKey {
 	if maxW <= 0 { // a Config not from config.Load
 		maxW = config.DefaultMaxTextColumnLength
 	}
-	return textKey{result: p.result, tab: p.activeTab, max: maxW, tabW: p.resultsText.IndentWidth()}
+	return textKey{result: p.result, tab: p.tabs.ActiveIndex(), max: maxW, tabW: p.resultsText.IndentWidth()}
 }
 
 // textSyncCells is the largest set, in cells, that Results to Text formats on the
@@ -252,6 +251,7 @@ const textSyncCells = 100_000
 // still wants it. A run for the same rendering already in flight is left to
 // finish, so switching away and back mid-format does not throw the work away.
 func (p *QueryPanel) showResultsText(set query.ResultSet) {
+	p.tabs.CancelPageInput(p.tabs.ActiveIndex())
 	key := p.textKeyNow()
 	if m := &p.textMemo; m.lines != nil && m.key == key {
 		p.resultsText.SetLineBuffer(m.lines)
@@ -281,6 +281,7 @@ func (p *QueryPanel) showResultsText(set query.ResultSet) {
 			}
 			p.textMemo.key, p.textMemo.lines = key, lines
 			if p.textTabActive() && p.textKeyNow() == key {
+				p.tabs.CancelPageInput(p.tabs.ActiveIndex())
 				p.resultsText.SetLineBuffer(lines)
 			}
 		})
@@ -310,10 +311,7 @@ const textCancelEvery = 4096
 // split and measured entirely off the UI goroutine (showResultsText). A cancelled
 // ctx stops it with ctx's error.
 func formatResultsAsText(ctx context.Context, set query.ResultSet, maxW, tabW int) (*editor.LineBuffer, error) {
-	widths := make([]int, len(set.Columns))
-	for i, c := range set.Columns {
-		widths[i] = core.DisplayWidthAtMost(c, maxW)
-	}
+	widths := slicex.Map(set.Columns, func(c string) int { return core.DisplayWidthAtMost(c, maxW) })
 	for r, row := range set.Rows {
 		if r%textCancelEvery == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -347,10 +345,7 @@ func formatResultsAsText(ctx context.Context, set query.ResultSet, maxW, tabW in
 		lines.AppendText(sb.String())
 	}
 	writeRow(set.Columns, false)
-	seps := make([]string, len(widths))
-	for i, w := range widths {
-		seps[i] = strings.Repeat("-", w)
-	}
+	seps := slicex.Map(widths, func(w int) string { return strings.Repeat("-", w) })
 	writeRow(seps, false)
 	for r, row := range set.Rows {
 		if r%textCancelEvery == 0 && ctx.Err() != nil {

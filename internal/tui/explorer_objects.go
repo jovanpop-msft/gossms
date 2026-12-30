@@ -121,7 +121,7 @@ func tablesOfKindLoader(kind gosmo.TableKind, system bool) childLoader {
 }
 
 // loadTableChildren returns one table's object-family folders, matching
-// SSMS: Columns, Keys, Constraints, Triggers, Indexes, Statistics. Each
+// SSMS: Columns, Keys, Constraints, Triggers, Indexes, Statistics, then Used by. Each
 // folder node carries the owning table's Schema/Name so its own loader
 // knows which table to query.
 func loadTableChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
@@ -136,13 +136,13 @@ func loadTableChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error)
 	for _, folder := range folders {
 		folder.data.Schema, folder.data.Name = node.data.Schema, node.data.Name
 	}
-	return folders, nil
+	return append(folders, usedByFolder(l, node)), nil
 }
 
 // loadViewChildren returns one view's object-family folders, in SSMS's order:
 // its columns, its INSTEAD OF triggers (which SSMS also files under the view
 // rather than under the database), and an indexed view's indexes and
-// statistics. Those two are the table's folder types, marked OnView: every
+// statistics, followed by Used by. Indexes and Statistics are the table's folder types, marked OnView: every
 // index and statistic action is the same DDL on a view.
 func loadViewChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
 	folders := l.folders(node.data.DBName,
@@ -155,7 +155,7 @@ func loadViewChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) 
 		folder.data.Schema, folder.data.Name = node.data.Schema, node.data.Name
 		folder.data.OnView = folder.data.Type == NodeIndexes || folder.data.Type == NodeStatistics
 	}
-	return folders, nil
+	return append(folders, usedByFolder(l, node)), nil
 }
 
 // tableFor resolves node's owning table — node.data.Schema/Name are the
@@ -330,6 +330,10 @@ func indexNodeLabel(idx *gosmo.Index) string {
 	return fmt.Sprintf("%s (%s)", idx.Name, kind)
 }
 
+// statisticIndexOwned is whether st is an index's own statistic: the one kind
+// neither a user nor the server created as a statistic.
+func statisticIndexOwned(st *gosmo.Statistic) bool { return !st.IsAutoCreated && !st.IsUserCreated }
+
 // loadStatisticsChildren returns one table's or view's Statistics folder.
 func loadStatisticsChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, error) {
 	table, err := indexedFor(l, node)
@@ -339,6 +343,7 @@ func loadStatisticsChildren(l loaderCtx, node *explorerNode) ([]*explorerNode, e
 	return listChildren(func() ([]*gosmo.Statistic, error) { return table.Statistics(l.ctx) },
 		func(st *gosmo.Statistic) *explorerNode {
 			n := l.node(st.Name, NodeStatistic, node.data.Schema, st.Name, node.data.DBName)
+			n.data.IndexOwned = statisticIndexOwned(st)
 			n.data.TableName = node.data.Name
 			n.data.OnView = node.data.OnView
 			return n
@@ -543,6 +548,7 @@ func tableMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, ref
 		}},
 		{Divider: true},
 	}
+	items = append(append(items, a.dataMenuItems(sc, node)...), controls.MenuItem{Divider: true})
 	features := explorerSupport(sc)
 	if features.has(oeTableIndexes) {
 		items = append(items, rebuildAllIndexesItem(a, sc, node.data))
@@ -570,6 +576,8 @@ func viewMenuItems(a *App, sc *db.ServerConn, node *explorerNode, newQuery, refr
 		{Label: "Select Top 1000 Rows", Action: func() {
 			a.openQueryWithTextAndExecute(sc, node.data.DBName, "SELECT TOP 1000 *\nFROM "+viewFQN)
 		}},
+		{Divider: true},
+		a.exportDataMenuItem(sc, node.data),
 		{Divider: true},
 		{Label: "View Dependencies", Action: func() { a.showDependencies(node) }},
 		{Divider: true},

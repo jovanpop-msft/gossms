@@ -105,13 +105,13 @@ func TestComparePanelTabLeavesOnTheSecondPress(t *testing.T) {
 	if !tab() {
 		t.Fatal("the first Tab was declined, want it to move to the operator grid")
 	}
-	if !p.focusOps {
+	if !p.regions.Selected() {
 		t.Fatal("focus did not move to the operator grid")
 	}
 	if tab() {
 		t.Error("the second Tab was consumed — the panel is a keyboard trap")
 	}
-	if p.focusOps {
+	if p.regions.Selected() {
 		t.Error("leaving did not reset focus to the property grid")
 	}
 }
@@ -166,10 +166,10 @@ func TestComparePanelSkipsAStatementWithNoPlan(t *testing.T) {
 // latch is set by the very press that started the drag elsewhere, so it
 // declines the event as not fresh, and a grid clamps a drag that leaves its
 // rows. Ownership is the invariant and those are the second line of defence,
-// which is why the owner is now a three-way zone routed by routeDrag.
+// which is why ReportRegions retains separate child/splitter capture.
 //
 // This pins the ownership itself, which is the part that is actually the
-// panel's own: each region claims its press, keeps the claim while the button
+// composition's own: each region claims its press, keeps the claim while the button
 // is held even as the pointer crosses another region, and gives it up on the
 // release — and the splitter resizes only for a gesture it claimed. All three
 // zones are exercised, because a router that answers the same for every one of
@@ -187,37 +187,103 @@ func TestAGestureStaysWithThePaneThatClaimedIt(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		y    int
-		want pcDragZone
+		name  string
+		y     int
+		split bool
 	}{
-		{"the properties grid", props.Y + 2, pcZoneProps},
-		{"the operators grid", ops.Y + 2, pcZoneOps},
-		{"the splitter", bar, pcZoneSplit},
+		{"the properties grid", props.Y + 2, false},
+		{"the operators grid", ops.Y + 2, false},
+		{"the splitter", bar, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+" keeps the gesture it claimed", func(t *testing.T) {
 			press(5, tc.y, tcell.Button1)
-			if z, held := p.dragZone.Owner(); !held || z != tc.want {
-				t.Fatalf("dragZone = %d (held %v) after a press in %s, want %d", z, held, tc.name, tc.want)
+			if !p.regions.InteractionBusy() {
+				t.Fatalf("the %s press was not captured", tc.name)
 			}
 			// The pointer crosses into another region with the button down.
 			ratio := p.split.Ratio()
 			press(5, bar+2, tcell.Button1)
-			if z, held := p.dragZone.Owner(); !held || z != tc.want {
-				t.Errorf("dragZone = %d (held %v) mid-drag, want %s to still own the gesture", z, held, tc.name)
+			if !p.regions.InteractionBusy() {
+				t.Errorf("the %s gesture ended before release", tc.name)
 			}
-			if moved := p.split.Ratio() != ratio; moved != (tc.want == pcZoneSplit) {
+			if moved := p.split.Ratio() != ratio; moved != tc.split {
 				t.Errorf("splitter moved = %v during a gesture owned by %s, want %v",
-					moved, tc.name, tc.want == pcZoneSplit)
+					moved, tc.name, tc.split)
 			}
 			press(5, bar+2, tcell.ButtonNone)
-			if z, held := p.dragZone.Owner(); held {
-				t.Errorf("dragZone = %d after the release, want none held", z)
+			if p.regions.InteractionBusy() {
+				t.Error("release left captured input")
 			}
 			p.split.SetRatio(0.4)
-			p.layoutChildren()
+			p.regions.Relayout()
 		})
+	}
+}
+
+func TestComparePanelRetiresSplitDragOnResizeAndBlur(t *testing.T) {
+	for _, blur := range []bool{false, true} {
+		t.Run(map[bool]string{false: "resize", true: "blur"}[blur], func(t *testing.T) {
+			plan := mustParsePlan(t, comparePlanXML("IX_date", 10, 1))
+			p := NewPlanComparePanel(newTestApp(), "Compare", plan, plan)
+			p.SetBounds(0, 0, 80, 24)
+			p.SetActive(true)
+			mouse := func(y int, buttons tcell.ButtonMask) {
+				p.HandleMouse(tcell.NewEventMouse(5, y, buttons, 0))
+			}
+			mouse(p.split.SplitPos(), tcell.Button1)
+			if !p.split.Dragging() || !p.regions.InteractionBusy() {
+				t.Fatal("setup did not capture the native splitter")
+			}
+			if blur {
+				p.SetActive(false)
+				p.SetActive(true)
+			} else {
+				p.SetBounds(0, 0, 100, 26)
+			}
+			ratio := p.split.Ratio()
+			mouse(p.split.SplitPos()+2, tcell.Button1)
+			mouse(p.split.SplitPos()+2, tcell.WheelDown)
+			if p.split.Dragging() || p.split.Ratio() != ratio {
+				t.Fatal("resize or blur revived the held splitter drag")
+			}
+			mouse(-1, tcell.ButtonNone)
+			if p.regions.InteractionBusy() {
+				t.Fatal("outside release left the report capture busy")
+			}
+			mouse(p.split.SplitPos(), tcell.Button1)
+			mouse(p.split.SplitPos()+2, tcell.Button1)
+			if !p.split.Dragging() || p.split.Ratio() == ratio {
+				t.Fatal("first fresh splitter drag after release did not work")
+			}
+			mouse(-1, tcell.ButtonNone)
+		})
+	}
+}
+
+func TestComparePanelPopupReleaseLeavesBothBoundGridsUsable(t *testing.T) {
+	a := newTestApp()
+	plan := mustParsePlan(t, comparePlanXML("IX_date", 10, 1))
+	p := NewPlanComparePanel(a, "Compare", plan, plan)
+	p.SetBounds(0, 0, 120, 40)
+	p.SetActive(true)
+	p.props.ShowValue()
+	if !p.OverlayActive() {
+		t.Fatal("setup did not open the actual property-grid popup")
+	}
+	r := p.ops.Bounds()
+	p.HandleMouse(tcell.NewEventMouse(r.X+5, r.Y+3, tcell.ButtonNone, 0))
+	if !p.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", 0)) || p.OverlayActive() {
+		t.Fatal("the bound popup did not receive Escape after an off-grid release")
+	}
+	p.HandleMouse(tcell.NewEventMouse(r.X+5, r.Y+3, tcell.Button1, 0))
+	p.HandleMouse(tcell.NewEventMouse(200, 80, tcell.ButtonNone, 0))
+	if !p.regions.Selected() || p.FocusedClipboardTarget() != p.ops {
+		t.Fatal("the first fresh operator click did not rebind focus and clipboard")
+	}
+	p.ops.ShowValue()
+	if !p.OverlayActive() || p.regions.OverlayChild() != p.ops {
+		t.Fatal("the other registered grid could not open its own popup")
 	}
 }
 
@@ -298,6 +364,29 @@ func TestComparePanelPairsTheStatementsTheUserPicks(t *testing.T) {
 	}
 	if !strings.Contains(p.pickers.Cells[pcPickA].Label, "statement 2/3") {
 		t.Errorf("picker A reads %q, want it to name the statement compared", p.pickers.Cells[pcPickA].Label)
+	}
+}
+
+// TestComparePanelStatementCaptionsDropLeadingSeparators. SQL Server leaves the
+// ';' that ends one statement at the start of the next one's text, where it
+// reads as part of the caption. Only the caption drops it: the plan keeps the
+// text as the server sent it.
+func TestComparePanelStatementCaptionsDropLeadingSeparators(t *testing.T) {
+	const raw = "; ;SELECT 1;"
+	x := strings.Replace(twoStatementPlanXML("IX_date"), `StatementText="SELECT 1"`, `StatementText="`+raw+`"`, 1)
+	p := NewPlanComparePanel(newTestApp(), "Compare", mustParsePlan(t, x), mustParsePlan(t, x))
+	p.SetBounds(0, 0, 160, 40)
+
+	for i, want := range []string{"A: statement 2/3 SELECT 1; ▾", "B: statement 2/3 SELECT 1; ▾"} {
+		if got := p.pickers.Cells[i].Label; got != want {
+			t.Errorf("picker %d reads %q, want %q", i, got, want)
+		}
+	}
+	if got, want := statementMenuItems(p.planA, 0, nil)[1].Label, "2. SELECT 1;"; got != want {
+		t.Errorf("the menu lists %q, want %q", got, want)
+	}
+	if got := p.planA.Statements[1].Text; got != raw {
+		t.Errorf("the plan's own text became %q, want %q untouched", got, raw)
 	}
 }
 

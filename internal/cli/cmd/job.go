@@ -14,10 +14,10 @@ import (
 	"github.com/radix29/gossms/internal/cli/spec"
 )
 
-// The job group (phase 8, D8): SQL Server Agent's jobs read from msdb, and
-// started or stopped through its procedures. Every time a job read answers
-// is the server's local wall clock, as msdb records it with no zone; gosmo
-// carries it stamped UTC, and gridTime prints that wall clock as it is.
+// The job group: SQL Server Agent's jobs read from msdb, and started, stopped,
+// created, changed or deleted through its procedures. Every time a job read
+// answers is the server's local wall clock, as msdb records it with no zone;
+// gosmo carries it stamped UTC, and gridTime prints that wall clock as it is.
 
 // The job commands' own options.
 const (
@@ -54,7 +54,7 @@ func JobCommands(d Deps) []*spec.Command {
 	return append([]*spec.Command{
 		{
 			Path:    []string{"job"},
-			Summary: "List SQL Server Agent jobs, show one with its steps and schedules, read its run history; start and stop a job",
+			Summary: "List SQL Server Agent jobs, show one with its steps and schedules, read its run history; start, stop, create, change and delete a job",
 			Class:   spec.ClassRead,
 		},
 		{
@@ -121,7 +121,7 @@ func JobCommands(d Deps) []*spec.Command {
 				"gossms job history \"Nightly ETL\" --failed --since 2026-10-27 -p prod-ro -o json",
 			},
 		},
-	}, jobWriteCommands(d)...)
+	}, slices.Concat(jobWriteCommands(d), []*spec.Command{jobCreateCommand(d)}, jobChangeCommands(d))...)
 }
 
 // --- shared -----------------------------------------------------------------
@@ -381,6 +381,12 @@ func (d Deps) jobShow(ctx context.Context, inv *spec.Invocation) (*output.Result
 	if err != nil {
 		return res, jobReadError(err)
 	}
+	for _, s := range steps {
+		if s.HasHiddenProxy() {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("Step %d %s runs under proxy %d, whose name the login may not see: "+
+				"it is not granted that proxy.", s.StepID, gosmo.QuoteName(s.Name), s.ProxyID))
+		}
+	}
 	res.Fields = jobFields(j)
 	res.Sets = []output.Set{jobStepsSet(steps), jobSchedulesSet(schedules)}
 	return res, nil
@@ -427,7 +433,7 @@ func jobStepsSet(steps []*gosmo.JobStep) output.Set {
 		{Name: "retry_attempts", Type: "int"}, {Name: "retry_interval_min", Type: "int"},
 		{Name: "last_run", Type: "datetime", Nullable: true}, {Name: "last_outcome", Type: "nvarchar(20)", Nullable: true},
 		{Name: "last_duration_s", Type: "bigint", Nullable: true},
-		{Name: "proxy", Type: "nvarchar(128)", Nullable: true}, {Name: "output_file", Type: "nvarchar(200)", Nullable: true},
+		{Name: "proxy", Type: "nvarchar(128)", Nullable: true}, {Name: "proxy_id", Type: "int", Nullable: true}, {Name: "output_file", Type: "nvarchar(200)", Nullable: true},
 		{Name: "command", Type: "nvarchar(max)", Nullable: true},
 	}}
 	for _, s := range steps {
@@ -435,12 +441,17 @@ func jobStepsSet(steps []*gosmo.JobStep) output.Set {
 		if !s.LastRunDate.IsZero() {
 			dur = secondsCell(s.LastRunElapsed)
 		}
+		// Beside the name, which reads empty for a proxy the login may not see.
+		var proxyID *string
+		if s.ProxyID != 0 {
+			proxyID = ptr(strconv.Itoa(s.ProxyID))
+		}
 		set.Rows = append(set.Rows, []*string{
 			ptr(strconv.Itoa(s.StepID)), ptr(s.Name), ptr(s.Subsystem), textOrNull(s.Database),
 			ptr(stepActionText(s.OnSuccessAction, s.OnSuccessStepID)), ptr(stepActionText(s.OnFailAction, s.OnFailStepID)),
 			ptr(strconv.Itoa(s.RetryAttempts)), ptr(strconv.Itoa(s.RetryInterval)),
 			cellTime(s.LastRunDate), lastOutcomeCell(s.LastRunDate, s.LastRunOutcome), dur,
-			textOrNull(s.ProxyName), textOrNull(s.OutputFileName), textOrNull(s.Command),
+			textOrNull(s.ProxyName), proxyID, textOrNull(s.OutputFileName), textOrNull(s.Command),
 		})
 	}
 	set.TotalRowCount = len(set.Rows)

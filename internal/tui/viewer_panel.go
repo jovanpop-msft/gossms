@@ -1,86 +1,79 @@
 package tui
 
 import (
+	"fmt"
+
+	"github.com/gdamore/tcell/v3"
+	"github.com/radix29/gokit/fileutil"
+	"github.com/radix29/tuikit/containers"
 	"github.com/radix29/tuikit/controls"
 	"github.com/radix29/tuikit/core"
 	"github.com/radix29/tuikit/layout"
 	"github.com/radix29/tuikit/theme"
 )
 
-// viewer_panel.go is the shell the Log File Viewer and the Extended Events
-// viewer share: a toolbar row over a grid and a details pane either side of a
-// horizontal splitter. Only the shell is shared. The panels' content diverges
-// (LogViewer's filter field, XEventViewer's group rows and overlay catch-up),
-// so HandleKey/HandleMouse, the toolbar cells and the details text stay with
-// each panel; see log_viewer.go and xevent_viewer.go.
-
-// viewerPanel is embedded by LogViewer and XEventViewer.
-type viewerPanel struct {
-	rect   core.Rect
-	active bool
-
-	grid     *controls.DataGrid
-	splitter *layout.Splitter
-
-	toolRect   core.Rect
-	gridRect   core.Rect
-	detailRect core.Rect
-	tools      controls.ToolRow
-
-	// detail is the details pane's scroll state, so a long value can be read
-	// past the pane's height. Each panel builds (and caches) its lines and
-	// passes their count to detail.Draw and scrollDetailLines alike.
-	detail core.LinePane
-}
-
 // newViewerPanel makes the shell: a cell-cursor grid wired to the app's
 // copy-with-status and cell-width setting, under a splitter titled title
 // giving the grid ratio of the height.
-func newViewerPanel(app *App, title string, ratio float64) viewerPanel {
+func newViewerPanel(app *App, title string, ratio float64) *containers.GridDetailView {
 	grid := controls.NewDataGrid()
 	grid.SetCellCursor(true)
+	grid.SetFrameEdges(true, true) // flush in the panel frame: docs/ui-rules.md § Panels
+	grid.SetFrameBottom(true)      // above the details splitter bar
 	grid.SetStatusStyle(theme.StyleGridStatus)
 	grid.OnCopyRequest = app.copyWithStatus
 	grid.SetMaxCellWidth(app.cfg.MaxCellLength + 2)
-	p := viewerPanel{
-		grid:     grid,
-		splitter: layout.NewStackSplitter(title),
-		// A message longer than the pane is normal (stack dumps, deadlock XML), so
-		// say so rather than end mid-sentence.
-		detail: core.LinePane{More: "▾ more (Alt+↓)"},
-	}
-	p.splitter.SetRatio(ratio)
+	splitter := layout.NewStackSplitter(title)
+	splitter.SetRatio(ratio)
+	p := containers.NewGridDetailView(grid, &containers.InfoPane{
+		LinePane: core.LinePane{More: "▾ more (Alt+↓)"},
+	}, splitter)
+	p.Menu = app.contextMenu
 	return p
 }
 
-// setShellBounds positions the shell: the toolbar row, then the grid and the
-// details pane either side of the splitter. The embedding panel's SetBounds
-// lays out its toolbar cells in toolRect afterwards.
-func (p *viewerPanel) setShellBounds(x, y, w, h int) {
-	p.rect = core.Rect{X: x, Y: y, W: w, H: h}
-	if h >= 1 {
-		p.toolRect = core.Rect{X: x, Y: y, W: w, H: 1}
-	} else {
-		p.toolRect = core.Rect{}
+// viewerHandleKey keeps a viewer's own keys ahead of its children's: F5 runs
+// the toolbar's cell refreshID, and Escape in the filter field clears it
+// (applyFilter then rebuilds the rows) or, empty, passes on.
+func viewerHandleKey(v *containers.GridDetailView, ev *tcell.EventKey, refreshID string, applyFilter func()) bool {
+	if v.OverlayActive() {
+		return v.HandleKey(ev)
 	}
-	p.splitter.SetBounds(x, y+1, w, h-1)
-	p.layoutChildren()
+	if ev.Key() == tcell.KeyF5 {
+		v.Tools.RunID(refreshID)
+		return true
+	}
+	if v.FieldFocused() && ev.Key() == tcell.KeyEscape {
+		if v.Field.Value() == "" {
+			return false
+		}
+		v.Field.SetValue("")
+		applyFilter()
+		return true
+	}
+	return v.HandleKey(ev)
 }
 
-// layoutChildren gives the grid and the details pane their halves of the area
-// below the toolbar, on every resize and after every splitter drag.
-func (p *viewerPanel) layoutChildren() {
-	p.gridRect = p.splitter.FirstRect()
-	p.detailRect = p.splitter.SecondRect()
-	p.grid.SetBounds(p.gridRect.X, p.gridRect.Y, p.gridRect.W, p.gridRect.H)
-}
-
-// scrollDetailLines moves the details pane by delta lines, clamped to n, the
-// line count of the text the pane draws (its detailLines), so the last line is
-// always reachable and never overshot.
-func (p *viewerPanel) scrollDetailLines(n, delta int) {
-	if p.detailRect.H <= 0 {
-		return
-	}
-	p.detail.ScrollBy(delta, n, p.detailRect.H)
+// exportRows asks for a file, under title and suggesting name, and writes a
+// viewer's rows to it; render returns the text and how many rows it holds.
+func (a *App) exportRows(title, name string, render func() (text string, n int)) {
+	a.chooseSaveFile(title, name, func(path string) {
+		// Rendered on the UI goroutine, with only the write off it: a viewer's filter
+		// may reuse its rows' backing array, so a slice snapshot would be rewritten
+		// under the goroutine by the next filter keystroke.
+		text, n := render()
+		a.safego("exporting a log", func() {
+			// On the UI goroutine this would freeze the app: a big log to a network path
+			// takes seconds.
+			err := fileutil.WriteAtomic(path, []byte(text), 0o644)
+			a.postAndWake(func() {
+				if err != nil {
+					a.setStatus(fmt.Sprintf("Export failed: %v", err))
+					return
+				}
+				a.setStatus(fmt.Sprintf("Exported %d entries to %s", n, path))
+			})
+		})
+		a.setStatus(fmt.Sprintf("Exporting %d entries to %s...", n, path))
+	}, nil)
 }

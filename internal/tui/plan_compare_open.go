@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/radix29/gossms/internal/showplan"
@@ -81,12 +80,15 @@ func (a *App) compareShowplan() {
 // captured now, not looked up when the file is chosen: a query re-run behind the
 // dialog would otherwise swap side A for a plan the user never asked to compare.
 func (a *App) compareShowplanFrom(from openPlan) {
+	// The folder of the plan on screen, with its trailing separator (Split, not
+	// Dir): without one FileDialog opens the parent and puts the folder's name in
+	// the File field.
 	start := ""
-	if pp, ok := from.panel.(*PlanPanel); ok && pp.filePath != "" {
-		start = filepath.Dir(pp.filePath)
+	if pp, ok := from.panel.(*PlanPanel); ok {
+		start, _ = filepath.Split(pp.filePath)
 	}
-	a.fileDialog().ShowOpen("Compare Showplan", start, func(path string) {
-		data, err := os.ReadFile(path)
+	a.chooseOpenFile("Compare Showplan", start, func(path string) {
+		data, _, err := readFileStamped(path)
 		if err != nil {
 			a.setStatus(fmt.Sprintf("Open failed: %v", err))
 			return
@@ -97,7 +99,7 @@ func (a *App) compareShowplanFrom(from openPlan) {
 			return
 		}
 		a.openShowplanComparison(from, filepath.Base(path), plan)
-	})
+	}, nil)
 }
 
 // compareWithItem is the Compare with > cascade for from: one entry per other
@@ -133,19 +135,24 @@ func (a *App) activeCompareWithItem() controls.MenuItem {
 	return a.compareWithItem(from, ok)
 }
 
-// showPlanContextMenu is the right-click menu of a plan's graph or tree
-// (planview.OnContextMenu), for the plan panel p shows.
-func (a *App) showPlanContextMenu(x, y int, p layout.Panel) {
+// showPlanContextMenu combines the selected-operator items with whole-plan
+// Save/Compare for the source panel p shows.
+func (a *App) showPlanContextMenu(x, y int, p layout.Panel, items ...controls.MenuItem) {
 	from, ok := panelPlan(p)
 	if !ok {
 		return
 	}
-	a.contextMenu.Show(x, y, []controls.MenuItem{
-		{Label: "Save Execution Plan As...", Action: func() { a.saveExecutionPlanAs() }},
-		{Divider: true},
-		{Label: "Compare Showplan...", Action: func() { a.compareShowplanFrom(from) }},
+	if len(items) > 0 {
+		items = append(items, controls.MenuItem{Divider: true})
+	}
+	items = append(items,
+		controls.MenuItem{Label: "Save Execution Plan As...", Action: func() { a.saveExecutionPlanSource(from) }},
+		controls.MenuItem{Divider: true},
+		controls.MenuItem{Label: "Compare Showplan...", Action: func() { a.compareShowplanFrom(from) }},
 		a.compareWithItem(from, true),
-	})
+	)
+	a.contextMenu.Show(x, y, items)
+	a.contextMenu.MarkContext()
 }
 
 // parsePlanFile parses a .sqlplan as read from disk, through decodeTextFile like
